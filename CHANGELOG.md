@@ -7,6 +7,13 @@ until then, per semver's "anything goes" pre-1.0 clause).
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-11-28
+
+**Simulation event streams.** Capture one deterministic or sampled fight
+as it runs. Use a Rust callback, stream JSON Lines from the CLI, or send
+individual Wasm events to a browser UI from a Web Worker. The selected
+timeline and the final simulation report are available separately.
+
 ### Added
 - **Simulation event stream.** `sim::run_with_events` streams the resolved
   events of one expected-value timeline or one selected Monte Carlo iteration.
@@ -18,6 +25,17 @@ until then, per semver's "anything goes" pre-1.0 clause).
   implementation-specific schemas.
 - The browser tutorial shows the engine's actual events and timestamps in
   the terminal for simulation lessons, including in the standalone build.
+
+### Browser integration
+
+Install the browser bindings from the GitHub release:
+
+```sh
+npm install https://github.com/benjamin-small/rpg-theorycraft-engine/releases/download/v0.12.0/rtce-wasm-0.12.0.tgz
+```
+
+The package includes the Wasm module, its JavaScript bindings, and TypeScript
+declarations. See the [streaming UI example and event schema](https://github.com/benjamin-small/rpg-theorycraft-engine/blob/v0.12.0/docs/CLI.md#stream-events-into-a-javascript-ui).
 
 ## [0.11.0] — 2026-11-28
 
