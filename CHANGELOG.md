@@ -13,7 +13,18 @@ begin while another cast is in flight (SimulationCraft's
 while the actor is busy, so a rule can react to time passing inside a
 cast or the GCD lock.
 
+**Delayed free casts.** A proc can free-cast an action seconds later
+(a projectile's travel, a meteor's fall), measured in the world where
+it lands.
+
 ### Added
+- `EffectDef::DelayedCast` (`{ "delayed_cast": { "action": "comet",
+  "after": 2.0 } }`, proc-only like `cast_action`): the free cast runs
+  `after` seconds (a literal, finite, `>= 0`) after the proc fires, as
+  its own event in the rest class under `completions_first`; it bumps
+  `casts.<action>` at the landing, and a landing past the horizon never
+  happens. `SimPlan::delayed_casts` holds the compiled entries
+  (`CompiledEffect::DelayedCast` indexes it).
 - `Rule::while_casting` (default `false`): mid-cast decisions scan only
   these rules; the action must be instant, unsegmented and off the GCD,
   and runs its whole cast pipeline without disturbing the cast in
@@ -27,8 +38,10 @@ cast or the GCD lock.
 
 ### Changed
 - `Rule` has a new public field, so struct literals need
-  `while_casting: false`. Configs that name neither new key run
+  `while_casting: false`. Configs that name none of the new keys run
   byte-identically.
+- `EffectDef` and `CompiledEffect` gain a variant (both are
+  `#[non_exhaustive]`).
 
 ## [0.12.0] — 2026-11-28
 

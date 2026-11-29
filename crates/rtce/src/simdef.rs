@@ -331,7 +331,9 @@ pub enum Measure {
 ///   completion (scheduled at cast start).
 /// - [`CompletionsFirst`](EventOrder::CompletionsFirst): every cast
 ///   completion outranks every coincident buff expiry, phase boundary,
-///   and rotation wake. Within a class, scheduling order still decides.
+///   rotation wake, decision poll and delayed free-cast landing
+///   ([`EffectDef::DelayedCast`]). Within a class, scheduling order
+///   still decides.
 ///
 /// # Interactions worth knowing before switching
 ///
@@ -1831,7 +1833,8 @@ pub enum Trigger {
 
 /// One effect of an action completing or a proc firing. Externally tagged:
 /// `{ "apply_buff": "shock" }` / `{ "cast_action": "comet" }` /
-/// `{ "remove_buff": "shock" }`.
+/// `{ "remove_buff": "shock" }` /
+/// `{ "delayed_cast": { "action": "comet", "after": 2.0 } }`.
 ///
 /// `#[non_exhaustive]`, for [`crate::sim::CompiledEffect`]'s reason: a
 /// later phase adding a third effect kind must land on BOTH enums, so
@@ -1852,6 +1855,43 @@ pub enum EffectDef {
     /// effects; no cost, no cooldown, no proc rolls — the P7d free-cast
     /// rules).
     CastAction(String),
+    /// Free-cast the named action [`DelayedCast::after`] seconds from
+    /// NOW — a projectile's travel, a meteor's fall — under the same
+    /// free-cast rules as [`EffectDef::CastAction`], at the instant it
+    /// lands.
+    ///
+    /// # Default
+    ///
+    /// None; the entry names its action and its delay explicitly.
+    ///
+    /// # Evaluation instant
+    ///
+    /// The delay is a bare literal, read at `sim::compile`. The free
+    /// cast runs at the firing instant + `after`, as its own event
+    /// (ordered with the rest class under
+    /// [`EventOrder::CompletionsFirst`], and by scheduling order among
+    /// coincident events otherwise): its `gain`, `damage.stats` and own
+    /// effects all read the LIVE world at the landing, not the world
+    /// that fired it — a buff gained or lost in between counts. A
+    /// landing after the fight horizon never happens; one AT the horizon
+    /// lands (the horizon drain).
+    ///
+    /// # Interactions
+    ///
+    /// - PROC-only, like [`EffectDef::CastAction`] (the same recursion
+    ///   reason): a compile error on an action or a segment.
+    /// - The target must exist and be unsegmented, as for
+    ///   [`EffectDef::CastAction`]; it bumps `casts.<action>` at the
+    ///   landing, not at the firing.
+    /// - `after: 0` lands at the firing instant but AFTER the firing
+    ///   transaction (the rest of the proc's effects, the cast's other
+    ///   procs and the next decision) — unlike `cast_action`, which runs
+    ///   inside it.
+    /// - Each firing schedules its own landing: several in flight at once
+    ///   land independently, in firing order when coincident.
+    /// - The free cast rolls no procs and its damage is EV/branch-blended
+    ///   in both modes, exactly as [`EffectDef::CastAction`]'s.
+    DelayedCast(DelayedCast),
     /// End every live instance of the named buff NOW — a consumed charge,
     /// a spent proc (Pyroblast spending Hot Streak), a state a later event
     /// clears.
@@ -1892,6 +1932,56 @@ pub enum EffectDef {
     RemoveBuff(String),
 }
 
+/// The payload of [`EffectDef::DelayedCast`]: which action lands, and
+/// when.
+///
+/// Equality compares `after` bitwise (`f64::to_bits`), so the type can be
+/// `Eq` like the rest of [`EffectDef`]: `0.0` and `-0.0` entries are
+/// unequal as config, though both compile to the same landing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelayedCast {
+    /// The action free-cast at the landing.
+    ///
+    /// # Default
+    ///
+    /// Required (no default).
+    ///
+    /// # Evaluation instant
+    ///
+    /// Resolved at `sim::compile`: an unknown or segmented action is a
+    /// compile error naming the proc.
+    ///
+    /// # Interactions
+    ///
+    /// See [`EffectDef::DelayedCast`].
+    pub action: String,
+    /// Seconds from the firing instant to the landing.
+    ///
+    /// # Default
+    ///
+    /// Required (no default).
+    ///
+    /// # Evaluation instant
+    ///
+    /// A bare literal, checked at `sim::compile`: it must be finite and
+    /// `>= 0` (`-0.0` counts as `0`), or the compile fails naming the
+    /// proc.
+    ///
+    /// # Interactions
+    ///
+    /// `0` lands at the firing instant, after the firing transaction (see
+    /// [`EffectDef::DelayedCast`]).
+    pub after: f64,
+}
+
+impl PartialEq for DelayedCast {
+    fn eq(&self, other: &Self) -> bool {
+        self.action == other.action && self.after.to_bits() == other.after.to_bits()
+    }
+}
+impl Eq for DelayedCast {}
+
 /// Hand-written (P8a discipline, anticipated by the P8 spec): the derived
 /// externally-tagged deserializer already rejected an unknown tag, but in
 /// serde's own vocabulary ("unknown variant `apply_buf`…") — without the
@@ -1907,14 +1997,14 @@ impl<'de> Deserialize<'de> for EffectDef {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         /// The two effect keys, in declaration order — the `known` list
         /// for the did-you-mean.
-        const KNOWN: &[&str] = &["apply_buff", "cast_action", "remove_buff"];
+        const KNOWN: &[&str] = &["apply_buff", "cast_action", "remove_buff", "delayed_cast"];
         struct V;
         impl<'de> serde::de::Visitor<'de> for V {
             type Value = EffectDef;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str(
-                    "an effect entry: `{ \"apply_buff\": … }`, `{ \"cast_action\": … }` \
-                     or `{ \"remove_buff\": … }`",
+                    "an effect entry: `{ \"apply_buff\": … }`, `{ \"cast_action\": … }`, \
+                     `{ \"remove_buff\": … }` or `{ \"delayed_cast\": … }`",
                 )
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -1928,6 +2018,7 @@ impl<'de> Deserialize<'de> for EffectDef {
                         "apply_buff" => EffectDef::ApplyBuff(map.next_value()?),
                         "cast_action" => EffectDef::CastAction(map.next_value()?),
                         "remove_buff" => EffectDef::RemoveBuff(map.next_value()?),
+                        "delayed_cast" => EffectDef::DelayedCast(map.next_value()?),
                         _ if key.starts_with('_') => {
                             map.next_value::<serde::de::IgnoredAny>()?;
                             continue;
@@ -1943,15 +2034,15 @@ impl<'de> Deserialize<'de> for EffectDef {
                     if effect.is_some() {
                         return Err(A::Error::custom(
                             "an effect entry takes exactly one of `apply_buff`, \
-                             `cast_action` or `remove_buff`, got more than one",
+                             `cast_action`, `remove_buff` or `delayed_cast`, got more than one",
                         ));
                     }
                     effect = Some(parsed);
                 }
                 effect.ok_or_else(|| {
                     A::Error::custom(
-                        "an effect entry needs exactly one of `apply_buff`, `cast_action` \
-                         or `remove_buff`",
+                        "an effect entry needs exactly one of `apply_buff`, `cast_action`, \
+                         `remove_buff` or `delayed_cast`",
                     )
                 })
             }
@@ -2818,7 +2909,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string().contains(
-                "an effect entry needs exactly one of `apply_buff`, `cast_action` or `remove_buff`"
+                "an effect entry needs exactly one of `apply_buff`, `cast_action`, `remove_buff` or `delayed_cast`"
             ),
             "got: {e}"
         );
@@ -2833,7 +2924,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string()
-                .contains("an effect entry takes exactly one of `apply_buff`, `cast_action` or `remove_buff`, got more than one"),
+                .contains("an effect entry takes exactly one of `apply_buff`, `cast_action`, `remove_buff` or `delayed_cast`, got more than one"),
             "got: {e}"
         );
     }

@@ -468,6 +468,24 @@ pub enum CompiledEffect {
     /// End every live instance of the buff at this index in
     /// `SimPlan::buffs` (see [`crate::simdef::EffectDef::RemoveBuff`]).
     RemoveBuff(usize),
+    /// Schedule the free cast at this index in
+    /// [`SimPlan::delayed_casts`] (see
+    /// [`crate::simdef::EffectDef::DelayedCast`]).
+    DelayedCast(usize),
+}
+
+/// One compiled [`crate::simdef::EffectDef::DelayedCast`]: the action it
+/// lands and its validated delay. Indexed by
+/// [`CompiledEffect::DelayedCast`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CompiledDelayedCast {
+    /// Index into [`SimPlan::actions`] of the action free-cast at the
+    /// landing.
+    pub action: usize,
+    /// Seconds from the firing to the landing: finite, `>= 0` (a `-0.0`
+    /// is stored as `0.0`).
+    pub after: f64,
 }
 
 /// One compiled [`crate::simdef::ProcDef`].
@@ -595,6 +613,9 @@ pub struct SimPlan {
     /// Procs, compiled, in name-sorted order, with resolved effect
     /// targets.
     pub procs: Vec<CompiledProc>,
+    /// Every [`crate::simdef::EffectDef::DelayedCast`] entry of every
+    /// proc, compiled, in proc then list order.
+    pub delayed_casts: Vec<CompiledDelayedCast>,
     /// Condition name → index into [`SimPlan::buffs`] of the
     /// [`EvUptime::Expected`] buff that drives it. [`compile`] guarantees
     /// at most one driver per such condition.
@@ -698,10 +719,7 @@ impl<'a> SimSymbols<'a> {
                     via = p
                         .cast_action
                         .iter()
-                        .chain(p.effects.iter().filter_map(|e| match e {
-                            EffectDef::CastAction(a) => Some(a),
-                            _ => None,
-                        }))
+                        .chain(p.effects.iter().filter_map(free_cast_target))
                         .find(|a| {
                             simdef
                                 .actions
@@ -1115,12 +1133,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         for (i, seg) in action.segments.iter().enumerate() {
             for effect in &seg.effects {
                 match effect {
-                    EffectDef::CastAction(_) => {
+                    EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                         return Err(PlanError {
                             what: format!(
-                                "action `{name}` segment {i}: a `cast_action` effect is not \
+                                "action `{name}` segment {i}: a `{}` effect is not \
                                  allowed on a segment — an action free-casting an action \
-                                 reopens recursion (A→B→A)"
+                                 reopens recursion (A→B→A)",
+                                effect_key(effect)
                             ),
                         });
                     }
@@ -1167,13 +1186,14 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 // are one link long by construction). A bounded-depth
                 // combo design should be chosen by a config that needs
                 // one — see ROADMAP.md — not guessed at here.
-                EffectDef::CastAction(_) => {
+                EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                     return Err(PlanError {
                         what: format!(
-                            "action `{name}`: a `cast_action` effect is not allowed on an \
+                            "action `{name}`: a `{}` effect is not allowed on an \
                              action — an action free-casting an action reopens recursion \
                              (A→B→A), which the free-cast guard exists to close; a \
-                             bounded-depth chain design is tracked in ROADMAP.md"
+                             bounded-depth chain design is tracked in ROADMAP.md",
+                            effect_key(effect)
                         ),
                     });
                 }
@@ -1311,10 +1331,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         for a in p
             .cast_action
             .iter()
-            .chain(p.effects.iter().filter_map(|e| match e {
-                EffectDef::CastAction(a) => Some(a),
-                _ => None,
-            }))
+            .chain(p.effects.iter().filter_map(free_cast_target))
         {
             if simdef
                 .actions
@@ -1342,6 +1359,25 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     if !simdef.actions.contains_key(a) {
                         return Err(PlanError {
                             what: format!("proc `{name}`: unknown action `{a}` in effects"),
+                        });
+                    }
+                }
+                EffectDef::DelayedCast(d) => {
+                    if !simdef.actions.contains_key(&d.action) {
+                        return Err(PlanError {
+                            what: format!(
+                                "proc `{name}`: unknown action `{}` in a `delayed_cast` effect",
+                                d.action
+                            ),
+                        });
+                    }
+                    if !d.after.is_finite() || d.after < 0.0 {
+                        return Err(PlanError {
+                            what: format!(
+                                "proc `{name}`: `delayed_cast` of `{}`: `after` must be finite \
+                                 and >= 0, got {}",
+                                d.action, d.after
+                            ),
                         });
                     }
                 }
@@ -1483,10 +1519,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             for a in p
                 .cast_action
                 .iter()
-                .chain(p.effects.iter().filter_map(|e| match e {
-                    EffectDef::CastAction(a) => Some(a),
-                    _ => None,
-                }))
+                .chain(p.effects.iter().filter_map(free_cast_target))
             {
                 let free_applies = simdef.actions.get(a).is_some_and(|d| {
                     d.apply_buff.iter().any(|b| b == name)
@@ -1588,8 +1621,8 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 .map(|e| match e {
                     EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                     EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
-                    EffectDef::CastAction(_) => {
-                        unreachable!("`cast_action` on a segment rejected above")
+                    EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
+                        unreachable!("free casts on a segment rejected above")
                     }
                 })
                 .collect();
@@ -1640,8 +1673,8 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 .map(|e| match e {
                     EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                     EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
-                    EffectDef::CastAction(_) => {
-                        unreachable!("`cast_action` on an action rejected above")
+                    EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
+                        unreachable!("free casts on an action rejected above")
                     }
                 })
                 .collect()
@@ -1684,6 +1717,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
     }
 
     let mut procs = Vec::new();
+    let mut delayed_casts = Vec::new();
     for (name, p) in &simdef.procs {
         let chance = compile_sim(
             &p.chance,
@@ -1718,6 +1752,15 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                     EffectDef::CastAction(a) => CompiledEffect::CastAction(action_index(a)),
                     EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
+                    EffectDef::DelayedCast(d) => {
+                        delayed_casts.push(CompiledDelayedCast {
+                            action: action_index(&d.action),
+                            // `-0.0 + 0.0` is `0.0`: the stored delay is
+                            // never negative zero.
+                            after: d.after + 0.0,
+                        });
+                        CompiledEffect::DelayedCast(delayed_casts.len() - 1)
+                    }
                 })
                 .collect()
         };
@@ -1800,10 +1843,30 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         actions,
         buffs,
         procs,
+        delayed_casts,
         rules,
         damage_objective,
         event_order: simdef.defaults.event_order,
     })
+}
+
+/// The action a proc effect free-casts, now or later.
+fn free_cast_target(e: &EffectDef) -> Option<&String> {
+    match e {
+        EffectDef::CastAction(a) => Some(a),
+        EffectDef::DelayedCast(d) => Some(&d.action),
+        _ => None,
+    }
+}
+
+/// An effect's config key, for error messages.
+fn effect_key(e: &EffectDef) -> &'static str {
+    match e {
+        EffectDef::ApplyBuff(_) => "apply_buff",
+        EffectDef::CastAction(_) => "cast_action",
+        EffectDef::RemoveBuff(_) => "remove_buff",
+        EffectDef::DelayedCast(_) => "delayed_cast",
+    }
 }
 
 #[cfg(test)]

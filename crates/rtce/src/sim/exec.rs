@@ -801,6 +801,9 @@ enum Event {
     /// fresh decision while the actor is busy, `poll` seconds after the
     /// decision that scheduled it.
     Poll,
+    /// A [`crate::simdef::EffectDef::DelayedCast`] lands: proc `proc`'s
+    /// free cast of `action` ([`Sim::free_cast`]) runs now.
+    DelayedCast { action: usize, proc: usize },
 }
 
 /// The ordering CLASS of `event` under `order` — the middle key of
@@ -842,7 +845,10 @@ fn class_rank(event: &Event, order: EventOrder) -> u8 {
             | Event::ExpectedAgeOut { .. }
             | Event::PhaseBoundary { .. }
             | Event::Wake
-            | Event::Poll => 1,
+            | Event::Poll
+            // A delayed free cast lands like a proc's effect, not a
+            // rotation cast's completion: the rest class.
+            | Event::DelayedCast { .. } => 1,
         },
     }
 }
@@ -2495,8 +2501,8 @@ impl<'a> Sim<'a, '_> {
                 // A→B→A recursion the free-cast guard closed), so no
                 // `SimPlan` it produced can reach this arm — and
                 // `compile` is the only constructor of one.
-                CompiledEffect::CastAction(_) => {
-                    unreachable!("sim::compile rejects `cast_action` effects on actions")
+                CompiledEffect::CastAction(_) | CompiledEffect::DelayedCast(_) => {
+                    unreachable!("sim::compile rejects free-cast effects on actions")
                 }
             }
         }
@@ -4607,6 +4613,16 @@ impl<'a> Sim<'a, '_> {
                 CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, None)?,
                 CompiledEffect::CastAction(ai) => self.free_cast(ai, pi)?,
                 CompiledEffect::RemoveBuff(bi) => self.remove_buff(bi)?,
+                CompiledEffect::DelayedCast(di) => {
+                    let d = sim_plan.delayed_casts[di];
+                    self.schedule(
+                        self.time + d.after,
+                        Event::DelayedCast {
+                            action: d.action,
+                            proc: pi,
+                        },
+                    )?;
+                }
             }
         }
         Ok(())
@@ -4764,6 +4780,7 @@ impl<'a> Sim<'a, '_> {
                 }
                 Event::Wake => {}
                 Event::Poll => self.poll_pending = false,
+                Event::DelayedCast { action, proc } => self.free_cast(action, proc)?,
             }
             // No cast BEGINS at or after the horizon — only already
             // committed ones complete.
@@ -4841,6 +4858,10 @@ impl<'a> Sim<'a, '_> {
             }
             Event::Wake => "a rotation wake".to_string(),
             Event::Poll => "a decision poll".to_string(),
+            Event::DelayedCast { action, proc } => format!(
+                "delayed free cast of `{}` from proc `{}`",
+                self.sim_plan.actions[action].name, self.sim_plan.procs[proc].name
+            ),
         };
         PlanError {
             what: format!(
