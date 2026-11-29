@@ -530,6 +530,18 @@ their shape. Three groups:
 - **A delayed landing's damage is EV/branch-blended in Monte Carlo too**,
   the free-cast scope limit `cast_action` already has.
 
+## `travel` (Unreleased) — open debt
+- **Monte Carlo only.** `Mode::Expected` refuses a plan with travel: an
+  expected-value proc roll at a later instant (its weights carried to
+  the impact, its expected-uptime log entry there) is not modeled.
+- **Segmented actions can't travel** (a compile error): each segment's
+  landing would need its own impact.
+- **A literal.** Travel that depends on distance or a stat would need
+  an expression evaluated at the landing.
+- **Coincident impacts from one landing** cannot happen (one impact per
+  cast); impacts of different casts at one instant resolve by `seq`,
+  unpinned against each other.
+
 ## Deferred out of P6 (v1 sequencing scope)
 - **Multi-target/AoE.** Packs stay approximated by target-profile stats;
   the timeline executor has no notion of more than one target.

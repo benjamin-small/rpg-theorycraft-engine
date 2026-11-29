@@ -365,6 +365,8 @@ pub struct CompiledAction {
     /// one, else [`crate::simdef::SimDefaults::proc_rolls`]. See the
     /// config field for the semantics.
     pub crit_rolls: ProcRolls,
+    /// [`crate::simdef::ActionDef::travel`], `0.0` when absent.
+    pub travel: f64,
     /// The compiled segments, in order; empty for an unsegmented action.
     /// See [`crate::simdef::ActionDef::segments`].
     pub segments: Vec<CompiledSegment>,
@@ -1125,6 +1127,20 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             }
             _ => {}
         }
+        if let Some(t) = action.travel {
+            if !t.is_finite() || t < 0.0 {
+                return Err(PlanError {
+                    what: format!("action `{name}`: `travel` must be finite and >= 0, got {t}"),
+                });
+            }
+            if t > 0.0 && !action.segments.is_empty() {
+                return Err(PlanError {
+                    what: format!(
+                        "action `{name}`: `travel` on a segmented action is not supported"
+                    ),
+                });
+            }
+        }
         if !action.segments.is_empty() && action.damage.is_some() {
             return Err(PlanError {
                 what: format!(
@@ -1697,6 +1713,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             effects,
             measure: action_measure,
             crit_rolls: a.crit_rolls.unwrap_or(simdef.defaults.proc_rolls),
+            travel: a.travel.unwrap_or(0.0),
             segments,
         });
     }
@@ -1937,6 +1954,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1.0 / base_aps".into()),
@@ -1957,6 +1975,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -2914,6 +2933,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
