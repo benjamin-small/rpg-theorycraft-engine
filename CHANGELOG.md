@@ -21,7 +21,19 @@ of a buff instead of all of them.
 **Projectile travel.** An action's hit procs can roll at its impact,
 seconds after it lands, in the world the impact lands in.
 
+**Action queue.** A higher-priority rule coming off cooldown within a
+short window holds the rotation instead of letting a lower rule start,
+the way SimulationCraft waits for it.
+
 ### Added
+- `SimDefaults::queue_window` (default absent = no queueing; a finite
+  number `> 0`, read at compile time): at a decision outside a cast, a
+  rule whose `when` holds and whose cooldown and cost are both ready
+  within `queue_window` seconds stops the scan — no lower rule is cast —
+  and a wake is scheduled for it. The GCD lock alone never queues, a
+  never-payable cost never queues, and every decision while waiting
+  scans afresh (so a gain during the wait releases it early). Pinned by
+  `tests/queue_window.rs`.
 - `ActionDef::travel` (default absent = `0` = no travel; a literal,
   finite, `>= 0`): the cast's `on_hit`, `on_crit` and `on_non_crit`
   procs roll `travel` seconds after it lands, against the crit outcome

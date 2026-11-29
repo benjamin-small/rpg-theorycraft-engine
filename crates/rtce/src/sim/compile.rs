@@ -596,6 +596,9 @@ pub struct SimPlan {
     pub gcd_remaining_slot: usize,
     /// [`crate::simdef::SimDefaults::poll`], validated (finite, `> 0`).
     pub poll: Option<f64>,
+    /// [`crate::simdef::SimDefaults::queue_window`], validated (finite,
+    /// `> 0`).
+    pub queue_window: Option<f64>,
     /// Whether any rule is [`CompiledRule::while_casting`].
     pub any_while_casting: bool,
     /// First slot of the `objective.<name>` region: one slot per Plan
@@ -1034,6 +1037,14 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         if !(p.is_finite() && p > 0.0) {
             return Err(PlanError {
                 what: format!("`defaults.poll` must be a finite number > 0, got {p}"),
+            });
+        }
+    }
+    // `defaults.queue_window`: a plain finite number > 0.
+    if let Some(q) = simdef.defaults.queue_window {
+        if !(q.is_finite() && q > 0.0) {
+            return Err(PlanError {
+                what: format!("`defaults.queue_window` must be a finite number > 0, got {q}"),
             });
         }
     }
@@ -1861,6 +1872,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         segments_done_slot: syms.segments_done_slot,
         gcd_remaining_slot: syms.gcd_remaining_slot,
         poll: simdef.defaults.poll,
+        queue_window: simdef.defaults.queue_window,
         any_while_casting: rotation.rules.iter().any(|r| r.while_casting),
         objective_base: syms.objective_base,
         slot_width: syms.slot_width(),

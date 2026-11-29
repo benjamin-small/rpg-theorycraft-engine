@@ -188,6 +188,49 @@ pub struct SimDefaults {
     ///   starts nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll: Option<f64>,
+    /// The action-queue window, in seconds: at a rotation decision, a rule
+    /// whose `when` holds and whose ONLY blockers are its action's
+    /// cooldown and its cost's regeneration, both ready within
+    /// `queue_window` seconds, is QUEUED — the scan stops there, no
+    /// lower-ranked rule is cast, and the decision re-runs when it is
+    /// ready. This is how SimulationCraft waits for a higher-priority
+    /// spell coming off cooldown instead of starting a lower one (its
+    /// logs: a Fire Blast 0.24s from ready holds the Fireball behind it;
+    /// one 0.26s away does not).
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`) = no queueing: a blocked rule is skipped and the
+    /// next one is tried, the pre-queue behavior, byte-identical for every
+    /// config that does not name it.
+    ///
+    /// # Evaluation instant
+    ///
+    /// A plain finite number `> 0`, read at compile time (anything else
+    /// fails closed there). Applied at every rotation decision outside a
+    /// cast: the rule's ready time is `max(cooldown ready, cost payable)`
+    /// as of that decision, and the rule is queued when
+    /// `now < ready <= now + queue_window`. Queueing schedules a wake at
+    /// the ready time (or the GCD's end, if later) and draws no RNG.
+    ///
+    /// # Interactions
+    ///
+    /// - **Rule order.** Only rules ABOVE the first one eligible now can
+    ///   queue: an eligible rule earlier in the scan is cast as before.
+    /// - **GCD.** The lock alone never queues: a GCD-bound rule held only
+    ///   by the lock is skipped as before, so an off-GCD rule below it can
+    ///   still fire in the lock.
+    /// - **Never payable** (a cost with no regeneration to reach it):
+    ///   never queued.
+    /// - **Re-checked, not committed.** Every decision while waiting (an
+    ///   event's, a [`SimDefaults::poll`]'s, the wake's) scans afresh, so
+    ///   the queued rule fires as soon as it is ready — earlier than the
+    ///   predicted time if a gain arrives first — and a rule whose `when`
+    ///   turned false meanwhile is dropped.
+    /// - **Mid-cast scans** ([`crate::simdef::Rule::while_casting`]) never
+    ///   queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_window: Option<f64>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this block.
@@ -199,8 +242,14 @@ impl SimDefaults {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
     /// Staleness here only degrades the did-you-mean, never
     /// correctness — see `config_keys`' module docs ("Staleness").
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
-        &["measure", "event_order", "proc_rolls", "gcd", "poll"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &[
+        "measure",
+        "event_order",
+        "proc_rolls",
+        "gcd",
+        "poll",
+        "queue_window",
+    ];
 
     /// `true` when serializing this block would write nothing a reader
     /// needs: every knob at its default AND no `_` annotations to carry
