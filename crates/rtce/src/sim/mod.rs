@@ -25,6 +25,20 @@
 //!   values (the winner's cost is checked with both at `0`). A
 //!   proc-fired free cast at one of a segmented cast's landings reads
 //!   that cast's values.
+//! - `gcd_remaining` — reserved word; seconds until the global cooldown
+//!   lock releases ([`crate::simdef::SimDefaults::gcd`]), `0` when it
+//!   is not held.
+//! - `cast_remaining` — reserved word; seconds until the in-flight
+//!   ROTATION cast's in-flight part lands: its completion, or for a
+//!   segmented cast the in-flight segment's landing. `0` when no cast is
+//!   in flight. An in-cast action ([`crate::simdef::Rule::while_casting`])
+//!   is never the in-flight cast: inside it, and at the decision that
+//!   begins it, this word describes the cast it runs inside.
+//! - `casting.<action>` — `1.0` while `<action>` is the in-flight
+//!   rotation cast (as for `cast_remaining`), else `0.0`.
+//! - `prev_gcd.<action>` — `1.0` when `<action>` is the most recent
+//!   GCD-BOUND cast to begin (free casts and off-GCD actions never
+//!   change it), else `0.0`; all `0` before the first.
 //! - each resource, by its bare name — the resource's current amount.
 //! - `cooldown.<action>` — seconds remaining before `<action>` is off
 //!   cooldown (`0` = ready).
@@ -338,7 +352,8 @@
 //! ```text
 //! [ time, duration, resources…, cooldown.<action>…, buff.<buff>…,
 //!   buff_remaining.<buff>…, casts.<action>…, stacks.<buff>…,
-//!   segments_done, segments_remain, objective.<name>… ]
+//!   segments_done, segments_remain, gcd_remaining, cast_remaining,
+//!   casting.<action>…, prev_gcd.<action>…, objective.<name>… ]
 //! ```
 //!
 //! The `objective.<name>…` region is one slot per `Plan` objective in

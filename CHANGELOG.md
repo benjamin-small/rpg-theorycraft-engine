@@ -7,6 +7,29 @@ until then, per semver's "anything goes" pre-1.0 clause).
 
 ## [Unreleased]
 
+**In-cast actions and decision polling.** An instant, off-GCD action can
+begin while another cast is in flight (SimulationCraft's
+`use_while_casting`), and the rotation can re-decide on a fixed interval
+while the actor is busy, so a rule can react to time passing inside a
+cast or the GCD lock.
+
+### Added
+- `Rule::while_casting` (default `false`): mid-cast decisions scan only
+  these rules; the action must be instant, unsegmented and off the GCD,
+  and runs its whole cast pipeline without disturbing the cast in
+  flight (its cost, cooldown, completion and `cast_start` snapshot).
+- `SimDefaults::poll` (default absent = no polling): seconds between
+  decisions while a cast is in flight (when a rule is `while_casting`)
+  or the GCD lock is held. Polls draw no RNG.
+- Sim words `gcd_remaining`, `cast_remaining` (reserved), and ranges
+  `casting.<action>`, `prev_gcd.<action>`, appended after the segment
+  words (the objective region moves up).
+
+### Changed
+- `Rule` has a new public field, so struct literals need
+  `while_casting: false`. Configs that name neither new key run
+  byte-identically.
+
 ## [0.12.0] — 2026-11-28
 
 **Simulation event streams.** Capture one deterministic or sampled fight

@@ -154,6 +154,40 @@ pub struct SimDefaults {
     ///   a decision of the rotation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gcd: Option<NumOrExpr>,
+    /// The re-decision interval, in seconds, while the actor is BUSY: a
+    /// cast is in flight, or the GCD lock is held. Every `poll` seconds
+    /// the rotation is decided again, so an off-GCD rule (or a
+    /// [`Rule::while_casting`] one) whose `when` turns true with the
+    /// passage of time alone — `cast_remaining < 0.2`, say — fires within
+    /// one interval of turning true, the way SimulationCraft polls its
+    /// off-GCD actions.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`) = no polling: decisions run only after queue
+    /// events, the pre-poll behavior, byte-identical for every config
+    /// that does not name it.
+    ///
+    /// # Evaluation instant
+    ///
+    /// A plain finite number `> 0`, read at compile time (anything else
+    /// fails closed there). A poll is scheduled after a decision that
+    /// leaves the actor busy, `poll` seconds later, when none is already
+    /// pending; it is a queue event of the rest class (see
+    /// [`EventOrder`]) that resolves nothing itself, and the decision
+    /// after it is the ordinary one. Polls draw no RNG.
+    ///
+    /// # Interactions
+    ///
+    /// - **What a poll can start.** Mid-cast, only `while_casting` rules
+    ///   (and polls are scheduled mid-cast only when some rule is
+    ///   `while_casting`). In the GCD lock, any rule the lock does not
+    ///   hold back: off-GCD actions, exactly as at an event-driven
+    ///   decision in the lock.
+    /// - **Horizon.** Like every event, a poll at or past `duration`
+    ///   starts nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll: Option<f64>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this block.
@@ -166,7 +200,7 @@ impl SimDefaults {
     /// Staleness here only degrades the did-you-mean, never
     /// correctness — see `config_keys`' module docs ("Staleness").
     pub(crate) const KNOWN_KEYS: &'static [&'static str] =
-        &["measure", "event_order", "proc_rolls", "gcd"];
+        &["measure", "event_order", "proc_rolls", "gcd", "poll"];
 
     /// `true` when serializing this block would write nothing a reader
     /// needs: every knob at its default AND no `_` annotations to carry
@@ -2161,6 +2195,35 @@ pub struct Rule {
     ///   proc-applied buff, say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupt_if: Option<String>,
+    /// Whether this rule may BEGIN its action while another cast is in
+    /// flight — SimulationCraft's `use_while_casting`.
+    ///
+    /// - **Default:** `false`: no rule begins while a cast is in flight,
+    ///   the pre-existing behavior.
+    /// - **Instant:** a decision made while a cast is in flight — after
+    ///   any queue event during the cast, and at each
+    ///   [`SimDefaults::poll`] — scans ONLY `while_casting` rules, in
+    ///   priority order, through the ordinary `when` → cooldown → cost
+    ///   gates; the first eligible one begins at that instant. It runs
+    ///   the whole cast pipeline (cost, cooldown, `gain`, damage,
+    ///   effects, proc rolls) and completes at once, being instant; a
+    ///   decision chains (the instant-chain limit applies) until no
+    ///   `while_casting` rule is eligible. Outside a cast the rule is an
+    ///   ordinary rule.
+    /// - **Interactions:** the action must be INSTANT and OFF the GCD —
+    ///   `cast_time` the literal `"0"`, no `segments`, and its resolved
+    ///   `gcd` absent or literal `0` — and the rule may not
+    ///   `interrupt`; anything else is a compile error naming the rule.
+    ///   The cast in flight is untouched: its cost, cooldown and
+    ///   completion time stand, a `cast_start` snapshot it captured is
+    ///   still what it lands with, and `casting.<action>` /
+    ///   `cast_remaining` keep describing it (also to the in-cast
+    ///   action's own effects and procs). `segments_done` /
+    ///   `segments_remain` read `0` inside the in-cast action, as at any
+    ///   decision. `prev_gcd.<action>` is not changed (the action is off
+    ///   the GCD).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub while_casting: bool,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this rule's position
@@ -2173,8 +2236,13 @@ impl Rule {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
     /// Staleness here only degrades the did-you-mean, never
     /// correctness — see `config_keys`' module docs ("Staleness").
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
-        &["action", "when", "interrupt", "interrupt_if"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &[
+        "action",
+        "when",
+        "interrupt",
+        "interrupt_if",
+        "while_casting",
+    ];
 }
 
 /// Verbatim from docs/superpowers/specs/2026-07-22-p6-sequencing-design.md
