@@ -3159,6 +3159,15 @@ impl<'a> Sim<'a, '_> {
                     if wake.is_none_or(|(t, _)| candidate < t) {
                         wake = Some((candidate, ridx));
                     }
+                    // `defaults.queue_window`: the rule's own blockers
+                    // (cooldown, cost), NOT the GCD lock, ready soon —
+                    // wait for it rather than cast below it.
+                    if let (Some(q), false) = (sim_plan.queue_window, in_cast_scan) {
+                        let own = rt.max(self.actions[rule.action].cooldown_ready_at);
+                        if own > now && own <= now + q {
+                            break; // `wake` already holds the earliest.
+                        }
+                    }
                 }
             }
 
