@@ -18,7 +18,18 @@ an action seconds later (a projectile's travel, a meteor's fall),
 measured in the world where it lands, and an effect can spend one stack
 of a buff instead of all of them.
 
+**Projectile travel.** An action's hit procs can roll at its impact,
+seconds after it lands, in the world the impact lands in.
+
 ### Added
+- `ActionDef::travel` (default absent = `0` = no travel; a literal,
+  finite, `>= 0`): the cast's `on_hit`, `on_crit` and `on_non_crit`
+  procs roll `travel` seconds after it lands, against the crit outcome
+  sampled at the landing; damage, `gain`, the action's effects and its
+  `on_cast` procs stay at the landing. The impact is its own event in
+  the rest class under `completions_first`, and one past the horizon
+  never happens. Monte Carlo only: `Mode::Expected` refuses a plan with
+  travel, and a segmented action with travel is a compile error.
 - `EffectDef::DelayedCast` (`{ "delayed_cast": { "action": "comet",
   "after": 2.0 } }`, proc-only like `cast_action`): the free cast runs
   `after` seconds (a literal, finite, `>= 0`) after the proc fires, as
@@ -47,6 +58,8 @@ of a buff instead of all of them.
 - `Rule` has a new public field, so struct literals need
   `while_casting: false`. Configs that name none of the new keys run
   byte-identically.
+- `ActionDef` and `CompiledAction` have a new public field (`travel`),
+  so struct literals need it.
 - `EffectDef` and `CompiledEffect` gain a variant (both are
   `#[non_exhaustive]`).
 

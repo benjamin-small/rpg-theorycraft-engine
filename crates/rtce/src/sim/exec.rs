@@ -559,6 +559,15 @@ fn run_internal<'a>(
             if let Some(why) = &sim_plan.ev_inexact_removal {
                 return Err(PlanError { what: why.clone() });
             }
+            if let Some(a) = sim_plan.actions.iter().find(|a| a.travel > 0.0) {
+                return Err(PlanError {
+                    what: format!(
+                        "action `{}` has `travel`, which Mode::Expected does not model: \
+                         run it in Mode::MonteCarlo",
+                        a.name
+                    ),
+                });
+            }
             let scratch = SimScratch::new(plan, sim_plan);
             let mut sim = Sim::new(plan, sim_plan, build, scenario, duration, scratch, None)?;
             if let Some((_, sink)) = trace {
@@ -804,6 +813,17 @@ enum Event {
     /// A [`crate::simdef::EffectDef::DelayedCast`] lands: proc `proc`'s
     /// free cast of `action` ([`Sim::free_cast`]) runs now.
     DelayedCast { action: usize, proc: usize },
+    /// A travelling cast of `action` ([`crate::simdef::ActionDef::travel`])
+    /// hits: its hit procs roll now against `crit`, the outcome sampled at
+    /// its landing, with `hits` measured at `measured_at`. `cast_id` is
+    /// the landing cast's trace id.
+    Impact {
+        action: usize,
+        crit: CritOutcome,
+        hits: f64,
+        measured_at: f64,
+        cast_id: Option<u64>,
+    },
 }
 
 /// The ordering CLASS of `event` under `order` — the middle key of
@@ -847,8 +867,10 @@ fn class_rank(event: &Event, order: EventOrder) -> u8 {
             | Event::Wake
             | Event::Poll
             // A delayed free cast lands like a proc's effect, not a
-            // rotation cast's completion: the rest class.
-            | Event::DelayedCast { .. } => 1,
+            // rotation cast's completion: the rest class. So does a
+            // travelling cast's impact.
+            | Event::DelayedCast { .. }
+            | Event::Impact { .. } => 1,
         },
     }
 }
@@ -3730,14 +3752,20 @@ impl<'a> Sim<'a, '_> {
                 self.roll_procs_mc(Trigger::OnCast, always, action, None)?;
             }
             if let Some(d) = damage_measure {
-                self.roll_procs_mc(Trigger::OnHit, always, action, Some(d))?;
-                self.roll_procs_mc(Trigger::OnCrit, crit, action, Some(d))?;
-                // The non-crit gate is the complement of the SAME outcome.
-                let non_crit = match crit {
-                    CritOutcome::Shared(b) => CritOutcome::Shared(!b),
-                    counted @ CritOutcome::Counted { .. } => counted,
-                };
-                self.roll_procs_mc(Trigger::OnNonCrit, non_crit, action, Some(d))?;
+                let travel = self.sim_plan.actions[action].travel;
+                if travel > 0.0 {
+                    // The hit procs wait for the impact (ActionDef::travel).
+                    let impact = Event::Impact {
+                        action,
+                        crit,
+                        hits: d.hits,
+                        measured_at: d.measured_at,
+                        cast_id: self.traced_cast_id(),
+                    };
+                    self.schedule(self.time + travel, impact)?;
+                } else {
+                    self.roll_hit_procs_mc(crit, action, d)?;
+                }
             }
         } else {
             let shared = CritWeight::Shared(1.0);
@@ -4663,6 +4691,52 @@ impl<'a> Sim<'a, '_> {
         Ok(())
     }
 
+    /// Monte Carlo's hit-trigger rolls for one landing (or its impact):
+    /// `on_hit`, then `on_crit` against `crit`, then `on_non_crit`
+    /// against its complement.
+    fn roll_hit_procs_mc(
+        &mut self,
+        crit: CritOutcome,
+        action: usize,
+        d: &DamageMeasure,
+    ) -> Result<(), PlanError> {
+        self.roll_procs_mc(Trigger::OnHit, CritOutcome::Shared(true), action, Some(d))?;
+        self.roll_procs_mc(Trigger::OnCrit, crit, action, Some(d))?;
+        // The non-crit gate is the complement of the SAME outcome.
+        let non_crit = match crit {
+            CritOutcome::Shared(b) => CritOutcome::Shared(!b),
+            counted @ CritOutcome::Counted { .. } => counted,
+        };
+        self.roll_procs_mc(Trigger::OnNonCrit, non_crit, action, Some(d))
+    }
+
+    /// [`Event::Impact`]: a travelling cast's hit procs roll now, traced
+    /// under the landing cast's id.
+    fn impact(
+        &mut self,
+        action: usize,
+        crit: CritOutcome,
+        hits: f64,
+        measured_at: f64,
+        cast_id: Option<u64>,
+    ) -> Result<(), PlanError> {
+        let outer = self.traced_cast_id();
+        if let Some(trace) = &mut self.trace {
+            trace.cast_id = cast_id;
+        }
+        let d = DamageMeasure {
+            hits,
+            crit_chance: None,
+            measured_at,
+            part: Part::Whole,
+        };
+        self.roll_hit_procs_mc(crit, action, &d)?;
+        if let Some(trace) = &mut self.trace {
+            trace.cast_id = outer;
+        }
+        Ok(())
+    }
+
     /// A proc-triggered free cast: gains + damage + the action's own
     /// [`crate::simdef::ActionDef::effects`] (P7d), and NOT cost,
     /// cooldown, or any further proc roll (which avoids reentrancy). That
@@ -4816,6 +4890,13 @@ impl<'a> Sim<'a, '_> {
                 Event::Wake => {}
                 Event::Poll => self.poll_pending = false,
                 Event::DelayedCast { action, proc } => self.free_cast(action, proc)?,
+                Event::Impact {
+                    action,
+                    crit,
+                    hits,
+                    measured_at,
+                    cast_id,
+                } => self.impact(action, crit, hits, measured_at, cast_id)?,
             }
             // No cast BEGINS at or after the horizon — only already
             // committed ones complete.
@@ -4897,6 +4978,9 @@ impl<'a> Sim<'a, '_> {
                 "delayed free cast of `{}` from proc `{}`",
                 self.sim_plan.actions[action].name, self.sim_plan.procs[proc].name
             ),
+            Event::Impact { action, .. } => {
+                format!("impact of `{}`", self.sim_plan.actions[action].name)
+            }
         };
         PlanError {
             what: format!(
@@ -5147,6 +5231,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -5255,6 +5340,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -5363,6 +5449,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -5418,6 +5505,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -5488,6 +5576,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -5508,6 +5597,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -5575,6 +5665,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -5690,6 +5781,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -5707,6 +5799,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -5831,6 +5924,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -5937,6 +6031,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -6030,6 +6125,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -6047,6 +6143,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -6186,6 +6283,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -6265,6 +6363,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -6365,6 +6464,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -6382,6 +6482,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -6506,6 +6607,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -6581,6 +6683,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -6744,6 +6847,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -6869,6 +6973,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7167,6 +7272,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7276,6 +7382,7 @@ mod tests {
                     ActionDef {
                         gcd: None,
                         crit_rolls: None,
+                        travel: None,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("1".into()),
@@ -7370,6 +7477,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7387,6 +7495,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -7472,6 +7581,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7543,6 +7653,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7696,6 +7807,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7716,6 +7828,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -7851,6 +7964,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8518,6 +8632,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8628,6 +8743,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9007,6 +9123,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -9161,6 +9278,7 @@ mod tests {
                     ActionDef {
                         gcd: None,
                         crit_rolls: None,
+                        travel: None,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("0".into()),
@@ -9523,6 +9641,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -9542,6 +9661,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10567,6 +10687,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some(cast_time.into()),
@@ -10592,6 +10713,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some(cast_time.into()),
@@ -12224,6 +12346,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -12244,6 +12367,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -15169,6 +15293,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -15377,6 +15502,7 @@ mod tests {
                     ActionDef {
                         gcd: None,
                         crit_rolls: None,
+                        travel: None,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("1".into()),
@@ -15516,6 +15642,7 @@ mod tests {
                 ActionDef {
                     gcd: None,
                     crit_rolls: None,
+                    travel: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),

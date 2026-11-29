@@ -843,6 +843,38 @@ pub struct ActionDef {
     ///   scope: they keep their unsampled expected damage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crit_rolls: Option<ProcRolls>,
+    /// Seconds between this action's landing and its IMPACT: a
+    /// projectile's travel. The cast's `on_hit`, `on_crit` and
+    /// `on_non_crit` procs roll at the impact, against the crit outcome
+    /// sampled at the landing, in the world the impact lands in.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (or `0`) = no travel: the hit procs roll in the landing's
+    /// own transaction, exactly as before this field existed.
+    ///
+    /// # Evaluation instant
+    ///
+    /// A bare literal, read at `sim::compile` (finite and `>= 0`, else a
+    /// compile error). The crit outcome (and, under `crit_rolls:
+    /// per_hit`, the crit count) and the measured `hits_per_use` are
+    /// taken at the landing; each proc's `chance`, ICD gate and effects
+    /// are read at the impact, `travel` seconds later.
+    ///
+    /// # Interactions
+    ///
+    /// - Moves only the HIT procs. The damage, `gain`, the action's own
+    ///   `effects` and its `on_cast` procs stay at the landing.
+    /// - The impact is its own event, in the rest class under
+    ///   [`EventOrder::CompletionsFirst`] (like a delayed free cast). An
+    ///   impact past the horizon never happens; one exactly at it does.
+    /// - `Mode::Expected` refuses a plan with any travel (a run error):
+    ///   an expected-value roll at a later instant is not modeled.
+    /// - A segmented action with travel is a compile error (out of
+    ///   scope). A proc-fired free cast of this action rolls no procs, so
+    ///   travel does nothing for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub travel: Option<f64>,
     /// Buffs this action applies when its cast COMPLETES — one
     /// application per entry, in list order.
     ///
@@ -1050,6 +1082,7 @@ impl ActionDef {
         "apply_buff",
         "effects",
         "crit_rolls",
+        "travel",
         "segments",
     ];
 }
