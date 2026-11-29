@@ -3136,8 +3136,8 @@ impl<'a> Sim<'a, '_> {
             let mut chosen: Option<usize> = None;
             let mut wake: Option<(f64, usize)> = None;
 
-            for ridx in 0..sim_plan.rules.len() {
-                if in_cast_scan && !sim_plan.rules[ridx].while_casting {
+            for (ridx, rule) in sim_plan.rules.iter().enumerate() {
+                if in_cast_scan && !rule.while_casting {
                     continue;
                 }
                 let Some((cd_ready, afford)) =
