@@ -13,9 +13,10 @@ begin while another cast is in flight (SimulationCraft's
 while the actor is busy, so a rule can react to time passing inside a
 cast or the GCD lock.
 
-**Delayed free casts.** A proc can free-cast an action seconds later
-(a projectile's travel, a meteor's fall), measured in the world where
-it lands.
+**Delayed free casts and single-stack removal.** A proc can free-cast
+an action seconds later (a projectile's travel, a meteor's fall),
+measured in the world where it lands, and an effect can spend one stack
+of a buff instead of all of them.
 
 ### Added
 - `EffectDef::DelayedCast` (`{ "delayed_cast": { "action": "comet",
@@ -25,6 +26,12 @@ it lands.
   `casts.<action>` at the landing, and a landing past the horizon never
   happens. `SimPlan::delayed_casts` holds the compiled entries
   (`CompiledEffect::DelayedCast` indexes it).
+- `EffectDef::RemoveStack` (`{ "remove_stack": "charge" }`, on actions,
+  segments and procs): ends the one live instance that would expire
+  first; on the last one it is `remove_buff`. Every `remove_buff` guard
+  applies (EV refuses a proc that spends a buff a rule reads; an
+  `ev_uptime: expected` buff cannot lose one). A `BuffChanged` event
+  reports it as `removed` with the stacks left.
 - `Rule::while_casting` (default `false`): mid-cast decisions scan only
   these rules; the action must be instant, unsegmented and off the GCD,
   and runs its whole cast pipeline without disturbing the cast in

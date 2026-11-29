@@ -468,6 +468,9 @@ pub enum CompiledEffect {
     /// End every live instance of the buff at this index in
     /// `SimPlan::buffs` (see [`crate::simdef::EffectDef::RemoveBuff`]).
     RemoveBuff(usize),
+    /// End one live instance of the buff at this index in
+    /// `SimPlan::buffs` (see [`crate::simdef::EffectDef::RemoveStack`]).
+    RemoveStack(usize),
     /// Schedule the free cast at this index in
     /// [`SimPlan::delayed_casts`] (see
     /// [`crate::simdef::EffectDef::DelayedCast`]).
@@ -708,9 +711,9 @@ impl<'a> SimSymbols<'a> {
         }
         let mut ev_removal_watch = BTreeMap::new();
         let removes = |effects: &[EffectDef], b: &str| {
-            effects
-                .iter()
-                .any(|e| matches!(e, EffectDef::RemoveBuff(x) if x == b))
+            effects.iter().any(
+                |e| matches!(e, EffectDef::RemoveBuff(x) | EffectDef::RemoveStack(x) if x == b),
+            )
         };
         for (pname, p) in &simdef.procs {
             for (bname, b) in &simdef.buffs {
@@ -1143,7 +1146,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                             ),
                         });
                     }
-                    EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) => {
+                    EffectDef::ApplyBuff(b)
+                    | EffectDef::RemoveBuff(b)
+                    | EffectDef::RemoveStack(b) => {
                         if !simdef.buffs.contains_key(b) {
                             return Err(PlanError {
                                 what: format!(
@@ -1197,7 +1202,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         ),
                     });
                 }
-                EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) => {
+                EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) | EffectDef::RemoveStack(b) => {
                     if !simdef.buffs.contains_key(b) {
                         return Err(PlanError {
                             what: format!("action `{name}`: unknown buff `{b}` in effects"),
@@ -1348,7 +1353,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         }
         for effect in &p.effects {
             match effect {
-                EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) => {
+                EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) | EffectDef::RemoveStack(b) => {
                     if !simdef.buffs.contains_key(b) {
                         return Err(PlanError {
                             what: format!("proc `{name}`: unknown buff `{b}` in effects"),
@@ -1472,9 +1477,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             }
         }
         let removed_by = |effects: &[EffectDef]| {
-            effects
-                .iter()
-                .any(|e| matches!(e, EffectDef::RemoveBuff(x) if x == name))
+            effects.iter().any(
+                |e| matches!(e, EffectDef::RemoveBuff(x) | EffectDef::RemoveStack(x) if x == name),
+            )
         };
         let remover = simdef
             .actions
@@ -1494,7 +1499,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             return Err(PlanError {
                 what: format!(
                     "buff `{name}`: `ev_uptime: expected` cannot be the target of a \
-                     `remove_buff` effect ({remover} removes it) — a removal has no \
+                     `remove_buff` or `remove_stack` effect ({remover} removes it) — a removal has no \
                      defined meaning on the expected-uptime roll log yet"
                 ),
             });
@@ -1621,6 +1626,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 .map(|e| match e {
                     EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                     EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
+                    EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
                     EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                         unreachable!("free casts on a segment rejected above")
                     }
@@ -1673,6 +1679,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 .map(|e| match e {
                     EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                     EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
+                    EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
                     EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                         unreachable!("free casts on an action rejected above")
                     }
@@ -1752,6 +1759,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                     EffectDef::CastAction(a) => CompiledEffect::CastAction(action_index(a)),
                     EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
+                    EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
                     EffectDef::DelayedCast(d) => {
                         delayed_casts.push(CompiledDelayedCast {
                             action: action_index(&d.action),
@@ -1865,6 +1873,7 @@ fn effect_key(e: &EffectDef) -> &'static str {
         EffectDef::ApplyBuff(_) => "apply_buff",
         EffectDef::CastAction(_) => "cast_action",
         EffectDef::RemoveBuff(_) => "remove_buff",
+        EffectDef::RemoveStack(_) => "remove_stack",
         EffectDef::DelayedCast(_) => "delayed_cast",
     }
 }

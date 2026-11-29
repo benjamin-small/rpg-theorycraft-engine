@@ -2496,6 +2496,7 @@ impl<'a> Sim<'a, '_> {
             match *effect {
                 CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, Some(world))?,
                 CompiledEffect::RemoveBuff(bi) => self.remove_buff(bi)?,
+                CompiledEffect::RemoveStack(bi) => self.remove_stack(bi)?,
                 // `sim::compile` rejects a `cast_action` effect on an
                 // action (an action free-casting an action reopens the
                 // A→B→A recursion the free-cast guard closed), so no
@@ -2537,6 +2538,39 @@ impl<'a> Sim<'a, '_> {
         self.active_buff_set.retain(|&x| x != bi);
         self.trace_buff(bi, BuffChange::Removed, None, self.traced_cast_id());
         self.refresh_after_change()
+    }
+
+    /// End ONE live instance of `bi` now — the
+    /// [`crate::simdef::EffectDef::RemoveStack`] effect: the one that
+    /// would expire first, the earliest applied on a tie. On the last
+    /// instance this IS [`Sim::remove_buff`]. Otherwise one state change
+    /// through the same transaction; the generation bump stales the
+    /// pending `BuffExpire`, and a fresh one is scheduled at the
+    /// survivors' earliest expiry (the one-live-expiry invariant).
+    fn remove_stack(&mut self, bi: usize) -> Result<(), PlanError> {
+        debug_assert!(
+            !self.ev_expected[bi],
+            "sim::compile rejects removing an `ev_uptime: expected` buff"
+        );
+        if self.buffs[bi].instances.len() <= 1 {
+            return self.remove_buff(bi);
+        }
+        let (i, _) = self.earliest_expiry(bi).expect("two or more instances");
+        self.flush_before_change();
+        self.flush_stacks(bi);
+        self.buffs[bi].instances.remove(i);
+        self.buffs[bi].generation += 1;
+        let generation = self.buffs[bi].generation;
+        let (_, next) = self.earliest_expiry(bi).expect("one or more instances");
+        self.trace_buff(bi, BuffChange::Removed, Some(next), self.traced_cast_id());
+        self.refresh_after_change()?;
+        self.schedule(
+            next,
+            Event::BuffExpire {
+                buff: bi,
+                generation,
+            },
+        )
     }
 
     /// The scheduled expiry sweep for `bi`: drop every instance whose
@@ -4613,6 +4647,7 @@ impl<'a> Sim<'a, '_> {
                 CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, None)?,
                 CompiledEffect::CastAction(ai) => self.free_cast(ai, pi)?,
                 CompiledEffect::RemoveBuff(bi) => self.remove_buff(bi)?,
+                CompiledEffect::RemoveStack(bi) => self.remove_stack(bi)?,
                 CompiledEffect::DelayedCast(di) => {
                     let d = sim_plan.delayed_casts[di];
                     self.schedule(

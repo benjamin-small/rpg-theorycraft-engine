@@ -175,7 +175,9 @@ pub enum BuffChange {
     ApplicationIgnored,
     /// One or more instances reached their scheduled expiry.
     Expired,
-    /// An effect explicitly removed the active instances.
+    /// An effect explicitly removed active instances: all of them
+    /// (`remove_buff`), or one (`remove_stack`; `stacks` is then what is
+    /// left).
     Removed,
 }
 
