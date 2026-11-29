@@ -797,6 +797,10 @@ enum Event {
     /// fresh decision attempt at a computed time (cooldown clearing or a
     /// resource becoming affordable; see [`Sim::attempt_decision`]).
     Wake,
+    /// [`crate::simdef::SimDefaults::poll`]: like [`Event::Wake`], a
+    /// fresh decision while the actor is busy, `poll` seconds after the
+    /// decision that scheduled it.
+    Poll,
 }
 
 /// The ordering CLASS of `event` under `order` — the middle key of
@@ -837,7 +841,8 @@ fn class_rank(event: &Event, order: EventOrder) -> u8 {
             Event::BuffExpire { .. }
             | Event::ExpectedAgeOut { .. }
             | Event::PhaseBoundary { .. }
-            | Event::Wake => 1,
+            | Event::Wake
+            | Event::Poll => 1,
         },
     }
 }
@@ -1248,6 +1253,21 @@ struct Sim<'a, 'sink> {
     /// [`Sim::try_cancel`] at a non-last segment boundary. `None` before
     /// the first rotation cast.
     cast_rule: Option<usize>,
+    /// The rotation cast in flight and when its in-flight part lands
+    /// (the cast's completion, or for a segmented cast its in-flight
+    /// segment's landing): `casting.<action>` and `cast_remaining`. Set
+    /// when a timed cast or segment is scheduled, cleared when the cast
+    /// ends (its last landing, or a cancel). An in-cast action
+    /// ([`crate::simdef::Rule::while_casting`]) never sets it.
+    in_flight: Option<(usize, f64)>,
+    /// The most recent GCD-bound action to BEGIN (`prev_gcd.<action>`).
+    prev_gcd: Option<usize>,
+    /// A [`Event::Poll`] is queued.
+    poll_pending: bool,
+    /// An in-cast action ([`crate::simdef::Rule::while_casting`]) is
+    /// being cast inside the in-flight cast: its landing must not end
+    /// the outer cast ([`Sim::land`]).
+    in_cast: bool,
     /// The [`WorldSnapshot`] captured at cast START for the single
     /// in-flight cast, when its resolved measure is
     /// [`Measure::CastStart`] — set by [`Sim::begin_cast`] when it
@@ -1366,6 +1386,10 @@ impl<'a> Sim<'a, '_> {
             heap: BinaryHeap::new(),
             trace: None,
             mid_cast: false,
+            in_flight: None,
+            prev_gcd: None,
+            poll_pending: false,
+            in_cast: false,
             gcd_ready_at: 0.0,
             segments_total: 0,
             segments_done: 0,
@@ -2928,6 +2952,16 @@ impl<'a> Sim<'a, '_> {
         let done = sim_plan.segments_done_slot;
         self.scratch.slots[done] = f64::from(self.segments_done);
         self.scratch.slots[done + 1] = f64::from(self.segments_total - self.segments_done);
+        // The in-cast words and ranges (see `SimPlan::gcd_remaining_slot`).
+        let g = sim_plan.gcd_remaining_slot;
+        let n = sim_plan.actions.len();
+        self.scratch.slots[g] = (self.gcd_ready_at - now).max(0.0);
+        self.scratch.slots[g + 1] = self.in_flight.map_or(0.0, |(_, t)| (t - now).max(0.0));
+        for ai in 0..n {
+            self.scratch.slots[g + 2 + ai] =
+                f64::from(self.in_flight.is_some_and(|(a, _)| a == ai));
+            self.scratch.slots[g + 2 + n + ai] = f64::from(self.prev_gcd == Some(ai));
+        }
     }
 
     /// Write every `objective.<name>` slot for the current instant: ONE
@@ -3027,7 +3061,10 @@ impl<'a> Sim<'a, '_> {
     fn attempt_decision(&mut self) -> Result<(), PlanError> {
         let mut instant_chain: u32 = 0;
         loop {
-            if self.mid_cast {
+            // Mid-cast, only `while_casting` rules are scanned (and none
+            // exist in a config that never names one: the early return).
+            let in_cast_scan = self.mid_cast;
+            if in_cast_scan && !self.sim_plan.any_while_casting {
                 return Ok(());
             }
             let now = self.time;
@@ -3038,6 +3075,9 @@ impl<'a> Sim<'a, '_> {
             let mut wake: Option<(f64, usize)> = None;
 
             for ridx in 0..sim_plan.rules.len() {
+                if in_cast_scan && !sim_plan.rules[ridx].while_casting {
+                    continue;
+                }
                 let Some((cd_ready, afford)) =
                     self.rule_gates(ridx, now, "at a rotation decision", false)?
                 else {
@@ -3062,10 +3102,14 @@ impl<'a> Sim<'a, '_> {
 
             if let Some(ridx) = chosen {
                 let action = sim_plan.rules[ridx].action;
-                self.cast_rule = Some(ridx);
-                self.begin_cast(action)?;
-                if self.mid_cast {
-                    return Ok(());
+                if in_cast_scan {
+                    self.begin_in_cast(ridx)?;
+                } else {
+                    self.cast_rule = Some(ridx);
+                    self.begin_cast(action)?;
+                    if self.mid_cast {
+                        return Ok(());
+                    }
                 }
                 instant_chain += 1;
                 if instant_chain > INSTANT_CHAIN_LIMIT {
@@ -3251,6 +3295,7 @@ impl<'a> Sim<'a, '_> {
                     });
                 }
                 self.mid_cast = false;
+                self.in_flight = None;
                 self.segments_done = 0;
                 self.segments_total = 0;
                 self.actions[action].cancelled += 1;
@@ -3269,6 +3314,38 @@ impl<'a> Sim<'a, '_> {
     /// cost deducted and the cooldown armed. `cast_time` keeps its P6
     /// instant: evaluated after payment, so a `cast_time` expression still
     /// sees the post-cost resource level.
+    /// Begin rule `ridx`'s action INSIDE the in-flight cast (see
+    /// [`crate::simdef::Rule::while_casting`]): the whole cast pipeline,
+    /// instant (compile guarantees an instant, off-GCD, unsegmented
+    /// action), with the outer cast's state set aside and restored after
+    /// — its pending `cast_start` snapshot, its rule, its segment words
+    /// and its trace id. `mid_cast` and the in-flight record stay as
+    /// they are: the outer cast is still in flight, and
+    /// `casting.<action>` / `cast_remaining` keep describing it.
+    fn begin_in_cast(&mut self, ridx: usize) -> Result<(), PlanError> {
+        let action = self.sim_plan.rules[ridx].action;
+        let snapshot = self.pending_snapshot.take();
+        let rule = self.cast_rule.replace(ridx);
+        let words = (self.segments_total, self.segments_done);
+        self.segments_total = 0;
+        self.segments_done = 0;
+        let cast_id = self.traced_cast_id();
+        self.in_cast = true;
+        let result = self.begin_cast(action);
+        self.in_cast = false;
+        debug_assert!(
+            self.pending_snapshot.is_none(),
+            "an instant in-cast action leaves no pending snapshot"
+        );
+        self.pending_snapshot = snapshot;
+        self.cast_rule = rule;
+        (self.segments_total, self.segments_done) = words;
+        if let Some(trace) = &mut self.trace {
+            trace.cast_id = cast_id;
+        }
+        result
+    }
+
     fn begin_cast(&mut self, action: usize) -> Result<(), PlanError> {
         let now = self.time;
         self.refresh_time_varying_slots();
@@ -3308,6 +3385,7 @@ impl<'a> Sim<'a, '_> {
         self.actions[action].cooldown_ready_at = now + cooldown;
         if let Some(gcd) = gcd {
             self.gcd_ready_at = now + gcd;
+            self.prev_gcd = Some(action);
         }
 
         self.refresh_time_varying_slots();
@@ -3359,6 +3437,7 @@ impl<'a> Sim<'a, '_> {
                     self.capture_world(action, Part::Whole, true, "at cast start")?;
             }
             self.mid_cast = true;
+            self.in_flight = Some((action, now + ct));
             self.schedule(now + ct, Event::CastComplete { action })
         }
     }
@@ -3413,6 +3492,7 @@ impl<'a> Sim<'a, '_> {
             self.pending_snapshot =
                 self.capture_world(action, Part::Segment(segment), true, "at segment start")?;
         }
+        self.in_flight = Some((action, now + d));
         self.schedule(now + d, Event::SegmentLand { action, segment })?;
         Ok(true)
     }
@@ -3559,8 +3639,9 @@ impl<'a> Sim<'a, '_> {
             }
         }
 
-        if last {
+        if last && !self.in_cast {
             self.mid_cast = false;
+            self.in_flight = None;
         }
         let damage_measure = snap.as_ref().and_then(|s| s.damage.as_ref());
         if let Some(cast_id) = self.traced_cast_id() {
@@ -4642,6 +4723,7 @@ impl<'a> Sim<'a, '_> {
             }
         }
         self.attempt_decision()?;
+        self.schedule_poll()?;
         let mut horizon_events: u32 = 0;
         while let Some(top) = self.heap.peek() {
             if top.time.0 > self.duration {
@@ -4681,17 +4763,41 @@ impl<'a> Sim<'a, '_> {
                     self.refresh_after_change()?;
                 }
                 Event::Wake => {}
+                Event::Poll => self.poll_pending = false,
             }
             // No cast BEGINS at or after the horizon — only already
             // committed ones complete.
             if !at_horizon {
                 self.attempt_decision()?;
+                self.schedule_poll()?;
             }
         }
         self.finalize();
         self.emit(SimEventKind::SimulationEnded {
             total_damage: self.total_damage,
         });
+        Ok(())
+    }
+
+    /// Queue the next [`Event::Poll`] when [`SimDefaults::poll`] is set,
+    /// none is pending, and the actor is busy: a cast in flight (only
+    /// when some rule is `while_casting`, the only rules a mid-cast
+    /// decision scans) or the GCD lock held.
+    ///
+    /// [`SimDefaults::poll`]: crate::simdef::SimDefaults::poll
+    fn schedule_poll(&mut self) -> Result<(), PlanError> {
+        let Some(poll) = self.sim_plan.poll else {
+            return Ok(());
+        };
+        let busy = if self.mid_cast {
+            self.sim_plan.any_while_casting
+        } else {
+            self.time < self.gcd_ready_at
+        };
+        if busy && !self.poll_pending {
+            self.poll_pending = true;
+            self.schedule(self.time + poll, Event::Poll)?;
+        }
         Ok(())
     }
 
@@ -4734,6 +4840,7 @@ impl<'a> Sim<'a, '_> {
                 format!("phase boundary into `{}`", self.scenario.phases[phase].name)
             }
             Event::Wake => "a rotation wake".to_string(),
+            Event::Poll => "a decision poll".to_string(),
         };
         PlanError {
             what: format!(
@@ -5032,6 +5139,7 @@ mod tests {
             rules: vec![Rule {
                 interrupt: None,
                 interrupt_if: None,
+                while_casting: false,
                 extra: Default::default(),
                 action: "filler".into(),
                 when: None,
@@ -5150,6 +5258,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -5228,6 +5337,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "spender".into(),
                     when: None,
@@ -5282,6 +5392,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "nova".into(),
                     when: None,
@@ -5369,6 +5480,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "spender".into(),
                         when: None,
@@ -5376,6 +5488,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "generator".into(),
                         when: None,
@@ -5436,6 +5549,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "beam".into(),
                     when: None,
@@ -5604,6 +5718,7 @@ mod tests {
                 Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "charge_gen".into(),
                     when: None,
@@ -5611,6 +5726,7 @@ mod tests {
                 Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -5688,6 +5804,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -5793,6 +5910,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "spender".into(),
                     when: None,
@@ -5937,6 +6055,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "empower".into(),
                         when: None,
@@ -5944,6 +6063,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -6039,6 +6159,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "a".into(),
                     when: Some("buff.x == 1".into()),
@@ -6114,6 +6235,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "instant_nop".into(),
                     when: None,
@@ -6265,6 +6387,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "empower".into(),
                         when: None,
@@ -6272,6 +6395,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -6355,6 +6479,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -6444,6 +6569,7 @@ mod tests {
                     rules: vec![Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -6591,6 +6717,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -6715,6 +6842,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -7041,6 +7169,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -7149,6 +7278,7 @@ mod tests {
                     rules: vec![Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "spam".into(),
                         when: None,
@@ -7245,6 +7375,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "trigger".into(),
                     when: None,
@@ -7314,6 +7445,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -7384,6 +7516,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -7597,6 +7730,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -7748,6 +7882,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "strike".into(),
                     when: None,
@@ -8382,6 +8517,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -8491,6 +8627,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "spend".into(),
                     when: None,
@@ -8835,6 +8972,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "charge_gen".into(),
                         when: None,
@@ -8842,6 +8980,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "nuke".into(),
                         when: Some("stacks.charge >= 3".into()),
@@ -8849,6 +8988,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -8984,6 +9124,7 @@ mod tests {
             let probe = |action: &str| Rule {
                 interrupt: None,
                 interrupt_if: None,
+                while_casting: false,
                 extra: Default::default(),
                 action: action.into(),
                 when: Some("time >= 2".into()),
@@ -8994,6 +9135,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "charge_gen".into(),
                         when: None,
@@ -9003,6 +9145,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -9405,6 +9548,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "opener".into(),
                         when: None,
@@ -9412,6 +9556,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -10337,6 +10482,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: action.into(),
                     when: None,
@@ -11523,6 +11669,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "a".into(),
                         when: Some("casts.a == casts.b".into()),
@@ -11530,6 +11677,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        while_casting: false,
                         extra: Default::default(),
                         action: "b".into(),
                         when: None,
@@ -12099,6 +12247,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -15007,6 +15156,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "venom".into(),
                     when: None,
@@ -15221,6 +15371,7 @@ mod tests {
                         Rule {
                             interrupt: None,
                             interrupt_if: None,
+                            while_casting: false,
                             extra: Default::default(),
                             action: "venom".into(),
                             when: None,
@@ -15228,6 +15379,7 @@ mod tests {
                         Rule {
                             interrupt: None,
                             interrupt_if: None,
+                            while_casting: false,
                             extra: Default::default(),
                             action: "filler".into(),
                             when: None,
@@ -15334,6 +15486,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "shout".into(),
                     when: None,

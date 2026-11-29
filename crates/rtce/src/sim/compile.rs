@@ -526,6 +526,9 @@ pub struct CompiledRule {
     /// Compiled `interrupt_if` predicate, if present (absent = cancellable
     /// at every non-last boundary when `interrupt`).
     pub interrupt_if: Option<SimProgram>,
+    /// [`crate::simdef::Rule::while_casting`]: the rule may begin its
+    /// (instant, off-GCD) action while another cast is in flight.
+    pub while_casting: bool,
 }
 
 /// A `SimDef` + `Rotation` compiled once against a [`Plan`]: every
@@ -562,6 +565,16 @@ pub struct SimPlan {
     /// one (`segments_done_slot + 1`). Both sit just before
     /// [`SimPlan::objective_base`].
     pub segments_done_slot: usize,
+    /// The `gcd_remaining` word's slot, right after the two segment
+    /// words. `cast_remaining` is the next one, then the
+    /// `casting.<action>` range and the `prev_gcd.<action>` range (one
+    /// slot per action each, in [`SimPlan::actions`] order), then the
+    /// objective region.
+    pub gcd_remaining_slot: usize,
+    /// [`crate::simdef::SimDefaults::poll`], validated (finite, `> 0`).
+    pub poll: Option<f64>,
+    /// Whether any rule is [`CompiledRule::while_casting`].
+    pub any_while_casting: bool,
     /// First slot of the `objective.<name>` region: one slot per Plan
     /// objective in `Plan::objective_names()` order, appended after the
     /// segment words. The executor writes the WHOLE region (one
@@ -611,6 +624,10 @@ struct SimSymbols<'a> {
     duration_slot: usize,
     segments_done_slot: usize,
     segments_remain_slot: usize,
+    gcd_remaining_slot: usize,
+    cast_remaining_slot: usize,
+    casting_base: usize,
+    prev_gcd_base: usize,
     objective_names: Vec<&'a str>,
     objective_base: usize,
     resource_names: Vec<&'a str>,
@@ -650,8 +667,13 @@ impl<'a> SimSymbols<'a> {
         let casts_base = buff_remaining_base + buff_names.len();
         let stacks_base = casts_base + action_names.len();
         // The two segment words sit AFTER the `stacks.*` range so every
-        // pre-existing slot keeps its index.
+        // pre-existing slot keeps its index; the in-cast words and ranges
+        // after them, for the same reason.
         let segments_done_slot = stacks_base + buff_names.len();
+        let gcd_remaining_slot = segments_done_slot + 2;
+        let casting_base = gcd_remaining_slot + 2;
+        let prev_gcd_base = casting_base + action_names.len();
+        let objective_base = prev_gcd_base + action_names.len();
         let mut forbidden = BTreeMap::new();
         for (name, b) in &simdef.buffs {
             if b.ev_uptime == EvUptime::Expected {
@@ -711,7 +733,11 @@ impl<'a> SimSymbols<'a> {
             duration_slot: base + 1,
             segments_done_slot,
             segments_remain_slot: segments_done_slot + 1,
-            objective_base: segments_done_slot + 2,
+            gcd_remaining_slot,
+            cast_remaining_slot: gcd_remaining_slot + 1,
+            casting_base,
+            prev_gcd_base,
+            objective_base,
             objective_names: plan.objective_names(),
             resource_names,
             resource_base,
@@ -770,6 +796,26 @@ impl Symbols for SimSymbols<'_> {
         }
         if name == "segments_remain" {
             return Some(self.segments_remain_slot as u16);
+        }
+        if name == "gcd_remaining" {
+            return Some(self.gcd_remaining_slot as u16);
+        }
+        if name == "cast_remaining" {
+            return Some(self.cast_remaining_slot as u16);
+        }
+        if let Some(rest) = name.strip_prefix("casting.") {
+            return self
+                .action_names
+                .iter()
+                .position(|a| *a == rest)
+                .map(|i| (self.casting_base + i) as u16);
+        }
+        if let Some(rest) = name.strip_prefix("prev_gcd.") {
+            return self
+                .action_names
+                .iter()
+                .position(|a| *a == rest)
+                .map(|i| (self.prev_gcd_base + i) as u16);
         }
         if let Some(i) = self.resource_names.iter().position(|r| *r == name) {
             return Some((self.resource_base + i) as u16);
@@ -925,6 +971,8 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             || name == "duration"
             || name == "segments_done"
             || name == "segments_remain"
+            || name == "gcd_remaining"
+            || name == "cast_remaining"
         {
             return Err(PlanError {
                 what: format!("`{name}` is reserved and cannot be used as a sim name"),
@@ -954,6 +1002,46 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         if !simdef.actions.contains_key(&rule.action) {
             return Err(PlanError {
                 what: format!("rotation rule {i}: unknown action `{}`", rule.action),
+            });
+        }
+    }
+
+    // `defaults.poll`: a plain finite number > 0.
+    if let Some(p) = simdef.defaults.poll {
+        if !(p.is_finite() && p > 0.0) {
+            return Err(PlanError {
+                what: format!("`defaults.poll` must be a finite number > 0, got {p}"),
+            });
+        }
+    }
+    // `while_casting`: the action must be instant and off the GCD, and the
+    // rule may not interrupt (see `Rule::while_casting`).
+    for (i, rule) in rotation.rules.iter().enumerate() {
+        if !rule.while_casting {
+            continue;
+        }
+        let a = &simdef.actions[&rule.action];
+        let instant = a.segments.is_empty() && a.cast_time.as_deref().map(str::trim) == Some("0");
+        let off_gcd = match a.gcd.as_ref().or(simdef.defaults.gcd.as_ref()) {
+            None => true,
+            Some(NumOrExpr::Num(n)) => *n == 0.0,
+            Some(_) => false,
+        };
+        let why = if !instant {
+            Some("needs an instant action (`cast_time` \"0\", no `segments`)")
+        } else if !off_gcd {
+            Some("needs an action off the GCD (resolved `gcd` absent or 0)")
+        } else if rule.interrupt.is_some() || rule.interrupt_if.is_some() {
+            Some("cannot also `interrupt`")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(PlanError {
+                what: format!(
+                    "rotation rule {i} (action `{}`): `while_casting` {why}",
+                    rule.action
+                ),
             });
         }
     }
@@ -1684,6 +1772,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             when,
             interrupt: rule.interrupt == Some(true) || rule.interrupt_if.is_some(),
             interrupt_if,
+            while_casting: rule.while_casting,
         });
     }
 
@@ -1702,6 +1791,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         condition_expected,
         sim_base: syms.sim_base(),
         segments_done_slot: syms.segments_done_slot,
+        gcd_remaining_slot: syms.gcd_remaining_slot,
+        poll: simdef.defaults.poll,
+        any_while_casting: rotation.rules.iter().any(|r| r.while_casting),
         objective_base: syms.objective_base,
         slot_width: syms.slot_width(),
         resources,
@@ -1895,6 +1987,7 @@ mod tests {
                 Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "frost_nova".into(),
                     when: Some("and(cooldown.frost_nova == 0, buff.vuln_window == 0)".into()),
@@ -1902,6 +1995,7 @@ mod tests {
                 Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "fireball".into(),
                     when: Some("mana >= 40".into()),
@@ -1957,8 +2051,10 @@ mod tests {
         // sim segment: time, duration, mana(1), cooldown.*(2),
         // buff.*(3), buff_remaining.*(3), casts.*(2), stacks.*(3)
         //   = 2+1+2+3+3+2+3 = 16  (P7c appended the `stacks.*` sub-range),
-        // + segments_done, segments_remain = 18 (slice 4, appended last)
-        assert_eq!(sp.slot_width, sp.sim_base + 18 + 2); // + 2 objective slots (slice 6)
+        // + segments_done, segments_remain = 18 (slice 4),
+        // + gcd_remaining, cast_remaining, casting.*(2), prev_gcd.*(2)
+        //   = 24 (in-cast actions, appended last)
+        assert_eq!(sp.slot_width, sp.sim_base + 24 + 2); // + 2 objective slots (slice 6)
     }
 
     #[test]
@@ -1968,6 +2064,7 @@ mod tests {
         rotation.rules.push(Rule {
             interrupt: None,
             interrupt_if: None,
+            while_casting: false,
             extra: Default::default(),
             action: "mystery_action".into(),
             when: None,
@@ -2761,6 +2858,7 @@ mod tests {
         rotation.rules.push(Rule {
             interrupt: None,
             interrupt_if: None,
+            while_casting: false,
             extra: Default::default(),
             action: "basic_bolt".into(),
             when: None,
@@ -3150,8 +3248,9 @@ mod tests {
         )
         .unwrap();
         let sp = compile(&plan, &def, &rotation).unwrap();
-        // time, duration, cooldown.bolt, casts.bolt, + the two new words.
-        assert_eq!(sp.slot_width, sp.sim_base + 6 + 2); // + 2 objective slots (slice 6)
+        // time, duration, cooldown.bolt, casts.bolt, + the two new words,
+        // + gcd_remaining, cast_remaining, casting.bolt, prev_gcd.bolt.
+        assert_eq!(sp.slot_width, sp.sim_base + 6 + 4 + 2); // + 2 objective slots (slice 6)
     }
 
     // ==================================================================
@@ -3341,6 +3440,7 @@ mod tests {
             rules: vec![Rule {
                 interrupt: None,
                 interrupt_if: None,
+                while_casting: false,
                 extra: Default::default(),
                 action: "fireball".into(),
                 when: Some(when.into()),
