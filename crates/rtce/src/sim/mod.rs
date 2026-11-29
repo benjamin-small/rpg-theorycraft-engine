@@ -367,8 +367,9 @@ mod exec;
 mod expected;
 mod report;
 pub use compile::{
-    compile, CompiledAction, CompiledBuff, CompiledEffect, CompiledProc, CompiledResource,
-    CompiledRule, CompiledSegment, CompiledTick, CompiledValue, SimPlan, SimProgram,
+    compile, CompiledAction, CompiledBuff, CompiledDelayedCast, CompiledEffect, CompiledProc,
+    CompiledResource, CompiledRule, CompiledSegment, CompiledTick, CompiledValue, SimPlan,
+    SimProgram,
 };
 pub use events::{
     BuffChange, ResourceChange, SimCrit, SimEvent, SimEventKind, EVENT_SCHEMA_VERSION,

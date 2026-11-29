@@ -36,8 +36,9 @@ A timeline simulation adds two documents:
    `gcd` (in `defaults`, or per action) adds a global cooldown: while it runs,
    no other GCD-bound action may begin; `"gcd": 0` puts an action off the GCD.
    Effects lists apply buffs (`apply_buff`), free-cast actions from procs
-   (`cast_action`), and end buffs (`remove_buff`), such as a spender that
-   consumes its proc.
+   now (`cast_action`) or seconds later (`delayed_cast`, a projectile's
+   travel), and end buffs (`remove_buff`, or one stack with
+   `remove_stack`), such as a spender that consumes its proc.
 
 Run an expected-value timeline with `rtce simulate` and add
 `--mode monte-carlo --iterations N --seed S` for reproducible sampled fights.
