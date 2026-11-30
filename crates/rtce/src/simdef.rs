@@ -154,6 +154,83 @@ pub struct SimDefaults {
     ///   a decision of the rotation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gcd: Option<NumOrExpr>,
+    /// The re-decision interval, in seconds, while the actor is BUSY: a
+    /// cast is in flight, or the GCD lock is held. Every `poll` seconds
+    /// the rotation is decided again, so an off-GCD rule (or a
+    /// [`Rule::while_casting`] one) whose `when` turns true with the
+    /// passage of time alone — `cast_remaining < 0.2`, say — fires within
+    /// one interval of turning true, the way SimulationCraft polls its
+    /// off-GCD actions.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`) = no polling: decisions run only after queue
+    /// events, the pre-poll behavior, byte-identical for every config
+    /// that does not name it.
+    ///
+    /// # Evaluation instant
+    ///
+    /// A plain finite number `> 0`, read at compile time (anything else
+    /// fails closed there). A poll is scheduled after a decision that
+    /// leaves the actor busy, `poll` seconds later, when none is already
+    /// pending; it is a queue event of the rest class (see
+    /// [`EventOrder`]) that resolves nothing itself, and the decision
+    /// after it is the ordinary one. Polls draw no RNG.
+    ///
+    /// # Interactions
+    ///
+    /// - **What a poll can start.** Mid-cast, only `while_casting` rules
+    ///   (and polls are scheduled mid-cast only when some rule is
+    ///   `while_casting`). In the GCD lock, any rule the lock does not
+    ///   hold back: off-GCD actions, exactly as at an event-driven
+    ///   decision in the lock.
+    /// - **Horizon.** Like every event, a poll at or past `duration`
+    ///   starts nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll: Option<f64>,
+    /// The action-queue window, in seconds: at a rotation decision, a rule
+    /// whose `when` holds and whose ONLY blockers are its action's
+    /// cooldown and its cost's regeneration, both ready within
+    /// `queue_window` seconds, is QUEUED — the scan stops there, no
+    /// lower-ranked rule is cast, and the decision re-runs when it is
+    /// ready. This is how SimulationCraft waits for a higher-priority
+    /// spell coming off cooldown instead of starting a lower one (its
+    /// logs: a Fire Blast 0.24s from ready holds the Fireball behind it;
+    /// one 0.26s away does not).
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`) = no queueing: a blocked rule is skipped and the
+    /// next one is tried, the pre-queue behavior, byte-identical for every
+    /// config that does not name it.
+    ///
+    /// # Evaluation instant
+    ///
+    /// A plain finite number `> 0`, read at compile time (anything else
+    /// fails closed there). Applied at every rotation decision outside a
+    /// cast: the rule's ready time is `max(cooldown ready, cost payable)`
+    /// as of that decision, and the rule is queued when
+    /// `now < ready <= now + queue_window`. Queueing schedules a wake at
+    /// the ready time (or the GCD's end, if later) and draws no RNG.
+    ///
+    /// # Interactions
+    ///
+    /// - **Rule order.** Only rules ABOVE the first one eligible now can
+    ///   queue: an eligible rule earlier in the scan is cast as before.
+    /// - **GCD.** The lock alone never queues: a GCD-bound rule held only
+    ///   by the lock is skipped as before, so an off-GCD rule below it can
+    ///   still fire in the lock.
+    /// - **Never payable** (a cost with no regeneration to reach it):
+    ///   never queued.
+    /// - **Re-checked, not committed.** Every decision while waiting (an
+    ///   event's, a [`SimDefaults::poll`]'s, the wake's) scans afresh, so
+    ///   the queued rule fires as soon as it is ready — earlier than the
+    ///   predicted time if a gain arrives first — and a rule whose `when`
+    ///   turned false meanwhile is dropped.
+    /// - **Mid-cast scans** ([`crate::simdef::Rule::while_casting`]) never
+    ///   queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_window: Option<f64>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this block.
@@ -165,8 +242,14 @@ impl SimDefaults {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
     /// Staleness here only degrades the did-you-mean, never
     /// correctness — see `config_keys`' module docs ("Staleness").
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
-        &["measure", "event_order", "proc_rolls", "gcd"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &[
+        "measure",
+        "event_order",
+        "proc_rolls",
+        "gcd",
+        "poll",
+        "queue_window",
+    ];
 
     /// `true` when serializing this block would write nothing a reader
     /// needs: every knob at its default AND no `_` annotations to carry
@@ -297,7 +380,9 @@ pub enum Measure {
 ///   completion (scheduled at cast start).
 /// - [`CompletionsFirst`](EventOrder::CompletionsFirst): every cast
 ///   completion outranks every coincident buff expiry, phase boundary,
-///   and rotation wake. Within a class, scheduling order still decides.
+///   rotation wake, decision poll and delayed free-cast landing
+///   ([`EffectDef::DelayedCast`]). Within a class, scheduling order
+///   still decides.
 ///
 /// # Interactions worth knowing before switching
 ///
@@ -807,6 +892,38 @@ pub struct ActionDef {
     ///   scope: they keep their unsampled expected damage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crit_rolls: Option<ProcRolls>,
+    /// Seconds between this action's landing and its IMPACT: a
+    /// projectile's travel. The cast's `on_hit`, `on_crit` and
+    /// `on_non_crit` procs roll at the impact, against the crit outcome
+    /// sampled at the landing, in the world the impact lands in.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (or `0`) = no travel: the hit procs roll in the landing's
+    /// own transaction, exactly as before this field existed.
+    ///
+    /// # Evaluation instant
+    ///
+    /// A bare literal, read at `sim::compile` (finite and `>= 0`, else a
+    /// compile error). The crit outcome (and, under `crit_rolls:
+    /// per_hit`, the crit count) and the measured `hits_per_use` are
+    /// taken at the landing; each proc's `chance`, ICD gate and effects
+    /// are read at the impact, `travel` seconds later.
+    ///
+    /// # Interactions
+    ///
+    /// - Moves only the HIT procs. The damage, `gain`, the action's own
+    ///   `effects` and its `on_cast` procs stay at the landing.
+    /// - The impact is its own event, in the rest class under
+    ///   [`EventOrder::CompletionsFirst`] (like a delayed free cast). An
+    ///   impact past the horizon never happens; one exactly at it does.
+    /// - `Mode::Expected` refuses a plan with any travel (a run error):
+    ///   an expected-value roll at a later instant is not modeled.
+    /// - A segmented action with travel is a compile error (out of
+    ///   scope). A proc-fired free cast of this action rolls no procs, so
+    ///   travel does nothing for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub travel: Option<f64>,
     /// Buffs this action applies when its cast COMPLETES — one
     /// application per entry, in list order.
     ///
@@ -1014,6 +1131,7 @@ impl ActionDef {
         "apply_buff",
         "effects",
         "crit_rolls",
+        "travel",
         "segments",
     ];
 }
@@ -1797,7 +1915,8 @@ pub enum Trigger {
 
 /// One effect of an action completing or a proc firing. Externally tagged:
 /// `{ "apply_buff": "shock" }` / `{ "cast_action": "comet" }` /
-/// `{ "remove_buff": "shock" }`.
+/// `{ "remove_buff": "shock" }` / `{ "remove_stack": "shock" }` /
+/// `{ "delayed_cast": { "action": "comet", "after": 2.0 } }`.
 ///
 /// `#[non_exhaustive]`, for [`crate::sim::CompiledEffect`]'s reason: a
 /// later phase adding a third effect kind must land on BOTH enums, so
@@ -1818,6 +1937,43 @@ pub enum EffectDef {
     /// effects; no cost, no cooldown, no proc rolls — the P7d free-cast
     /// rules).
     CastAction(String),
+    /// Free-cast the named action [`DelayedCast::after`] seconds from
+    /// NOW — a projectile's travel, a meteor's fall — under the same
+    /// free-cast rules as [`EffectDef::CastAction`], at the instant it
+    /// lands.
+    ///
+    /// # Default
+    ///
+    /// None; the entry names its action and its delay explicitly.
+    ///
+    /// # Evaluation instant
+    ///
+    /// The delay is a bare literal, read at `sim::compile`. The free
+    /// cast runs at the firing instant + `after`, as its own event
+    /// (ordered with the rest class under
+    /// [`EventOrder::CompletionsFirst`], and by scheduling order among
+    /// coincident events otherwise): its `gain`, `damage.stats` and own
+    /// effects all read the LIVE world at the landing, not the world
+    /// that fired it — a buff gained or lost in between counts. A
+    /// landing after the fight horizon never happens; one AT the horizon
+    /// lands (the horizon drain).
+    ///
+    /// # Interactions
+    ///
+    /// - PROC-only, like [`EffectDef::CastAction`] (the same recursion
+    ///   reason): a compile error on an action or a segment.
+    /// - The target must exist and be unsegmented, as for
+    ///   [`EffectDef::CastAction`]; it bumps `casts.<action>` at the
+    ///   landing, not at the firing.
+    /// - `after: 0` lands at the firing instant but AFTER the firing
+    ///   transaction (the rest of the proc's effects, the cast's other
+    ///   procs and the next decision) — unlike `cast_action`, which runs
+    ///   inside it.
+    /// - Each firing schedules its own landing: several in flight at once
+    ///   land independently, in firing order when coincident.
+    /// - The free cast rolls no procs and its damage is EV/branch-blended
+    ///   in both modes, exactly as [`EffectDef::CastAction`]'s.
+    DelayedCast(DelayedCast),
     /// End every live instance of the named buff NOW — a consumed charge,
     /// a spent proc (Pyroblast spending Hot Streak), a state a later event
     /// clears.
@@ -1856,7 +2012,85 @@ pub enum EffectDef {
     /// - **Snapshot DoTs** end with their instances: the removed
     ///   instances tick nothing after this instant.
     RemoveBuff(String),
+    /// End ONE live instance of the named buff NOW — the one that would
+    /// expire first (the earliest applied, on a tie) — a stacked proc
+    /// spent one stack at a time.
+    ///
+    /// # Default
+    ///
+    /// None; an entry names its buff explicitly. On a buff that is not up
+    /// it is a no-op; on its last instance it ends the buff exactly as
+    /// [`EffectDef::RemoveBuff`] does.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Where the effect sits in its list, as for
+    /// [`EffectDef::RemoveBuff`]: one state change at that instant
+    /// (stacks, a live `tick_objective`, and uptime when it was the last
+    /// instance); the remaining instances keep their own expiries.
+    ///
+    /// # Interactions
+    ///
+    /// - Every [`EffectDef::RemoveBuff`] rule applies: EV fails closed when
+    ///   a proc removes a stack of a buff a sim expression reads, and an
+    ///   `ev_uptime: expected` buff cannot lose one (a compile error).
+    /// - Under `on_reapply: "add_refresh_all"` every instance shares one
+    ///   expiry, so this is a plain stack decrement; under
+    ///   `"add_independent"` it ends the oldest window.
+    /// - A snapshot DoT's removed instance ticks nothing after this
+    ///   instant; the others tick on.
+    RemoveStack(String),
 }
+
+/// The payload of [`EffectDef::DelayedCast`]: which action lands, and
+/// when.
+///
+/// Equality compares `after` bitwise (`f64::to_bits`), so the type can be
+/// `Eq` like the rest of [`EffectDef`]: `0.0` and `-0.0` entries are
+/// unequal as config, though both compile to the same landing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelayedCast {
+    /// The action free-cast at the landing.
+    ///
+    /// # Default
+    ///
+    /// Required (no default).
+    ///
+    /// # Evaluation instant
+    ///
+    /// Resolved at `sim::compile`: an unknown or segmented action is a
+    /// compile error naming the proc.
+    ///
+    /// # Interactions
+    ///
+    /// See [`EffectDef::DelayedCast`].
+    pub action: String,
+    /// Seconds from the firing instant to the landing.
+    ///
+    /// # Default
+    ///
+    /// Required (no default).
+    ///
+    /// # Evaluation instant
+    ///
+    /// A bare literal, checked at `sim::compile`: it must be finite and
+    /// `>= 0` (`-0.0` counts as `0`), or the compile fails naming the
+    /// proc.
+    ///
+    /// # Interactions
+    ///
+    /// `0` lands at the firing instant, after the firing transaction (see
+    /// [`EffectDef::DelayedCast`]).
+    pub after: f64,
+}
+
+impl PartialEq for DelayedCast {
+    fn eq(&self, other: &Self) -> bool {
+        self.action == other.action && self.after.to_bits() == other.after.to_bits()
+    }
+}
+impl Eq for DelayedCast {}
 
 /// Hand-written (P8a discipline, anticipated by the P8 spec): the derived
 /// externally-tagged deserializer already rejected an unknown tag, but in
@@ -1873,14 +2107,20 @@ impl<'de> Deserialize<'de> for EffectDef {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         /// The two effect keys, in declaration order — the `known` list
         /// for the did-you-mean.
-        const KNOWN: &[&str] = &["apply_buff", "cast_action", "remove_buff"];
+        const KNOWN: &[&str] = &[
+            "apply_buff",
+            "cast_action",
+            "remove_buff",
+            "remove_stack",
+            "delayed_cast",
+        ];
         struct V;
         impl<'de> serde::de::Visitor<'de> for V {
             type Value = EffectDef;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str(
-                    "an effect entry: `{ \"apply_buff\": … }`, `{ \"cast_action\": … }` \
-                     or `{ \"remove_buff\": … }`",
+                    "an effect entry: `{ \"apply_buff\": … }`, `{ \"cast_action\": … }`, \
+                     `{ \"remove_buff\": … }`, `{ \"remove_stack\": … }` or `{ \"delayed_cast\": … }`",
                 )
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -1894,6 +2134,8 @@ impl<'de> Deserialize<'de> for EffectDef {
                         "apply_buff" => EffectDef::ApplyBuff(map.next_value()?),
                         "cast_action" => EffectDef::CastAction(map.next_value()?),
                         "remove_buff" => EffectDef::RemoveBuff(map.next_value()?),
+                        "remove_stack" => EffectDef::RemoveStack(map.next_value()?),
+                        "delayed_cast" => EffectDef::DelayedCast(map.next_value()?),
                         _ if key.starts_with('_') => {
                             map.next_value::<serde::de::IgnoredAny>()?;
                             continue;
@@ -1909,15 +2151,15 @@ impl<'de> Deserialize<'de> for EffectDef {
                     if effect.is_some() {
                         return Err(A::Error::custom(
                             "an effect entry takes exactly one of `apply_buff`, \
-                             `cast_action` or `remove_buff`, got more than one",
+                             `cast_action`, `remove_buff`, `remove_stack` or `delayed_cast`, got more than one",
                         ));
                     }
                     effect = Some(parsed);
                 }
                 effect.ok_or_else(|| {
                     A::Error::custom(
-                        "an effect entry needs exactly one of `apply_buff`, `cast_action` \
-                         or `remove_buff`",
+                        "an effect entry needs exactly one of `apply_buff`, `cast_action`, \
+                         `remove_buff`, `remove_stack` or `delayed_cast`",
                     )
                 })
             }
@@ -2161,6 +2403,35 @@ pub struct Rule {
     ///   proc-applied buff, say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupt_if: Option<String>,
+    /// Whether this rule may BEGIN its action while another cast is in
+    /// flight — SimulationCraft's `use_while_casting`.
+    ///
+    /// - **Default:** `false`: no rule begins while a cast is in flight,
+    ///   the pre-existing behavior.
+    /// - **Instant:** a decision made while a cast is in flight — after
+    ///   any queue event during the cast, and at each
+    ///   [`SimDefaults::poll`] — scans ONLY `while_casting` rules, in
+    ///   priority order, through the ordinary `when` → cooldown → cost
+    ///   gates; the first eligible one begins at that instant. It runs
+    ///   the whole cast pipeline (cost, cooldown, `gain`, damage,
+    ///   effects, proc rolls) and completes at once, being instant; a
+    ///   decision chains (the instant-chain limit applies) until no
+    ///   `while_casting` rule is eligible. Outside a cast the rule is an
+    ///   ordinary rule.
+    /// - **Interactions:** the action must be INSTANT and OFF the GCD —
+    ///   `cast_time` the literal `"0"`, no `segments`, and its resolved
+    ///   `gcd` absent or literal `0` — and the rule may not
+    ///   `interrupt`; anything else is a compile error naming the rule.
+    ///   The cast in flight is untouched: its cost, cooldown and
+    ///   completion time stand, a `cast_start` snapshot it captured is
+    ///   still what it lands with, and `casting.<action>` /
+    ///   `cast_remaining` keep describing it (also to the in-cast
+    ///   action's own effects and procs). `segments_done` /
+    ///   `segments_remain` read `0` inside the in-cast action, as at any
+    ///   decision. `prev_gcd.<action>` is not changed (the action is off
+    ///   the GCD).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub while_casting: bool,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this rule's position
@@ -2173,8 +2444,13 @@ impl Rule {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
     /// Staleness here only degrades the did-you-mean, never
     /// correctness — see `config_keys`' module docs ("Staleness").
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
-        &["action", "when", "interrupt", "interrupt_if"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &[
+        "action",
+        "when",
+        "interrupt",
+        "interrupt_if",
+        "while_casting",
+    ];
 }
 
 /// Verbatim from docs/superpowers/specs/2026-07-22-p6-sequencing-design.md
@@ -2750,7 +3026,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string().contains(
-                "an effect entry needs exactly one of `apply_buff`, `cast_action` or `remove_buff`"
+                "an effect entry needs exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack` or `delayed_cast`"
             ),
             "got: {e}"
         );
@@ -2765,7 +3041,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string()
-                .contains("an effect entry takes exactly one of `apply_buff`, `cast_action` or `remove_buff`, got more than one"),
+                .contains("an effect entry takes exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack` or `delayed_cast`, got more than one"),
             "got: {e}"
         );
     }

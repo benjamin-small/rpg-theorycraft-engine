@@ -365,6 +365,8 @@ pub struct CompiledAction {
     /// one, else [`crate::simdef::SimDefaults::proc_rolls`]. See the
     /// config field for the semantics.
     pub crit_rolls: ProcRolls,
+    /// [`crate::simdef::ActionDef::travel`], `0.0` when absent.
+    pub travel: f64,
     /// The compiled segments, in order; empty for an unsegmented action.
     /// See [`crate::simdef::ActionDef::segments`].
     pub segments: Vec<CompiledSegment>,
@@ -468,6 +470,27 @@ pub enum CompiledEffect {
     /// End every live instance of the buff at this index in
     /// `SimPlan::buffs` (see [`crate::simdef::EffectDef::RemoveBuff`]).
     RemoveBuff(usize),
+    /// End one live instance of the buff at this index in
+    /// `SimPlan::buffs` (see [`crate::simdef::EffectDef::RemoveStack`]).
+    RemoveStack(usize),
+    /// Schedule the free cast at this index in
+    /// [`SimPlan::delayed_casts`] (see
+    /// [`crate::simdef::EffectDef::DelayedCast`]).
+    DelayedCast(usize),
+}
+
+/// One compiled [`crate::simdef::EffectDef::DelayedCast`]: the action it
+/// lands and its validated delay. Indexed by
+/// [`CompiledEffect::DelayedCast`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CompiledDelayedCast {
+    /// Index into [`SimPlan::actions`] of the action free-cast at the
+    /// landing.
+    pub action: usize,
+    /// Seconds from the firing to the landing: finite, `>= 0` (a `-0.0`
+    /// is stored as `0.0`).
+    pub after: f64,
 }
 
 /// One compiled [`crate::simdef::ProcDef`].
@@ -526,6 +549,9 @@ pub struct CompiledRule {
     /// Compiled `interrupt_if` predicate, if present (absent = cancellable
     /// at every non-last boundary when `interrupt`).
     pub interrupt_if: Option<SimProgram>,
+    /// [`crate::simdef::Rule::while_casting`]: the rule may begin its
+    /// (instant, off-GCD) action while another cast is in flight.
+    pub while_casting: bool,
 }
 
 /// A `SimDef` + `Rotation` compiled once against a [`Plan`]: every
@@ -562,6 +588,19 @@ pub struct SimPlan {
     /// one (`segments_done_slot + 1`). Both sit just before
     /// [`SimPlan::objective_base`].
     pub segments_done_slot: usize,
+    /// The `gcd_remaining` word's slot, right after the two segment
+    /// words. `cast_remaining` is the next one, then the
+    /// `casting.<action>` range and the `prev_gcd.<action>` range (one
+    /// slot per action each, in [`SimPlan::actions`] order), then the
+    /// objective region.
+    pub gcd_remaining_slot: usize,
+    /// [`crate::simdef::SimDefaults::poll`], validated (finite, `> 0`).
+    pub poll: Option<f64>,
+    /// [`crate::simdef::SimDefaults::queue_window`], validated (finite,
+    /// `> 0`).
+    pub queue_window: Option<f64>,
+    /// Whether any rule is [`CompiledRule::while_casting`].
+    pub any_while_casting: bool,
     /// First slot of the `objective.<name>` region: one slot per Plan
     /// objective in `Plan::objective_names()` order, appended after the
     /// segment words. The executor writes the WHOLE region (one
@@ -582,6 +621,9 @@ pub struct SimPlan {
     /// Procs, compiled, in name-sorted order, with resolved effect
     /// targets.
     pub procs: Vec<CompiledProc>,
+    /// Every [`crate::simdef::EffectDef::DelayedCast`] entry of every
+    /// proc, compiled, in proc then list order.
+    pub delayed_casts: Vec<CompiledDelayedCast>,
     /// Condition name → index into [`SimPlan::buffs`] of the
     /// [`EvUptime::Expected`] buff that drives it. [`compile`] guarantees
     /// at most one driver per such condition.
@@ -611,6 +653,10 @@ struct SimSymbols<'a> {
     duration_slot: usize,
     segments_done_slot: usize,
     segments_remain_slot: usize,
+    gcd_remaining_slot: usize,
+    cast_remaining_slot: usize,
+    casting_base: usize,
+    prev_gcd_base: usize,
     objective_names: Vec<&'a str>,
     objective_base: usize,
     resource_names: Vec<&'a str>,
@@ -650,8 +696,13 @@ impl<'a> SimSymbols<'a> {
         let casts_base = buff_remaining_base + buff_names.len();
         let stacks_base = casts_base + action_names.len();
         // The two segment words sit AFTER the `stacks.*` range so every
-        // pre-existing slot keeps its index.
+        // pre-existing slot keeps its index; the in-cast words and ranges
+        // after them, for the same reason.
         let segments_done_slot = stacks_base + buff_names.len();
+        let gcd_remaining_slot = segments_done_slot + 2;
+        let casting_base = gcd_remaining_slot + 2;
+        let prev_gcd_base = casting_base + action_names.len();
+        let objective_base = prev_gcd_base + action_names.len();
         let mut forbidden = BTreeMap::new();
         for (name, b) in &simdef.buffs {
             if b.ev_uptime == EvUptime::Expected {
@@ -665,9 +716,9 @@ impl<'a> SimSymbols<'a> {
         }
         let mut ev_removal_watch = BTreeMap::new();
         let removes = |effects: &[EffectDef], b: &str| {
-            effects
-                .iter()
-                .any(|e| matches!(e, EffectDef::RemoveBuff(x) if x == b))
+            effects.iter().any(
+                |e| matches!(e, EffectDef::RemoveBuff(x) | EffectDef::RemoveStack(x) if x == b),
+            )
         };
         for (pname, p) in &simdef.procs {
             for (bname, b) in &simdef.buffs {
@@ -676,10 +727,7 @@ impl<'a> SimSymbols<'a> {
                     via = p
                         .cast_action
                         .iter()
-                        .chain(p.effects.iter().filter_map(|e| match e {
-                            EffectDef::CastAction(a) => Some(a),
-                            _ => None,
-                        }))
+                        .chain(p.effects.iter().filter_map(free_cast_target))
                         .find(|a| {
                             simdef
                                 .actions
@@ -711,7 +759,11 @@ impl<'a> SimSymbols<'a> {
             duration_slot: base + 1,
             segments_done_slot,
             segments_remain_slot: segments_done_slot + 1,
-            objective_base: segments_done_slot + 2,
+            gcd_remaining_slot,
+            cast_remaining_slot: gcd_remaining_slot + 1,
+            casting_base,
+            prev_gcd_base,
+            objective_base,
             objective_names: plan.objective_names(),
             resource_names,
             resource_base,
@@ -770,6 +822,26 @@ impl Symbols for SimSymbols<'_> {
         }
         if name == "segments_remain" {
             return Some(self.segments_remain_slot as u16);
+        }
+        if name == "gcd_remaining" {
+            return Some(self.gcd_remaining_slot as u16);
+        }
+        if name == "cast_remaining" {
+            return Some(self.cast_remaining_slot as u16);
+        }
+        if let Some(rest) = name.strip_prefix("casting.") {
+            return self
+                .action_names
+                .iter()
+                .position(|a| *a == rest)
+                .map(|i| (self.casting_base + i) as u16);
+        }
+        if let Some(rest) = name.strip_prefix("prev_gcd.") {
+            return self
+                .action_names
+                .iter()
+                .position(|a| *a == rest)
+                .map(|i| (self.prev_gcd_base + i) as u16);
         }
         if let Some(i) = self.resource_names.iter().position(|r| *r == name) {
             return Some((self.resource_base + i) as u16);
@@ -925,6 +997,8 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             || name == "duration"
             || name == "segments_done"
             || name == "segments_remain"
+            || name == "gcd_remaining"
+            || name == "cast_remaining"
         {
             return Err(PlanError {
                 what: format!("`{name}` is reserved and cannot be used as a sim name"),
@@ -954,6 +1028,54 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         if !simdef.actions.contains_key(&rule.action) {
             return Err(PlanError {
                 what: format!("rotation rule {i}: unknown action `{}`", rule.action),
+            });
+        }
+    }
+
+    // `defaults.poll`: a plain finite number > 0.
+    if let Some(p) = simdef.defaults.poll {
+        if !(p.is_finite() && p > 0.0) {
+            return Err(PlanError {
+                what: format!("`defaults.poll` must be a finite number > 0, got {p}"),
+            });
+        }
+    }
+    // `defaults.queue_window`: a plain finite number > 0.
+    if let Some(q) = simdef.defaults.queue_window {
+        if !(q.is_finite() && q > 0.0) {
+            return Err(PlanError {
+                what: format!("`defaults.queue_window` must be a finite number > 0, got {q}"),
+            });
+        }
+    }
+    // `while_casting`: the action must be instant and off the GCD, and the
+    // rule may not interrupt (see `Rule::while_casting`).
+    for (i, rule) in rotation.rules.iter().enumerate() {
+        if !rule.while_casting {
+            continue;
+        }
+        let a = &simdef.actions[&rule.action];
+        let instant = a.segments.is_empty() && a.cast_time.as_deref().map(str::trim) == Some("0");
+        let off_gcd = match a.gcd.as_ref().or(simdef.defaults.gcd.as_ref()) {
+            None => true,
+            Some(NumOrExpr::Num(n)) => *n == 0.0,
+            Some(_) => false,
+        };
+        let why = if !instant {
+            Some("needs an instant action (`cast_time` \"0\", no `segments`)")
+        } else if !off_gcd {
+            Some("needs an action off the GCD (resolved `gcd` absent or 0)")
+        } else if rule.interrupt.is_some() || rule.interrupt_if.is_some() {
+            Some("cannot also `interrupt`")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(PlanError {
+                what: format!(
+                    "rotation rule {i} (action `{}`): `while_casting` {why}",
+                    rule.action
+                ),
             });
         }
     }
@@ -1016,6 +1138,20 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             }
             _ => {}
         }
+        if let Some(t) = action.travel {
+            if !t.is_finite() || t < 0.0 {
+                return Err(PlanError {
+                    what: format!("action `{name}`: `travel` must be finite and >= 0, got {t}"),
+                });
+            }
+            if t > 0.0 && !action.segments.is_empty() {
+                return Err(PlanError {
+                    what: format!(
+                        "action `{name}`: `travel` on a segmented action is not supported"
+                    ),
+                });
+            }
+        }
         if !action.segments.is_empty() && action.damage.is_some() {
             return Err(PlanError {
                 what: format!(
@@ -1027,16 +1163,19 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         for (i, seg) in action.segments.iter().enumerate() {
             for effect in &seg.effects {
                 match effect {
-                    EffectDef::CastAction(_) => {
+                    EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                         return Err(PlanError {
                             what: format!(
-                                "action `{name}` segment {i}: a `cast_action` effect is not \
+                                "action `{name}` segment {i}: a `{}` effect is not \
                                  allowed on a segment — an action free-casting an action \
-                                 reopens recursion (A→B→A)"
+                                 reopens recursion (A→B→A)",
+                                effect_key(effect)
                             ),
                         });
                     }
-                    EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) => {
+                    EffectDef::ApplyBuff(b)
+                    | EffectDef::RemoveBuff(b)
+                    | EffectDef::RemoveStack(b) => {
                         if !simdef.buffs.contains_key(b) {
                             return Err(PlanError {
                                 what: format!(
@@ -1079,17 +1218,18 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 // are one link long by construction). A bounded-depth
                 // combo design should be chosen by a config that needs
                 // one — see ROADMAP.md — not guessed at here.
-                EffectDef::CastAction(_) => {
+                EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                     return Err(PlanError {
                         what: format!(
-                            "action `{name}`: a `cast_action` effect is not allowed on an \
+                            "action `{name}`: a `{}` effect is not allowed on an \
                              action — an action free-casting an action reopens recursion \
                              (A→B→A), which the free-cast guard exists to close; a \
-                             bounded-depth chain design is tracked in ROADMAP.md"
+                             bounded-depth chain design is tracked in ROADMAP.md",
+                            effect_key(effect)
                         ),
                     });
                 }
-                EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) => {
+                EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) | EffectDef::RemoveStack(b) => {
                     if !simdef.buffs.contains_key(b) {
                         return Err(PlanError {
                             what: format!("action `{name}`: unknown buff `{b}` in effects"),
@@ -1223,10 +1363,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         for a in p
             .cast_action
             .iter()
-            .chain(p.effects.iter().filter_map(|e| match e {
-                EffectDef::CastAction(a) => Some(a),
-                _ => None,
-            }))
+            .chain(p.effects.iter().filter_map(free_cast_target))
         {
             if simdef
                 .actions
@@ -1243,7 +1380,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         }
         for effect in &p.effects {
             match effect {
-                EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) => {
+                EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) | EffectDef::RemoveStack(b) => {
                     if !simdef.buffs.contains_key(b) {
                         return Err(PlanError {
                             what: format!("proc `{name}`: unknown buff `{b}` in effects"),
@@ -1254,6 +1391,25 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     if !simdef.actions.contains_key(a) {
                         return Err(PlanError {
                             what: format!("proc `{name}`: unknown action `{a}` in effects"),
+                        });
+                    }
+                }
+                EffectDef::DelayedCast(d) => {
+                    if !simdef.actions.contains_key(&d.action) {
+                        return Err(PlanError {
+                            what: format!(
+                                "proc `{name}`: unknown action `{}` in a `delayed_cast` effect",
+                                d.action
+                            ),
+                        });
+                    }
+                    if !d.after.is_finite() || d.after < 0.0 {
+                        return Err(PlanError {
+                            what: format!(
+                                "proc `{name}`: `delayed_cast` of `{}`: `after` must be finite \
+                                 and >= 0, got {}",
+                                d.action, d.after
+                            ),
                         });
                     }
                 }
@@ -1348,9 +1504,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             }
         }
         let removed_by = |effects: &[EffectDef]| {
-            effects
-                .iter()
-                .any(|e| matches!(e, EffectDef::RemoveBuff(x) if x == name))
+            effects.iter().any(
+                |e| matches!(e, EffectDef::RemoveBuff(x) | EffectDef::RemoveStack(x) if x == name),
+            )
         };
         let remover = simdef
             .actions
@@ -1370,7 +1526,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             return Err(PlanError {
                 what: format!(
                     "buff `{name}`: `ev_uptime: expected` cannot be the target of a \
-                     `remove_buff` effect ({remover} removes it) — a removal has no \
+                     `remove_buff` or `remove_stack` effect ({remover} removes it) — a removal has no \
                      defined meaning on the expected-uptime roll log yet"
                 ),
             });
@@ -1395,10 +1551,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             for a in p
                 .cast_action
                 .iter()
-                .chain(p.effects.iter().filter_map(|e| match e {
-                    EffectDef::CastAction(a) => Some(a),
-                    _ => None,
-                }))
+                .chain(p.effects.iter().filter_map(free_cast_target))
             {
                 let free_applies = simdef.actions.get(a).is_some_and(|d| {
                     d.apply_buff.iter().any(|b| b == name)
@@ -1500,8 +1653,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 .map(|e| match e {
                     EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                     EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
-                    EffectDef::CastAction(_) => {
-                        unreachable!("`cast_action` on a segment rejected above")
+                    EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
+                    EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
+                        unreachable!("free casts on a segment rejected above")
                     }
                 })
                 .collect();
@@ -1552,8 +1706,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 .map(|e| match e {
                     EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                     EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
-                    EffectDef::CastAction(_) => {
-                        unreachable!("`cast_action` on an action rejected above")
+                    EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
+                    EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
+                        unreachable!("free casts on an action rejected above")
                     }
                 })
                 .collect()
@@ -1569,6 +1724,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             effects,
             measure: action_measure,
             crit_rolls: a.crit_rolls.unwrap_or(simdef.defaults.proc_rolls),
+            travel: a.travel.unwrap_or(0.0),
             segments,
         });
     }
@@ -1596,6 +1752,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
     }
 
     let mut procs = Vec::new();
+    let mut delayed_casts = Vec::new();
     for (name, p) in &simdef.procs {
         let chance = compile_sim(
             &p.chance,
@@ -1630,6 +1787,16 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                     EffectDef::CastAction(a) => CompiledEffect::CastAction(action_index(a)),
                     EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
+                    EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
+                    EffectDef::DelayedCast(d) => {
+                        delayed_casts.push(CompiledDelayedCast {
+                            action: action_index(&d.action),
+                            // `-0.0 + 0.0` is `0.0`: the stored delay is
+                            // never negative zero.
+                            after: d.after + 0.0,
+                        });
+                        CompiledEffect::DelayedCast(delayed_casts.len() - 1)
+                    }
                 })
                 .collect()
         };
@@ -1684,6 +1851,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             when,
             interrupt: rule.interrupt == Some(true) || rule.interrupt_if.is_some(),
             interrupt_if,
+            while_casting: rule.while_casting,
         });
     }
 
@@ -1702,16 +1870,41 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         condition_expected,
         sim_base: syms.sim_base(),
         segments_done_slot: syms.segments_done_slot,
+        gcd_remaining_slot: syms.gcd_remaining_slot,
+        poll: simdef.defaults.poll,
+        queue_window: simdef.defaults.queue_window,
+        any_while_casting: rotation.rules.iter().any(|r| r.while_casting),
         objective_base: syms.objective_base,
         slot_width: syms.slot_width(),
         resources,
         actions,
         buffs,
         procs,
+        delayed_casts,
         rules,
         damage_objective,
         event_order: simdef.defaults.event_order,
     })
+}
+
+/// The action a proc effect free-casts, now or later.
+fn free_cast_target(e: &EffectDef) -> Option<&String> {
+    match e {
+        EffectDef::CastAction(a) => Some(a),
+        EffectDef::DelayedCast(d) => Some(&d.action),
+        _ => None,
+    }
+}
+
+/// An effect's config key, for error messages.
+fn effect_key(e: &EffectDef) -> &'static str {
+    match e {
+        EffectDef::ApplyBuff(_) => "apply_buff",
+        EffectDef::CastAction(_) => "cast_action",
+        EffectDef::RemoveBuff(_) => "remove_buff",
+        EffectDef::RemoveStack(_) => "remove_stack",
+        EffectDef::DelayedCast(_) => "delayed_cast",
+    }
 }
 
 #[cfg(test)]
@@ -1773,6 +1966,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1.0 / base_aps".into()),
@@ -1793,6 +1987,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -1895,6 +2090,7 @@ mod tests {
                 Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "frost_nova".into(),
                     when: Some("and(cooldown.frost_nova == 0, buff.vuln_window == 0)".into()),
@@ -1902,6 +2098,7 @@ mod tests {
                 Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    while_casting: false,
                     extra: Default::default(),
                     action: "fireball".into(),
                     when: Some("mana >= 40".into()),
@@ -1957,8 +2154,10 @@ mod tests {
         // sim segment: time, duration, mana(1), cooldown.*(2),
         // buff.*(3), buff_remaining.*(3), casts.*(2), stacks.*(3)
         //   = 2+1+2+3+3+2+3 = 16  (P7c appended the `stacks.*` sub-range),
-        // + segments_done, segments_remain = 18 (slice 4, appended last)
-        assert_eq!(sp.slot_width, sp.sim_base + 18 + 2); // + 2 objective slots (slice 6)
+        // + segments_done, segments_remain = 18 (slice 4),
+        // + gcd_remaining, cast_remaining, casting.*(2), prev_gcd.*(2)
+        //   = 24 (in-cast actions, appended last)
+        assert_eq!(sp.slot_width, sp.sim_base + 24 + 2); // + 2 objective slots (slice 6)
     }
 
     #[test]
@@ -1968,6 +2167,7 @@ mod tests {
         rotation.rules.push(Rule {
             interrupt: None,
             interrupt_if: None,
+            while_casting: false,
             extra: Default::default(),
             action: "mystery_action".into(),
             when: None,
@@ -2745,6 +2945,7 @@ mod tests {
             ActionDef {
                 gcd: None,
                 crit_rolls: None,
+                travel: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -2761,6 +2962,7 @@ mod tests {
         rotation.rules.push(Rule {
             interrupt: None,
             interrupt_if: None,
+            while_casting: false,
             extra: Default::default(),
             action: "basic_bolt".into(),
             when: None,
@@ -3150,8 +3352,9 @@ mod tests {
         )
         .unwrap();
         let sp = compile(&plan, &def, &rotation).unwrap();
-        // time, duration, cooldown.bolt, casts.bolt, + the two new words.
-        assert_eq!(sp.slot_width, sp.sim_base + 6 + 2); // + 2 objective slots (slice 6)
+        // time, duration, cooldown.bolt, casts.bolt, + the two new words,
+        // + gcd_remaining, cast_remaining, casting.bolt, prev_gcd.bolt.
+        assert_eq!(sp.slot_width, sp.sim_base + 6 + 4 + 2); // + 2 objective slots (slice 6)
     }
 
     // ==================================================================
@@ -3341,6 +3544,7 @@ mod tests {
             rules: vec![Rule {
                 interrupt: None,
                 interrupt_if: None,
+                while_casting: false,
                 extra: Default::default(),
                 action: "fireball".into(),
                 when: Some(when.into()),

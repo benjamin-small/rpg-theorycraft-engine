@@ -7,6 +7,74 @@ until then, per semver's "anything goes" pre-1.0 clause).
 
 ## [Unreleased]
 
+**In-cast actions and decision polling.** An instant, off-GCD action can
+begin while another cast is in flight (SimulationCraft's
+`use_while_casting`), and the rotation can re-decide on a fixed interval
+while the actor is busy, so a rule can react to time passing inside a
+cast or the GCD lock.
+
+**Delayed free casts and single-stack removal.** A proc can free-cast
+an action seconds later (a projectile's travel, a meteor's fall),
+measured in the world where it lands, and an effect can spend one stack
+of a buff instead of all of them.
+
+**Projectile travel.** An action's hit procs can roll at its impact,
+seconds after it lands, in the world the impact lands in.
+
+**Action queue.** A higher-priority rule coming off cooldown within a
+short window holds the rotation instead of letting a lower rule start,
+the way SimulationCraft waits for it.
+
+### Added
+- `SimDefaults::queue_window` (default absent = no queueing; a finite
+  number `> 0`, read at compile time): at a decision outside a cast, a
+  rule whose `when` holds and whose cooldown and cost are both ready
+  within `queue_window` seconds stops the scan — no lower rule is cast —
+  and a wake is scheduled for it. The GCD lock alone never queues, a
+  never-payable cost never queues, and every decision while waiting
+  scans afresh (so a gain during the wait releases it early). Pinned by
+  `tests/queue_window.rs`.
+- `ActionDef::travel` (default absent = `0` = no travel; a literal,
+  finite, `>= 0`): the cast's `on_hit`, `on_crit` and `on_non_crit`
+  procs roll `travel` seconds after it lands, against the crit outcome
+  sampled at the landing; damage, `gain`, the action's effects and its
+  `on_cast` procs stay at the landing. The impact is its own event in
+  the rest class under `completions_first`, and one past the horizon
+  never happens. Monte Carlo only: `Mode::Expected` refuses a plan with
+  travel, and a segmented action with travel is a compile error.
+- `EffectDef::DelayedCast` (`{ "delayed_cast": { "action": "comet",
+  "after": 2.0 } }`, proc-only like `cast_action`): the free cast runs
+  `after` seconds (a literal, finite, `>= 0`) after the proc fires, as
+  its own event in the rest class under `completions_first`; it bumps
+  `casts.<action>` at the landing, and a landing past the horizon never
+  happens. `SimPlan::delayed_casts` holds the compiled entries
+  (`CompiledEffect::DelayedCast` indexes it).
+- `EffectDef::RemoveStack` (`{ "remove_stack": "charge" }`, on actions,
+  segments and procs): ends the one live instance that would expire
+  first; on the last one it is `remove_buff`. Every `remove_buff` guard
+  applies (EV refuses a proc that spends a buff a rule reads; an
+  `ev_uptime: expected` buff cannot lose one). A `BuffChanged` event
+  reports it as `removed` with the stacks left.
+- `Rule::while_casting` (default `false`): mid-cast decisions scan only
+  these rules; the action must be instant, unsegmented and off the GCD,
+  and runs its whole cast pipeline without disturbing the cast in
+  flight (its cost, cooldown, completion and `cast_start` snapshot).
+- `SimDefaults::poll` (default absent = no polling): seconds between
+  decisions while a cast is in flight (when a rule is `while_casting`)
+  or the GCD lock is held. Polls draw no RNG.
+- Sim words `gcd_remaining`, `cast_remaining` (reserved), and ranges
+  `casting.<action>`, `prev_gcd.<action>`, appended after the segment
+  words (the objective region moves up).
+
+### Changed
+- `Rule` has a new public field, so struct literals need
+  `while_casting: false`. Configs that name none of the new keys run
+  byte-identically.
+- `ActionDef` and `CompiledAction` have a new public field (`travel`),
+  so struct literals need it.
+- `EffectDef` and `CompiledEffect` gain a variant (both are
+  `#[non_exhaustive]`).
+
 ## [0.12.0] — 2026-11-28
 
 **Simulation event streams.** Capture one deterministic or sampled fight
