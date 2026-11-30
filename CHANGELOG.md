@@ -26,6 +26,20 @@ until then, per semver's "anything goes" pre-1.0 clause).
   `TickSample` gains the public field, so a Rust struct literal needs
   `count: None`.
 
+### Changed
+- **`crit_rolls: "per_hit"` Monte Carlo evaluates each crit mask once
+  per cast.** A cast's `n` per-hit samples share one measured world, and
+  with one branched stage a sample's value depends only on its mask, so
+  the executor now draws each sample's mask exactly as before (one
+  uniform per event, in event order) and evaluates the plan only for a
+  mask not yet seen in that cast: at most `2^events` evaluations instead
+  of `n` (`Plan::evaluate_phase_sampled_repeat`; other shapes still
+  evaluate every sample). Bit for bit and draw for draw the old loop
+  (pinned against `n` separate evaluations over 40 seeds × 1–9 draws,
+  generator state included; `diablo4_rotation` output byte-identical).
+  A consumer splitting a hit into one sample per minion (13 per hit)
+  stays near the cost of one.
+
 ## [0.13.0] — 2026-11-30
 
 **In-cast actions and decision polling.** An instant, off-GCD action can

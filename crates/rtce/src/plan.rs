@@ -979,6 +979,11 @@ enum EvalKind<'a> {
     /// independent Bernoulli draw per event against `rng`, instead of
     /// enumerating every mask. What `evaluate_phase_sampled` uses.
     Sample(&'a mut Pcg32),
+    /// Monte Carlo with the mask already drawn: each `branched` stage
+    /// takes this mask, exactly as `Sample` would had it drawn it. What
+    /// [`Plan::evaluate_phase_sampled_repeat`] uses for a mask it has not
+    /// evaluated yet.
+    Forced(u32),
 }
 
 impl Plan {
@@ -1262,6 +1267,13 @@ impl Plan {
                             mask |= 1 << ei;
                         }
                     }
+                    let (value, _factors) =
+                        self.eval_branch(build, phase, mask, bucket_base, program, scratch)?;
+                    scratch.slots[out_slot] = value;
+                    fired_mask_union |= mask;
+                }
+                EvalKind::Forced(mask) => {
+                    let mask = *mask;
                     let (value, _factors) =
                         self.eval_branch(build, phase, mask, bucket_base, program, scratch)?;
                     scratch.slots[out_slot] = value;
@@ -1778,6 +1790,80 @@ impl Plan {
         }
         let (_, fired_mask) = self.eval_phase(build, phase, 1.0, scratch, EvalKind::Sample(rng))?;
         Ok((&scratch.objectives, fired_mask))
+    }
+
+    /// pub(crate): `n` independent [`Plan::evaluate_phase_sampled`] draws
+    /// over ONE `(build, phase)`, each handed to `each` in order as
+    /// (objective `objective`'s value, fired mask) — bit for bit and draw
+    /// for draw what `n` calls of `evaluate_phase_sampled` give.
+    ///
+    /// With exactly ONE branched stage (every `GameDef` this crate knows)
+    /// the event chances read only the stages before it
+    /// (`event_stage_prefix`, enforced at compile), so they are the same
+    /// for every draw, and a draw's value is a pure function of its mask.
+    /// The first draw is evaluated in full; each later one draws its mask
+    /// exactly as the full evaluation would (one uniform per event, in
+    /// event order) and reuses the value of an earlier draw with the same
+    /// mask, evaluating in full only a mask not yet seen. So `n` draws cost
+    /// at most `2^events` evaluations, not `n`. Any other shape (no or
+    /// several branched stages) evaluates every draw in full.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_phase_sampled_repeat(
+        &self,
+        build: &BuildState,
+        phase: &Phase,
+        rng: &mut Pcg32,
+        n: u64,
+        objective: usize,
+        scratch: &mut EvalScratch,
+        mut each: impl FnMut(f64, u32),
+    ) -> Result<(), PlanError> {
+        let mut branched = self
+            .stages
+            .iter()
+            .filter(|s| matches!(s.kind, CompiledStageKind::Expression { branched: true, .. }));
+        let single = branched.next().is_some() && branched.next().is_none();
+        if !single || n < 2 {
+            for _ in 0..n {
+                let (objs, mask) = self.evaluate_phase_sampled(build, phase, rng, scratch)?;
+                each(objs[objective], mask);
+            }
+            return Ok(());
+        }
+        let mut seen = [None::<f64>; 1 << MAX_EVENTS];
+        let (objs, mask) = self.evaluate_phase_sampled(build, phase, rng, scratch)?;
+        let first = objs[objective];
+        seen[mask as usize] = Some(first);
+        each(first, mask);
+        // The chances the full evaluation drew against: its pre-branch
+        // slots are still in place (later stages write only their own).
+        let n_ev = self.events.len();
+        let mut chances = [0.0f64; MAX_EVENTS];
+        for (ei, ev) in self.events.iter().enumerate() {
+            chances[ei] = ev.chance.eval(&scratch.slots).clamp(0.0, 1.0);
+        }
+        for _ in 1..n {
+            let mut mask = 0u32;
+            for (ei, &p) in chances.iter().enumerate().take(n_ev) {
+                if rng.next_f64() < p {
+                    mask |= 1 << ei;
+                }
+            }
+            let value = match seen[mask as usize] {
+                Some(v) => v,
+                None => {
+                    for o in scratch.objectives.iter_mut() {
+                        *o = 0.0;
+                    }
+                    self.eval_phase(build, phase, 1.0, scratch, EvalKind::Forced(mask))?;
+                    let v = scratch.objectives[objective];
+                    seen[mask as usize] = Some(v);
+                    v
+                }
+            };
+            each(value, mask);
+        }
+        Ok(())
     }
 
     /// pub(crate): the probability the event literally named `"crit"`
@@ -2924,5 +3010,60 @@ mod tests {
             rel_err < 0.01,
             "sampled mean {mean} vs EV {ev}, relative error {rel_err}"
         );
+    }
+
+    /// `evaluate_phase_sampled_repeat` is `n` calls of
+    /// `evaluate_phase_sampled`, bit for bit and draw for draw: the same
+    /// values and masks in the same order, and the generator left in the
+    /// same state (its next draw equal). Over 1–9 draws and 40 seeds, both
+    /// masks of the toy's crit appear (so a cached value is reused and a
+    /// new mask evaluated in full). Contrast: a different seed gives a
+    /// different sequence (the comparison is not vacuous).
+    #[test]
+    fn evaluate_phase_sampled_repeat_is_n_separate_draws() {
+        let plan = compile(&toy_def()).unwrap();
+        let build = toy_build();
+        let phase = arena().phases[0].clone();
+        let mut scratch = plan.scratch();
+        let mut masks_seen = [false; 2];
+        let separate = |seed: u64, n: u64, scratch: &mut EvalScratch| {
+            let mut rng = crate::rng::Pcg32::new(seed);
+            let draws: Vec<(u64, u32)> = (0..n)
+                .map(|_| {
+                    let (objs, mask) = plan
+                        .evaluate_phase_sampled(&build, &phase, &mut rng, scratch)
+                        .unwrap();
+                    (objs[0].to_bits(), mask)
+                })
+                .collect();
+            (draws, rng.next_f64().to_bits())
+        };
+        for seed in 0..40u64 {
+            for n in 1..10u64 {
+                let want = separate(seed, n, &mut scratch);
+                let mut rng = crate::rng::Pcg32::new(seed);
+                let mut got = Vec::new();
+                plan.evaluate_phase_sampled_repeat(
+                    &build,
+                    &phase,
+                    &mut rng,
+                    n,
+                    0,
+                    &mut scratch,
+                    |v, mask| got.push((v.to_bits(), mask)),
+                )
+                .unwrap();
+                assert_eq!(
+                    (got.clone(), rng.next_f64().to_bits()),
+                    want,
+                    "seed {seed} n {n}"
+                );
+                for &(_, m) in &got {
+                    masks_seen[m as usize] = true;
+                }
+            }
+        }
+        assert!(masks_seen[0] && masks_seen[1]);
+        assert_ne!(separate(1, 9, &mut scratch), separate(2, 9, &mut scratch));
     }
 }

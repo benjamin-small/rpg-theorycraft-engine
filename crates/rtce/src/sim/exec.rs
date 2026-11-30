@@ -3993,15 +3993,28 @@ impl<'a> Sim<'a, '_> {
                         Some(n) => {
                             // Each hit is its OWN sampled draw (hits = 1)
                             // and the damage credited is the SUM. Only
-                            // counts are kept — never per-hit masks.
+                            // counts are kept — never per-hit masks. The
+                            // draws share one world, so the plan reuses a
+                            // mask's value once evaluated (bit for bit and
+                            // draw for draw the n separate evaluations:
+                            // `Plan::evaluate_phase_sampled_repeat`).
                             let mut sum = 0.0;
                             let mut crit_hits = 0u64;
-                            for _ in 0..n {
-                                let (hit, c) =
-                                    self.eval_action_damage_sampled(&s.build, &s.phase, 1.0)?;
-                                sum += hit;
-                                crit_hits += u64::from(c);
-                            }
+                            let plan = self.plan;
+                            let objective = self.sim_plan.damage_objective;
+                            let rng = self.rng.as_mut().expect("checked rng.is_some()");
+                            plan.evaluate_phase_sampled_repeat(
+                                &s.build,
+                                &s.phase,
+                                rng,
+                                n,
+                                objective,
+                                &mut self.scratch.eval,
+                                |hit, mask| {
+                                    sum += hit * 1.0;
+                                    crit_hits += u64::from(plan.is_crit_bit_set(mask));
+                                },
+                            )?;
                             crit = CritOutcome::Counted { crit_hits, hits: n };
                             sum
                         }
