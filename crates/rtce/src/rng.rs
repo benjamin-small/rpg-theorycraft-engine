@@ -67,15 +67,15 @@ impl Pcg32 {
         (self.next_u32() as f64) / 4294967296.0 // 2^32
     }
 
-    /// A NEW generator for a side stream named by `salt`, derived from
+    /// A NEW generator for a side stream numbered by `stream`, derived from
     /// this one's current (state, stream) pair WITHOUT advancing it — so
     /// splitting off a stream leaves every later draw of `self` exactly
-    /// where it was. Two salts give two unrelated streams (the seed goes
+    /// where it was. Two stream numbers give two unrelated streams (the seed goes
     /// through [`mix_seed`], a different algorithm from PCG32 itself).
     /// Used for Monte Carlo's sampled ticks (`sim::exec`), one stream per
     /// sampled buff.
-    pub(crate) fn split(&self, salt: u64) -> Pcg32 {
-        Pcg32::new(mix_seed(self.state ^ self.inc.rotate_left(32), salt))
+    pub(crate) fn split(&self, stream: u64) -> Pcg32 {
+        Pcg32::new(mix_seed(self.state ^ self.inc.rotate_left(32), stream))
     }
 }
 
@@ -121,7 +121,7 @@ mod tests {
     }
 
     /// `split` leaves the parent's stream untouched, is deterministic, and
-    /// gives different salts different streams.
+    /// gives different stream numbers different streams.
     #[test]
     fn split_does_not_advance_the_parent() {
         let mut a = Pcg32::new(9);
@@ -140,8 +140,8 @@ mod tests {
         let x1: Vec<f64> = (0..5).map(|_| s1.next_f64()).collect();
         let y1: Vec<f64> = (0..5).map(|_| s1_again.next_f64()).collect();
         let x2: Vec<f64> = (0..5).map(|_| s2.next_f64()).collect();
-        assert_eq!(x1, y1, "same parent, same salt, same stream");
-        assert_ne!(x1, x2, "different salts diverge");
+        assert_eq!(x1, y1, "same parent, same stream number, same stream");
+        assert_ne!(x1, x2, "different stream numbers diverge");
         assert_ne!(x1, plain, "a split stream is not the parent's");
     }
 
