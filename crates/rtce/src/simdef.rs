@@ -1516,7 +1516,8 @@ pub struct TickObjective {
     /// - `per`: a compile error (see [`TickObjective::per`]).
     /// - `snapshot` and stacks: the interval's hit is the buff's WHOLE
     ///   tick (the live rate × stacks, or the snapshot sum): one roll per
-    ///   interval stands for every instance.
+    ///   interval stands for every instance ([`TickSample::count`] splits
+    ///   an interval into independent hits, whatever the stack count).
     /// - `ev_uptime: expected`: EV ticks `rate × P` unsampled, as without
     ///   `sample`; Monte Carlo plays the real buff, so it samples it.
     pub sample: Option<TickSample>,
@@ -1549,6 +1550,11 @@ pub struct TickObjective {
 /// `noncrit × (1 + c(m − 1))` comes out as `noncrit` on a non-crit
 /// interval and `m × noncrit` on a crit one.
 ///
+/// With [`TickSample::count`] `n` (default 1) the interval is `n` hits
+/// landing together, each an `1 / n` share rolling its own crit: `n`
+/// uniforms, and `w` is the mean of their single-hit weights (still mean
+/// one, `1 / n` the variance) — several minions attacking in step.
+///
 /// # Instants and the clock
 ///
 /// - The CLOCK starts when the buff goes up (`0 → 1` instance) with a
@@ -1577,8 +1583,9 @@ pub struct TickObjective {
 /// No tick draw moves any other draw: the rotation's crit masks, proc
 /// rolls and every other report field are exactly the unsampled run's,
 /// and only this buff's damage (and the totals and phase damage it feeds)
-/// changes. One draw per interval; a tiny `interval` over a long fight
-/// is that many draws.
+/// changes. One draw per interval (`count` draws with
+/// [`TickSample::count`]); a tiny `interval` over a long fight is that
+/// many draws.
 ///
 /// A sampled hit fires no proc (`on_crit` sees only casts), raises no
 /// event of its own and is not counted anywhere but in the damage.
@@ -1588,7 +1595,8 @@ pub struct TickObjective {
 /// At each read, in Monte Carlo: `interval` must be finite and `> 0`,
 /// `crit_multiplier` finite and `> 0`, and `crit_chance` finite (it is
 /// clamped to `[0, 1]`, as a cast's crit chance is). All three are
-/// required. Unknown non-`_` keys are a parse error.
+/// required; [`TickSample::count`] is optional (default one hit). Unknown
+/// non-`_` keys are a parse error.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TickSample {
     /// Seconds of the buff's live time per sampled hit (an attack time).
@@ -1597,6 +1605,55 @@ pub struct TickSample {
     pub crit_chance: NumOrExpr,
     /// A crit's damage as a multiple of a non-crit's (`2.5` = +150%).
     pub crit_multiplier: NumOrExpr,
+    /// How many INDEPENDENT hits share each interval's damage equally — N
+    /// minions attacking together, each rolling its own crit.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`): one hit per interval, exactly as before this field
+    /// existed. `1` is the same thing, draw for draw: a config naming no
+    /// `count`, or `count: 1`, runs byte-identically.
+    ///
+    /// # Semantics
+    ///
+    /// Each interval draws `n` uniforms `u₁ … uₙ` from the buff's stream
+    /// instead of one, counts the `k` with `uᵢ < c`, and weights the
+    /// interval by
+    ///
+    /// ```text
+    /// w = ((n − k) + k × m) / n / (1 + c × (m − 1))
+    /// ```
+    ///
+    /// — the mean of `n` single-hit weights, so `E[w] = 1` still and the
+    /// Monte Carlo mean is the unsampled tick's by construction. `k` is
+    /// `Binomial(n, c)`, so an interval's variance is `1 / n` of the
+    /// single-hit one. With `n = 1` the weight is the single-hit one bit
+    /// for bit.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Read with the other three fields, at every refold in Monte Carlo
+    /// (never in `Mode::Expected`). An interval's uniforms are drawn when
+    /// it starts, so a new `count` applies from the NEXT interval — except
+    /// when it is read before any of the current interval has run (the
+    /// read that follows the clock's start, or an interval that began at
+    /// this very instant), where the interval's draws are topped up (or
+    /// cut) to it at once. A mid-interval change of `c` or `m` reweights
+    /// against the same `n` uniforms.
+    ///
+    /// # Interactions
+    ///
+    /// The `n` hits share the buff's ONE stream and its one clock (they
+    /// land together, every `interval`); stacks and snapshot instances
+    /// are still one roll set per interval for the whole tick. Like a
+    /// single sampled hit, none of them fires a proc or is counted.
+    ///
+    /// # Fail-closed
+    ///
+    /// Must be finite and a whole number (within `1e-9`) `>= 1`, at most
+    /// `10000` (the per-hit roll limit): a positioned error otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<NumOrExpr>,
 }
 
 impl<'de> Deserialize<'de> for TickSample {
@@ -1606,7 +1663,8 @@ impl<'de> Deserialize<'de> for TickSample {
             type Value = TickSample;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str(
-                    "a `{ \"interval\": …, \"crit_chance\": …, \"crit_multiplier\": … }` object",
+                    "a `{ \"interval\": …, \"crit_chance\": …, \"crit_multiplier\": …, \
+                     \"count\": … }` object",
                 )
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -1617,19 +1675,21 @@ impl<'de> Deserialize<'de> for TickSample {
                 let mut interval: Option<NumOrExpr> = None;
                 let mut crit_chance: Option<NumOrExpr> = None;
                 let mut crit_multiplier: Option<NumOrExpr> = None;
+                let mut count: Option<NumOrExpr> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     let slot = match key.as_str() {
                         "interval" => &mut interval,
                         "crit_chance" => &mut crit_chance,
                         "crit_multiplier" => &mut crit_multiplier,
+                        "count" => &mut count,
                         _ if key.starts_with('_') => {
                             map.next_value::<serde::de::IgnoredAny>()?;
                             continue;
                         }
                         _ => {
                             return Err(A::Error::custom(format!(
-                                "unknown field `{key}`, expected `interval`, `crit_chance` \
-                                 or `crit_multiplier`"
+                                "unknown field `{key}`, expected `interval`, `crit_chance`, \
+                                 `crit_multiplier` or `count`"
                             )));
                         }
                     };
@@ -1644,6 +1704,7 @@ impl<'de> Deserialize<'de> for TickSample {
                         .ok_or_else(|| A::Error::missing_field("crit_chance"))?,
                     crit_multiplier: crit_multiplier
                         .ok_or_else(|| A::Error::missing_field("crit_multiplier"))?,
+                    count,
                 })
             }
         }

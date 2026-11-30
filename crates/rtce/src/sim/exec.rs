@@ -1034,7 +1034,7 @@ struct BuffInstance {
 const TICK_STREAM_SALT: u64 = 0x7469_636B_5F68_6974; // "tick_hit"
 
 /// A sampled tick's hit clock ([`crate::simdef::TickSample`]): how far the
-/// current interval has run, its uniform, and the weight the live tick's
+/// current interval has run, its uniforms, and the weight the live tick's
 /// damage is multiplied by until the interval ends.
 #[derive(Debug, Clone)]
 struct HitClock {
@@ -1043,11 +1043,15 @@ struct HitClock {
     rng: Pcg32,
     /// Fraction of the current interval elapsed, in `[0, 1)`.
     progress: f64,
-    /// The current interval's uniform, drawn when it starts.
-    u: f64,
+    /// The current interval's uniforms, one per hit, drawn when it starts
+    /// (one unless [`crate::simdef::TickSample::count`] says otherwise).
+    us: Vec<f64>,
+    /// Hits per interval, as last read (`>= 1`; `1` until a `count` is
+    /// read, and for a sample naming none).
+    count: usize,
     /// The interval length, as last read (seconds, `> 0`).
     interval: f64,
-    /// `hit_weight(u, c, m)` for the chance and multiplier last read.
+    /// `hits_weight(us, c, m)` for the chance and multiplier last read.
     weight: f64,
     /// The chance and multiplier last read (so a new interval's weight
     /// can be formed without re-reading them).
@@ -1060,7 +1064,8 @@ impl HitClock {
         HitClock {
             rng,
             progress: 0.0,
-            u: 0.0,
+            us: Vec::with_capacity(1),
+            count: 1,
             interval: f64::INFINITY,
             weight: 1.0,
             chance: 0.0,
@@ -1068,11 +1073,28 @@ impl HitClock {
         }
     }
 
-    /// Start a new interval: draw its uniform and reweight.
+    /// Start a new interval: draw its `count` uniforms and reweight.
     fn start_interval(&mut self) {
         self.progress = 0.0;
-        self.u = self.rng.next_f64();
-        self.weight = hit_weight(self.u, self.chance, self.multiplier);
+        self.us.clear();
+        for _ in 0..self.count {
+            self.us.push(self.rng.next_f64());
+        }
+        self.weight = hits_weight(&self.us, self.chance, self.multiplier);
+    }
+
+    /// Take a freshly read hit count: before any of the current interval
+    /// has run, its draws are topped up (or cut) to it at once; otherwise
+    /// it applies from the next interval. A count that did not change
+    /// draws nothing.
+    fn set_count(&mut self, count: usize) {
+        self.count = count;
+        if self.progress == 0.0 && !self.us.is_empty() {
+            self.us.truncate(count);
+            while self.us.len() < count {
+                self.us.push(self.rng.next_f64());
+            }
+        }
     }
 }
 
@@ -1082,6 +1104,25 @@ impl HitClock {
 fn hit_weight(u: f64, c: f64, m: f64) -> f64 {
     let hit = if u < c { m } else { 1.0 };
     hit / (1.0 + c * (m - 1.0))
+}
+
+/// An interval of `n = us.len()` hits' weight: with `k` of the uniforms
+/// below `c`, `((n − k) + k m) / n / (1 + c (m − 1))` — the mean of the
+/// `n` single-hit weights, so its mean is exactly `1` too
+/// ([`crate::simdef::TickSample::count`]). One hit is [`hit_weight`] bit
+/// for bit.
+fn hits_weight(us: &[f64], c: f64, m: f64) -> f64 {
+    match us {
+        [u] => hit_weight(*u, c, m),
+        // No interval started yet (a clock is read only while its buff is
+        // up, so this is never credited).
+        [] => 1.0,
+        _ => {
+            let n = us.len() as f64;
+            let k = us.iter().filter(|&&u| u < c).count() as f64;
+            ((n - k) + k * m) / n / (1.0 + c * (m - 1.0))
+        }
+    }
 }
 
 /// Per-buff runtime state. A buff is ACTIVE exactly while `instances` is
@@ -2061,9 +2102,9 @@ impl<'a> Sim<'a, '_> {
         Ok(())
     }
 
-    /// Read sampled buff `bi`'s `interval`, `crit_chance` and
-    /// `crit_multiplier` NOW (MC only, at a refold of its tick rate) and
-    /// reweight its current interval against them
+    /// Read sampled buff `bi`'s `interval`, `crit_chance`,
+    /// `crit_multiplier` and `count` NOW (MC only, at a refold of its tick
+    /// rate) and reweight its current interval against them
     /// ([`crate::simdef::TickSample`]). The slot array is restored
     /// afterwards, so whatever the caller filled it with for its own
     /// reads is still there: this read is invisible to everything else.
@@ -2079,7 +2120,11 @@ impl<'a> Sim<'a, '_> {
         self.refresh_time_varying_slots();
         let fill = smp.interval.reads_objectives()
             || smp.crit_chance.reads_objectives()
-            || smp.crit_multiplier.reads_objectives();
+            || smp.crit_multiplier.reads_objectives()
+            || smp
+                .count
+                .as_ref()
+                .is_some_and(CompiledValue::reads_objectives);
         let read = (|| {
             if fill {
                 self.fill_objective_slots(ObjectiveWorld::Plain, "at a sampled tick's refold")?;
@@ -2103,18 +2148,41 @@ impl<'a> Sim<'a, '_> {
                     ),
                 });
             }
-            Ok((interval, chance.clamp(0.0, 1.0), multiplier))
+            let count = match &smp.count {
+                None => None,
+                Some(v) => {
+                    let n = self.eval_stat(v, || {
+                        format!("buff `{name}` tick_objective sample count (t={now})")
+                    })?;
+                    let whole = n.round();
+                    if !(1.0..=PER_HIT_ROLL_LIMIT).contains(&whole)
+                        || (n - whole).abs() > HITS_WHOLE_EPSILON
+                    {
+                        return Err(PlanError {
+                            what: format!(
+                                "buff `{name}` tick_objective sample: count must be a whole \
+                                 number from 1 to {PER_HIT_ROLL_LIMIT} (t={now}), got {n}"
+                            ),
+                        });
+                    }
+                    Some(whole as usize)
+                }
+            };
+            Ok((interval, chance.clamp(0.0, 1.0), multiplier, count))
         })();
         let SimScratch {
             slots, saved_slots, ..
         } = &mut self.scratch;
         slots.copy_from_slice(saved_slots);
-        let (interval, chance, multiplier) = read?;
+        let (interval, chance, multiplier, count) = read?;
         let hit = self.buffs[bi].hit.as_mut().expect("checked by the caller");
         hit.interval = interval;
         hit.chance = chance;
         hit.multiplier = multiplier;
-        hit.weight = hit_weight(hit.u, chance, multiplier);
+        if let Some(n) = count {
+            hit.set_count(n);
+        }
+        hit.weight = hits_weight(&hit.us, chance, multiplier);
         Ok(())
     }
 

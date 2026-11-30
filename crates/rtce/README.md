@@ -133,7 +133,9 @@ with a rate of `1`, the amount's time integral). Either form may also add
 Monte Carlo only, the tick then arrives as one hit per interval of the
 buff's live time, each rolling its own crit from the buff's own RNG
 stream (its mean is the unsampled tick exactly; EV ignores it), which is
-how a pet's or minion's tick gets a spread. `SimReport` reports each buff's computed `uptime` and its
+how a pet's or minion's tick gets a spread; an optional `"count": n` makes
+each interval `n` independent hits (N minions attacking together, each
+rolling its own crit). `SimReport` reports each buff's computed `uptime` and its
 time-integrated `avg_stacks` alongside per-action casts/damage/share,
 per-resource starvation and cap time, and proc fire counts.
 

@@ -7,6 +7,25 @@ until then, per semver's "anything goes" pre-1.0 clause).
 
 ## [Unreleased]
 
+### Added
+- `TickSample::count` (`"sample": { …, "count": n }`, default absent =
+  one hit; a number or sim expression): in Monte Carlo each interval of
+  a sampled tick is `n` INDEPENDENT hits sharing its damage equally —
+  `n` minions attacking in step, each rolling its own crit. The interval
+  draws `n` uniforms from the buff's own stream, counts the `k` below
+  `c`, and weights the live tick by `((n − k) + k m) / n / (1 + c (m −
+  1))`: the mean of `n` single-hit weights, so the mean is still the
+  unsampled tick by construction and an interval's variance is `1 / n`
+  of one hit's (pinned: `count: 4` halves the sd, `7.91` against
+  `15.81`). Absent and `count: 1` are the single hit draw for draw
+  (byte-identical reports, pinned), and `Mode::Expected` still never
+  reads `sample`. Read with the other fields at each refold; a new count
+  applies from the next interval, or at once when read before any of
+  the current interval has run (so the first interval already has its
+  `n` draws). Fails closed unless a whole number from 1 to 10000.
+  `TickSample` gains the public field, so a Rust struct literal needs
+  `count: None`.
+
 ## [0.13.0] — 2026-11-30
 
 **In-cast actions and decision polling.** An instant, off-GCD action can

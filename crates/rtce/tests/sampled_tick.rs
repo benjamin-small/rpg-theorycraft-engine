@@ -323,6 +323,7 @@ fn sample_fails_closed_on_shape_and_composition() {
         interval: NumOrExpr::Num(1.5),
         crit_chance: NumOrExpr::Expr("0.1".into()),
         crit_multiplier: NumOrExpr::Num(2.5),
+        count: None,
     });
     assert_eq!(t, want);
     let back: TickObjective = serde_json::from_value(serde_json::to_value(&t).unwrap()).unwrap();
@@ -518,4 +519,193 @@ fn an_expected_buff_is_sampled_only_in_monte_carlo() {
         "{}",
         pooled.buffs["minions"].damage
     );
+}
+
+/// `sample` with `count`: `{ "interval": …, "crit_chance": …,
+/// "crit_multiplier": …, "count": n }`.
+fn counted(interval: &str, chance: &str, multiplier: &str, count: &str) -> String {
+    format!(
+        r#"{{ "objective": "aura", "sample": {{ "interval": {interval},
+              "crit_chance": {chance}, "crit_multiplier": {multiplier}, "count": {count} }} }}"#
+    )
+}
+
+/// `count: 1` is the single hit draw for draw: the report is the one
+/// without `count`, byte for byte, on every seed (the rotation's own
+/// crit and proc draws ride along to make the comparison wide).
+/// Contrast: `count: 2` draws twice per interval and moves the minions'
+/// damage, and nothing else.
+#[test]
+fn count_one_is_the_single_hit_draw_for_draw() {
+    let def = |tick: &str| {
+        format!(
+            r#"{{ "actions": {{
+                  "summon": {{ "cast_time": "0", "effects": [ {{ "apply_buff": "minions" }} ] }},
+                  "strike": {{ "cast_time": "1", "damage": {{ "stats": {{}} }} }} }},
+                "buffs": {{ "minions": {{ "duration": 100.0, "tick_objective": {tick} }},
+                            "mark": {{ "duration": 2.0 }} }},
+                "procs": {{ "p": {{ "trigger": "on_cast", "chance": "0.5", "actions": ["strike"],
+                                   "effects": [ {{ "apply_buff": "mark" }} ] }} }},
+                "damage_objective": "hit" }}"#
+        )
+    };
+    let rot = r#"{ "rules": [ { "action": "summon", "when": "casts.summon < 1" },
+                              { "action": "strike" } ] }"#;
+    let without = def(&sampled("0.75", "0.3", "2.5"));
+    let one = def(&counted("0.75", "0.3", "2.5", "1"));
+    let two = def(&counted("0.75", "0.3", "2.5", "2"));
+    for seed in [1, 2, 3, 4] {
+        let a = run(&without, rot, &[20.0], mc(5, seed));
+        let b = run(&one, rot, &[20.0], mc(5, seed));
+        assert_eq!(format!("{a:?}"), format!("{b:?}"), "seed {seed}");
+        let c = run(&two, rot, &[20.0], mc(5, seed));
+        assert_ne!(
+            a.buffs["minions"].damage, c.buffs["minions"].damage,
+            "seed {seed}: two hits per interval draw differently"
+        );
+        assert_eq!(a.actions["strike"].damage, c.actions["strike"].damage);
+        assert_eq!(a.buffs["mark"].applications, c.buffs["mark"].applications);
+    }
+}
+
+/// `count: 4`, interval 1, `c = 0.5`, `m = 3`: each interval is four
+/// hits of `2.5` expected damage, each `1.25` or `3.75`, so it deals
+/// `10 × (4 + 2k) / 8 = 5 + 2.5 k` for `k ~ Bin(4, 0.5)` crits and a 10 s
+/// total is `50 + 2.5 K`, `K ~ Bin(40, 0.5)`. Its variance is `6.25 × 40
+/// × 0.25 = 62.5` (sd `7.906`, half the one-hit sd `15.81`: `1 / √4`),
+/// so 4000 iterations pin the mean at `100 ± 0.5` (4 se) and the sd at
+/// `7.91 ± 0.5`. A 1 s fight is ONE interval: `{5, 7.5, 10, 12.5, 15}`,
+/// all five seen — the first interval already has its four draws (the
+/// read after the clock starts tops them up). A count read through an
+/// objective (`aura / 2.5 = 4`) plays the same draws. Contrast: one hit
+/// per interval gives `{5, 15}` only and the sd `15.81`.
+#[test]
+fn count_hits_roll_independently_with_mean_ev() {
+    let def = summon_def(&counted("1", "0.5", "3", "4"));
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 0..200 {
+        let t = run(&def, SUMMON, &[1.0], mc(1, seed)).total.total_damage;
+        let k = (t - 5.0) / 2.5;
+        assert!(
+            (k - k.round()).abs() < 1e-9 && (0.0..=4.0).contains(&k.round()),
+            "seed {seed}: one interval dealt {t}"
+        );
+        seen.insert(k.round() as i64);
+        let t10 = run(&def, SUMMON, &[10.0], mc(1, seed)).total.total_damage;
+        let k10 = (t10 - 50.0) / 2.5;
+        assert!(
+            (k10 - k10.round()).abs() < 1e-9 && (0.0..=40.0).contains(&k10.round()),
+            "seed {seed}: total {t10} is not 50 + 2.5 K"
+        );
+    }
+    assert_eq!(seen.len(), 5, "every crit count of four hits: {seen:?}");
+    let pooled = run(&def, SUMMON, &[10.0], mc(4000, 7));
+    assert!(
+        (pooled.total.total_damage - 100.0).abs() < 0.5,
+        "mean {}",
+        pooled.total.total_damage
+    );
+    let sd = pooled.distribution.as_ref().unwrap().std * 10.0;
+    assert!((sd - 7.906).abs() < 0.5, "sd {sd}");
+    let one = run(
+        &summon_def(&sampled("1", "0.5", "3")),
+        SUMMON,
+        &[10.0],
+        mc(4000, 7),
+    );
+    let sd_one = one.distribution.unwrap().std * 10.0;
+    assert!((sd_one - 15.81).abs() < 1.0, "one-hit sd {sd_one}");
+
+    let by_objective = summon_def(&counted("1", "0.5", "3", r#""objective.aura / 2.5""#));
+    let read = run(&by_objective, SUMMON, &[10.0], mc(50, 9));
+    let literal = run(&def, SUMMON, &[10.0], mc(50, 9));
+    assert_eq!(format!("{read:?}"), format!("{literal:?}"));
+    // EV ignores it, as the rest of `sample`.
+    let ev = run(&def, SUMMON, &[10.0], Mode::Expected);
+    let plain = run(&summon_def(r#""aura""#), SUMMON, &[10.0], Mode::Expected);
+    assert_eq!(format!("{ev:?}"), format!("{plain:?}"));
+}
+
+/// A new count applies from the NEXT interval once the current one has
+/// run: `count = 1 + 3 × buff.haste` and `hasten` (0.5 s cast) applies
+/// `haste` half way through `[0, 1)`. That interval stays one hit (`5` or
+/// `15`), the nine after are four (`5 + 2.5 k`): totals are `{5, 15} +
+/// 45 + 2.5 K`, multiples of `2.5`, and an odd `K` (off the multiples of
+/// 5) shows the four-hit intervals. Contrast: topping the running
+/// interval up at once would credit `[0.5, 1)` at `2.5 + 1.25 k` and put
+/// totals off the 2.5 grid (mutation-checked).
+#[test]
+fn a_count_change_applies_from_the_next_interval() {
+    let def = r#"{ "actions": {
+          "summon": { "cast_time": "0", "effects": [ { "apply_buff": "minions" } ] },
+          "hasten": { "cast_time": "0.5", "effects": [ { "apply_buff": "haste" } ] } },
+        "buffs": { "minions": { "duration": 100.0, "tick_objective": { "objective": "aura",
+                      "sample": { "interval": 1, "crit_chance": 0.5, "crit_multiplier": 3,
+                                  "count": "1 + 3 * buff.haste" } } },
+                   "haste": { "duration": 100.0 } },
+        "damage_objective": "hit" }"#;
+    let rot = r#"{ "rules": [ { "action": "summon", "when": "casts.summon < 1" },
+                              { "action": "hasten", "when": "casts.hasten < 1" } ] }"#;
+    let mut off_five = 0;
+    for t in totals(def, rot, 200) {
+        let j = t / 2.5;
+        assert!(
+            (j - j.round()).abs() < 1e-9 && (50.0..=150.0).contains(&t),
+            "total {t}"
+        );
+        off_five += (j.round() as i64).rem_euclid(2);
+    }
+    assert!(
+        off_five > 40,
+        "only {off_five} totals off the multiples of 5"
+    );
+}
+
+/// `count` must be a whole number from 1 to 10000 at its read (Monte
+/// Carlo only; EV never reads it), and a non-finite one fails as any
+/// sample field does. `count` round-trips through serde, an absent one
+/// is not serialized, and a typo'd key names it.
+#[test]
+fn bad_counts_fail_closed_and_count_round_trips() {
+    for count in ["0", "2.5", "-1", "10001"] {
+        let (plan, sp) =
+            try_compile(&summon_def(&counted("1", "0.5", "3", count)), SUMMON).unwrap();
+        let e = sim::run(&plan, &sp, &build(), &scenario(&[10.0]), mc(1, 1)).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("count must be a whole number from 1 to 10000"),
+            "count {count}: {e}"
+        );
+        sim::run(&plan, &sp, &build(), &scenario(&[10.0]), Mode::Expected).unwrap();
+    }
+    let (plan, sp) =
+        try_compile(&summon_def(&counted("1", "0.5", "3", r#""1 / 0""#)), SUMMON).unwrap();
+    let e = sim::run(&plan, &sp, &build(), &scenario(&[10.0]), mc(1, 1)).unwrap_err();
+    assert!(e.to_string().contains("sample count"), "got: {e}");
+
+    let t: TickObjective = serde_json::from_str(
+        r#"{ "objective": "aura", "sample": { "interval": 1, "crit_chance": 0.5,
+             "crit_multiplier": 3, "count": "objective.aura" } }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        t.sample.as_ref().unwrap().count,
+        Some(NumOrExpr::Expr("objective.aura".into()))
+    );
+    let back: TickObjective = serde_json::from_value(serde_json::to_value(&t).unwrap()).unwrap();
+    assert_eq!(back, t);
+    let without: TickObjective = serde_json::from_str(
+        r#"{ "objective": "aura", "sample": { "interval": 1, "crit_chance": 0.5,
+             "crit_multiplier": 3 } }"#,
+    )
+    .unwrap();
+    let v = serde_json::to_value(&without).unwrap();
+    assert!(v["sample"].get("count").is_none(), "{v}");
+    let e = serde_json::from_str::<TickObjective>(
+        r#"{ "objective": "aura", "sample": { "interval": 1, "crit_chance": 0.5,
+             "crit_multiplier": 3, "counts": 2 } }"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("`crit_multiplier` or `count`"), "{e}");
 }

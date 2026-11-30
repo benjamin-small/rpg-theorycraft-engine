@@ -459,7 +459,7 @@ pub struct CompiledTick {
     pub per: Option<usize>,
 }
 
-/// One compiled [`crate::simdef::TickSample`]: its three fields compiled
+/// One compiled [`crate::simdef::TickSample`]: its fields compiled
 /// against the sim symbol space (objective reads legal), read on every
 /// refold of the tick rate in Monte Carlo and never in `Mode::Expected`.
 #[derive(Debug)]
@@ -471,6 +471,8 @@ pub struct CompiledTickSample {
     pub crit_chance: CompiledValue,
     /// A crit's damage as a multiple of a non-crit's.
     pub crit_multiplier: CompiledValue,
+    /// Independent hits per interval; `None` (absent) is one.
+    pub count: Option<CompiledValue>,
 }
 
 /// One compiled [`crate::simdef::EffectDef`], resolved to an index —
@@ -1811,6 +1813,15 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 crit_multiplier: compile_value(&smp.crit_multiplier, &syms, || {
                     format!("buff `{name}` tick_objective sample crit_multiplier")
                 })?,
+                count: smp
+                    .count
+                    .as_ref()
+                    .map(|c| {
+                        compile_value(c, &syms, || {
+                            format!("buff `{name}` tick_objective sample count")
+                        })
+                    })
+                    .transpose()?,
             }),
         };
         let duration = compile_value(&b.duration, &syms, || format!("buff `{name}` duration"))?;
