@@ -7,6 +7,8 @@ until then, per semver's "anything goes" pre-1.0 clause).
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-11-30
+
 **In-cast actions and decision polling.** An instant, off-GCD action can
 begin while another cast is in flight (SimulationCraft's
 `use_while_casting`), and the rotation can re-decide on a fixed interval
@@ -131,6 +133,17 @@ minion's damage carried by a live tick gets a spread (EV is unchanged).
   `Eq` (only `PartialEq`), since `TickSample` holds `NumOrExpr`s.
   `CompiledBuff` gains `tick_sample: Option<CompiledTickSample>` (both
   `#[non_exhaustive]`).
+
+### Browser integration
+
+Install the browser bindings from the GitHub release:
+
+```sh
+npm install https://github.com/benjamin-small/rpg-theorycraft-engine/releases/download/v0.13.0/rtce-wasm-0.13.0.tgz
+```
+
+The package includes the Wasm module, its JavaScript bindings, and TypeScript
+declarations.
 
 ## [0.12.0] — 2026-11-28
 
