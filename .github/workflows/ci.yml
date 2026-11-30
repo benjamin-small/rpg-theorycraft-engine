@@ -9,12 +9,23 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# The test job runs on the self-hosted runners on the K3s node (see
+# benjamin-small/poe2-theory-crafting, deploy/k3s/runner/), except for pull
+# requests from forks: this repository is public, and a stranger's pull request
+# must not run code on that node, so those go to a GitHub-hosted runner.
+
 jobs:
   test:
     name: test (stable, ubuntu)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted", "k3s"]') }}
     steps:
       - uses: actions/checkout@v7
+
+      # Self-hosted: build output persists on the runner's volume, outside the
+      # checkout so actions/checkout's clean does not delete it.
+      - name: Persistent cargo target dir
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/cargo-target/$GITHUB_JOB" >> "$GITHUB_ENV"
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
@@ -29,7 +40,9 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
+      # GitHub-hosted only: a self-hosted runner keeps all of this on its volume.
       - name: Cache cargo registry, index, and build artifacts
+        if: runner.environment == 'github-hosted'
         uses: actions/cache@v6
         with:
           path: |
