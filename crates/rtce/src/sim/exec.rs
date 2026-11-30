@@ -400,6 +400,9 @@ const HORIZON_DRAIN_LIMIT: u32 = 10_000;
 pub(crate) struct SimScratch {
     eval: EvalScratch,
     slots: Vec<f64>,
+    /// [`Sim::read_tick_sample`]'s save of `slots` (same width), so a
+    /// sampled tick's read restores the array without allocating.
+    saved_slots: Vec<f64>,
 }
 
 impl SimScratch {
@@ -408,6 +411,7 @@ impl SimScratch {
         SimScratch {
             eval: plan.scratch(),
             slots: vec![0.0; sim_plan.slot_width],
+            saved_slots: vec![0.0; sim_plan.slot_width],
         }
     }
 }
@@ -1025,6 +1029,61 @@ struct BuffInstance {
     snapshot_rate: f64,
 }
 
+/// Salt naming the sampled-tick side streams ([`Pcg32::split`]); buff
+/// `bi`'s stream is `split(TICK_STREAM_SALT ^ bi)`.
+const TICK_STREAM_SALT: u64 = 0x7469_636B_5F68_6974; // "tick_hit"
+
+/// A sampled tick's hit clock ([`crate::simdef::TickSample`]): how far the
+/// current interval has run, its uniform, and the weight the live tick's
+/// damage is multiplied by until the interval ends.
+#[derive(Debug, Clone)]
+struct HitClock {
+    /// This buff's own stream, split off the iteration's generator in
+    /// [`Sim::new`] — no other draw reads it.
+    rng: Pcg32,
+    /// Fraction of the current interval elapsed, in `[0, 1)`.
+    progress: f64,
+    /// The current interval's uniform, drawn when it starts.
+    u: f64,
+    /// The interval length, as last read (seconds, `> 0`).
+    interval: f64,
+    /// `hit_weight(u, c, m)` for the chance and multiplier last read.
+    weight: f64,
+    /// The chance and multiplier last read (so a new interval's weight
+    /// can be formed without re-reading them).
+    chance: f64,
+    multiplier: f64,
+}
+
+impl HitClock {
+    fn new(rng: Pcg32) -> Self {
+        HitClock {
+            rng,
+            progress: 0.0,
+            u: 0.0,
+            interval: f64::INFINITY,
+            weight: 1.0,
+            chance: 0.0,
+            multiplier: 1.0,
+        }
+    }
+
+    /// Start a new interval: draw its uniform and reweight.
+    fn start_interval(&mut self) {
+        self.progress = 0.0;
+        self.u = self.rng.next_f64();
+        self.weight = hit_weight(self.u, self.chance, self.multiplier);
+    }
+}
+
+/// A sampled hit's weight on the tick's expected damage:
+/// `(u < c ? m : 1) / (1 + c (m − 1))`, whose mean over `u ~ U[0, 1)` is
+/// exactly `1` (see [`crate::simdef::TickSample`]).
+fn hit_weight(u: f64, c: f64, m: f64) -> f64 {
+    let hit = if u < c { m } else { 1.0 };
+    hit / (1.0 + c * (m - 1.0))
+}
+
 /// Per-buff runtime state. A buff is ACTIVE exactly while `instances` is
 /// non-empty; the instance list is the single source of truth for the
 /// `buff.<name>`/`buff_remaining.<name>` symbols and the effective fold.
@@ -1057,6 +1116,10 @@ struct BuffRt {
     /// the resource's `∫ amount dt` as of `tick_last_eval`, so the span
     /// since is `tick_rate × (∫ now − this)`. Unread otherwise.
     tick_amount_mark: f64,
+    /// Monte Carlo + [`crate::simdef::TickObjective::sample`] only: the
+    /// buff's hit clock and its own RNG stream. `None` in EV and for an
+    /// unsampled buff, so neither does any extra arithmetic.
+    hit: Option<HitClock>,
     /// `∫ stacks dt` over every span already absorbed — the numerator of
     /// the report's `avg_stacks` (see [`Sim::flush_stacks`]).
     stack_seconds: f64,
@@ -1486,7 +1549,7 @@ impl<'a> Sim<'a, '_> {
             resource_max: vec![0.0; n_resources],
             resource_regen: vec![0.0; n_resources],
             buffs: (0..n_buffs)
-                .map(|_| BuffRt {
+                .map(|bi| BuffRt {
                     applications: 0,
                     damage: 0.0,
                     instances: Vec::new(),
@@ -1496,6 +1559,14 @@ impl<'a> Sim<'a, '_> {
                     tick_last_eval: 0.0,
                     tick_rate: 0.0,
                     tick_amount_mark: 0.0,
+                    // Split BEFORE the run draws anything, and without
+                    // advancing the iteration's generator.
+                    hit: match (&rng, &sim_plan.buffs[bi].tick_sample) {
+                        (Some(r), Some(_)) => {
+                            Some(HitClock::new(r.split(TICK_STREAM_SALT ^ bi as u64)))
+                        }
+                        _ => None,
+                    },
                     stack_seconds: 0.0,
                     stack_since: 0.0,
                     log: RollLog::default(),
@@ -1871,9 +1942,31 @@ impl<'a> Sim<'a, '_> {
                 let per = tick.per.map(|ri| self.resource_integral_now(ri, now));
                 let b = &mut self.buffs[bi];
                 let since = b.tick_last_eval;
-                let dmg = match per {
-                    None => (now - since) * b.tick_rate,
-                    Some(i) => {
+                let dmg = match (per, b.hit.as_mut()) {
+                    // A sampled tick (MC only; `sim::compile` rejects it
+                    // with `per`): each stretch of the span is credited
+                    // at its interval's weight, and an interval ending
+                    // inside the span starts the next one there.
+                    (None, Some(hit)) => {
+                        let rate = b.tick_rate;
+                        let mut t = since;
+                        let mut dmg = 0.0;
+                        loop {
+                            let hit_at = t + (1.0 - hit.progress) * hit.interval;
+                            if hit_at <= now {
+                                dmg += (hit_at - t) * rate * hit.weight;
+                                t = hit_at;
+                                hit.start_interval();
+                            } else {
+                                dmg += (now - t) * rate * hit.weight;
+                                hit.progress += (now - t) / hit.interval;
+                                break;
+                            }
+                        }
+                        dmg
+                    }
+                    (None, None) => (now - since) * b.tick_rate,
+                    (Some(i), _) => {
                         let amount_seconds = i - b.tick_amount_mark;
                         b.tick_amount_mark = i;
                         amount_seconds * b.tick_rate
@@ -1932,6 +2025,9 @@ impl<'a> Sim<'a, '_> {
                     val * self.buffs[bi].instances.len() as f64
                 };
                 let mark = tick.per.map(|ri| self.resource_integral_now(ri, now));
+                if self.buffs[bi].hit.is_some() {
+                    self.read_tick_sample(bi)?;
+                }
                 let b = &mut self.buffs[bi];
                 b.tick_rate = rate;
                 b.tick_last_eval = now;
@@ -1962,6 +2058,63 @@ impl<'a> Sim<'a, '_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Read sampled buff `bi`'s `interval`, `crit_chance` and
+    /// `crit_multiplier` NOW (MC only, at a refold of its tick rate) and
+    /// reweight its current interval against them
+    /// ([`crate::simdef::TickSample`]). The slot array is restored
+    /// afterwards, so whatever the caller filled it with for its own
+    /// reads is still there: this read is invisible to everything else.
+    fn read_tick_sample(&mut self, bi: usize) -> Result<(), PlanError> {
+        let now = self.time;
+        let smp = self.sim_plan.buffs[bi]
+            .tick_sample
+            .as_ref()
+            .expect("a hit clock exists only for a sampled buff");
+        self.scratch
+            .saved_slots
+            .copy_from_slice(&self.scratch.slots);
+        self.refresh_time_varying_slots();
+        let fill = smp.interval.reads_objectives()
+            || smp.crit_chance.reads_objectives()
+            || smp.crit_multiplier.reads_objectives();
+        let read = (|| {
+            if fill {
+                self.fill_objective_slots(ObjectiveWorld::Plain, "at a sampled tick's refold")?;
+            }
+            let name = &self.sim_plan.buffs[bi].name;
+            let interval = self.eval_quantity(&smp.interval, || {
+                format!("buff `{name}` tick_objective sample interval (t={now})")
+            })?;
+            let chance = self.eval_stat(&smp.crit_chance, || {
+                format!("buff `{name}` tick_objective sample crit_chance (t={now})")
+            })?;
+            let multiplier = self.eval_quantity(&smp.crit_multiplier, || {
+                format!("buff `{name}` tick_objective sample crit_multiplier (t={now})")
+            })?;
+            if interval <= 0.0 || multiplier <= 0.0 {
+                return Err(PlanError {
+                    what: format!(
+                        "buff `{name}` tick_objective sample: interval and crit_multiplier \
+                         must be > 0 (t={now}), got interval {interval}, crit_multiplier \
+                         {multiplier}"
+                    ),
+                });
+            }
+            Ok((interval, chance.clamp(0.0, 1.0), multiplier))
+        })();
+        let SimScratch {
+            slots, saved_slots, ..
+        } = &mut self.scratch;
+        slots.copy_from_slice(saved_slots);
+        let (interval, chance, multiplier) = read?;
+        let hit = self.buffs[bi].hit.as_mut().expect("checked by the caller");
+        hit.interval = interval;
+        hit.chance = chance;
+        hit.multiplier = multiplier;
+        hit.weight = hit_weight(hit.u, chance, multiplier);
         Ok(())
     }
 
@@ -2317,6 +2470,11 @@ impl<'a> Sim<'a, '_> {
             self.buffs[bi].activated_at = now;
             self.active_buff_set.push(bi);
             self.active_buff_set.sort_unstable();
+            // A sampled tick's clock starts with the buff, on a fresh
+            // roll; the refold below reads its interval and weights it.
+            if let Some(hit) = self.buffs[bi].hit.as_mut() {
+                hit.start_interval();
+            }
         }
         // One pending expiry per buff, at the EARLIEST live expiry — the
         // generation bumped above cancels whatever was pending before.
@@ -15511,6 +15669,11 @@ mod tests {
         // (Nothing else here draws: the utility cast has no damage and
         // there are no procs, so a difference between the modes could
         // ONLY come from the tick path.)
+        //
+        // This is the UNSAMPLED tick. A tick that opts into sampling
+        // (`TickObjective::sample`) still reads this blended rate, and
+        // reweights each interval of it with a draw from its own stream —
+        // pinned in `tests/sampled_tick.rs`.
         // ------------------------------------------------------------------
         #[test]
         fn a_live_tick_under_monte_carlo_is_deterministic_and_equals_ev_exactly() {

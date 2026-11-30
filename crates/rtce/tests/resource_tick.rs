@@ -299,7 +299,7 @@ fn per_round_trips_through_json() {
         .unwrap_err()
         .to_string();
     assert!(
-        e.contains("unknown field `pre`, expected `objective`, `snapshot` or `per`"),
+        e.contains("unknown field `pre`, expected `objective`, `snapshot`, `per` or `sample`"),
         "{e}"
     );
 }

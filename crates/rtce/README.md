@@ -128,7 +128,12 @@ instance captures its rate at its own application and ticks it unchanged
 to expiry. Either form may add `"per": "<resource>"`: the rate is then
 multiplied by that resource's current amount at every instant, integrated
 exactly across regeneration, the cap, costs and gains ("per charge held";
-with a rate of `1`, the amount's time integral). `SimReport` reports each buff's computed `uptime` and its
+with a rate of `1`, the amount's time integral). Either form may also add
+`"sample": { "interval": …, "crit_chance": …, "crit_multiplier": … }`: in
+Monte Carlo only, the tick then arrives as one hit per interval of the
+buff's live time, each rolling its own crit from the buff's own RNG
+stream (its mean is the unsampled tick exactly; EV ignores it), which is
+how a pet's or minion's tick gets a spread. `SimReport` reports each buff's computed `uptime` and its
 time-integrated `avg_stacks` alongside per-action casts/damage/share,
 per-resource starvation and cap time, and proc fire counts.
 

@@ -197,6 +197,18 @@
     close it. `per` on a buff whose resource REGENERATES is pinned for
     live ticks only (the snapshot and EV `expected` cells are pinned with
     jumps alone).
+  - Open debt from `tick_objective.sample` (Unreleased): `sample` with
+    `per` is a compile error (a sampled interval would need the pool's
+    amount integral at each interval boundary, which a resource settled
+    between tick flushes does not keep). A sampled hit fires no proc
+    (`on_crit` sees casts only), emits no event of its own and has no
+    report counter (crits per second of a pet are not observable yet).
+    One roll stands for every stack: per-instance rolls are not
+    expressible. A mid-interval change of the chance or multiplier
+    reweights the rest of the interval on the same uniform (mean exact,
+    but one interval can then be part crit); pinned only through the
+    mean, not as its own cell. The `interval` read on a SNAPSHOT tick is
+    live, not captured.
 
 - [x] ~~**Publish 0.3.0** to crates.io~~ — DONE: `rtce` 0.3.0 is live on
       the registry (`cargo search` confirms), alongside `rtce-testkit`

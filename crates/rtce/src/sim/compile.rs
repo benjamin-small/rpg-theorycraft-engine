@@ -419,6 +419,10 @@ pub struct CompiledBuff {
     pub conditions: std::collections::BTreeMap<String, f64>,
     /// The resolved `tick_objective`, if this buff DoT-ticks.
     pub tick_objective: Option<CompiledTick>,
+    /// The compiled [`crate::simdef::TickObjective::sample`], if Monte
+    /// Carlo samples this buff's tick as hits. `Some` implies
+    /// `tick_objective` is `Some` with no `per`.
+    pub tick_sample: Option<CompiledTickSample>,
     /// Maximum live instances; `0` = unbounded (see
     /// [`crate::simdef::BuffDef::max_stacks`]).
     pub max_stacks: u32,
@@ -453,6 +457,20 @@ pub struct CompiledTick {
     /// amount multiplies the rate, if any. See
     /// [`crate::simdef::TickObjective::per`].
     pub per: Option<usize>,
+}
+
+/// One compiled [`crate::simdef::TickSample`]: its three fields compiled
+/// against the sim symbol space (objective reads legal), read on every
+/// refold of the tick rate in Monte Carlo and never in `Mode::Expected`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct CompiledTickSample {
+    /// Seconds of live time per sampled hit.
+    pub interval: CompiledValue,
+    /// Each hit's crit chance (clamped to `[0, 1]` at the read).
+    pub crit_chance: CompiledValue,
+    /// A crit's damage as a multiple of a non-crit's.
+    pub crit_multiplier: CompiledValue,
 }
 
 /// One compiled [`crate::simdef::EffectDef`], resolved to an index —
@@ -1271,6 +1289,15 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     ),
                 });
             }
+            if t.per.is_some() && t.sample.is_some() {
+                return Err(PlanError {
+                    what: format!(
+                        "buff `{name}`: tick_objective `sample` cannot be combined with \
+                         `per` (a sampled interval would need the resource's amount \
+                         integrated up to each interval boundary)"
+                    ),
+                });
+            }
             if let Some(per) = &t.per {
                 if !simdef.resources.contains_key(per) {
                     let names: Vec<&str> = simdef.resources.keys().map(String::as_str).collect();
@@ -1772,6 +1799,20 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     .expect("tick_objective per validated above")
             }),
         });
+        let tick_sample = match b.tick_objective.as_ref().and_then(|t| t.sample.as_ref()) {
+            None => None,
+            Some(smp) => Some(CompiledTickSample {
+                interval: compile_value(&smp.interval, &syms, || {
+                    format!("buff `{name}` tick_objective sample interval")
+                })?,
+                crit_chance: compile_value(&smp.crit_chance, &syms, || {
+                    format!("buff `{name}` tick_objective sample crit_chance")
+                })?,
+                crit_multiplier: compile_value(&smp.crit_multiplier, &syms, || {
+                    format!("buff `{name}` tick_objective sample crit_multiplier")
+                })?,
+            }),
+        };
         let duration = compile_value(&b.duration, &syms, || format!("buff `{name}` duration"))?;
         buffs.push(CompiledBuff {
             name: name.clone(),
@@ -1779,6 +1820,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             contributions: b.contributions.clone(),
             conditions: b.conditions.clone(),
             tick_objective,
+            tick_sample,
             max_stacks: b.max_stacks,
             on_reapply: b.on_reapply,
             ev_uptime: b.ev_uptime,
