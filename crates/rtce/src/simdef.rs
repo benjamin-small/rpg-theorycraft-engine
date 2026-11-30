@@ -1396,13 +1396,15 @@ pub enum EvUptime {
 /// ```json
 /// "tick_objective": "dot_dps"
 /// "tick_objective": { "objective": "dot_dps", "snapshot": true }
+/// "tick_objective": { "objective": "speed", "per": "frenzy_charges" }
 /// ```
 ///
 /// The bare string is rtce 0.2.0's form and means `snapshot: false` — so
 /// every 0.2.0 config parses and behaves unchanged. An object with
-/// `snapshot: false` means exactly the same thing as the bare string and
-/// SERIALIZES back to it; the object form only carries information when
-/// `snapshot` is `true`. An unrecognized key inside the object form is
+/// `snapshot: false` and no `per` means exactly the same thing as the
+/// bare string and SERIALIZES back to it; the object form only carries
+/// information when `snapshot` is `true` or `per` names a resource
+/// ([`TickObjective::per`]). An unrecognized key inside the object form is
 /// rejected rather than ignored (a typo'd `"snapshots": true` silently
 /// meaning "live" is precisely the silent wrong answer this crate refuses
 /// to give) — with the P8a carve-out that `_`-prefixed keys are the
@@ -1447,6 +1449,45 @@ pub struct TickObjective {
     /// `add_refresh_all` never re-captures, and `strongest` re-captures
     /// only on an improvement.
     pub snapshot: bool,
+    /// The resource whose CURRENT AMOUNT multiplies this buff's tick rate
+    /// at every instant, if any — "deals X per second per charge held",
+    /// or, with a rate of `1`, the resource's amount integrated over the
+    /// buff's live time.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`): the rate is not scaled, exactly as before this
+    /// field existed — a config naming no `per` runs byte-identically.
+    ///
+    /// # Evaluation instant
+    ///
+    /// CONTINUOUS. The amount is the one the resource's bare-name sim word
+    /// reads (`min(amount + regen × dt, max)`), and the tick integrates
+    /// `rate × amount(t)` EXACTLY between state changes: a pool regenerating
+    /// toward its cap is piecewise linear, so each span is integrated as
+    /// the trapezoid (or trapezoid plus flat run once it reaches the cap),
+    /// and a cost or gain is a jump at its instant. The rate itself keeps
+    /// its own mode's instants: live (re-evaluated on every state change,
+    /// × stacks), snapshot (the instances' captured sum) or EV `expected`
+    /// (× `P`); `per` multiplies whichever of those the buff ticks.
+    ///
+    /// # Interactions
+    ///
+    /// - Must name a resource of the [`SimDef`] (a compile error with a
+    ///   did-you-mean otherwise).
+    /// - A resource has no effect on the `Plan` world, so the OBJECTIVE
+    ///   still cannot read the amount: `per` scales the objective's value
+    ///   linearly. A non-linear dependence on the amount is not
+    ///   expressible here.
+    /// - Both modes integrate the run's own resource trajectory. In Monte
+    ///   Carlo that is the sampled one; in `Mode::Expected` it is the EV
+    ///   timeline's (the accumulator-fired gains and costs that EV's
+    ///   `when`, `cost` and resource words already read), so EV is exact
+    ///   for that timeline and carries its approximations, no more. With
+    ///   an EV `expected` buff the reading is `rate × P × amount`.
+    /// - It changes only this buff's tick damage (and so the totals and
+    ///   `BuffDamage` events): no decision, RNG draw or event order.
+    pub per: Option<String>,
 }
 
 impl TickObjective {
@@ -1457,6 +1498,7 @@ impl TickObjective {
         TickObjective {
             objective: objective.into(),
             snapshot: false,
+            per: None,
         }
     }
 
@@ -1467,7 +1509,16 @@ impl TickObjective {
         TickObjective {
             objective: objective.into(),
             snapshot: true,
+            per: None,
         }
+    }
+
+    /// This tick objective with its rate multiplied by `resource`'s
+    /// current amount — see [`TickObjective::per`].
+    #[must_use]
+    pub fn per(mut self, resource: impl Into<String>) -> Self {
+        self.per = Some(resource.into());
+        self
     }
 }
 
@@ -1483,8 +1534,15 @@ impl TickObjective {
 enum TickObjectiveRepr {
     /// `"dot_dps"` — the 0.2.0 shape, always live.
     Name(String),
-    /// `{ "objective": "dot_dps", "snapshot": true }`.
-    Object { objective: String, snapshot: bool },
+    /// `{ "objective": "dot_dps", "snapshot": true }`, with `"per"` when
+    /// set (and `snapshot` omitted when `false`).
+    Object {
+        objective: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        snapshot: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        per: Option<String>,
+    },
 }
 
 impl From<TickObjective> for TickObjectiveRepr {
@@ -1492,10 +1550,11 @@ impl From<TickObjective> for TickObjectiveRepr {
     /// came from, so round-tripping a 0.2.0 config never rewrites its
     /// `tick_objective` into the object form.
     fn from(t: TickObjective) -> Self {
-        if t.snapshot {
+        if t.snapshot || t.per.is_some() {
             TickObjectiveRepr::Object {
                 objective: t.objective,
-                snapshot: true,
+                snapshot: t.snapshot,
+                per: t.per,
             }
         } else {
             TickObjectiveRepr::Name(t.objective)
@@ -1504,7 +1563,8 @@ impl From<TickObjective> for TickObjectiveRepr {
 }
 
 /// Hand-written (P8a): a bare string is the live 0.2.0 form; a map takes
-/// exactly `objective` (required) and `snapshot` (default `false`), plus
+/// exactly `objective` (required), `snapshot` (default `false`) and
+/// `per` (default absent), plus
 /// `_`-prefixed annotation keys, which are skipped. Any other key is the
 /// fail-closed error "unknown field `…`, expected `objective` or
 /// `snapshot`" — positioned, instead of serde's untagged "did not match
@@ -1530,6 +1590,7 @@ impl<'de> Deserialize<'de> for TickObjective {
                 use serde::de::Error as _;
                 let mut objective: Option<String> = None;
                 let mut snapshot: Option<bool> = None;
+                let mut per: Option<String> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "objective" => {
@@ -1544,12 +1605,18 @@ impl<'de> Deserialize<'de> for TickObjective {
                             }
                             snapshot = Some(map.next_value()?);
                         }
+                        "per" => {
+                            if per.is_some() {
+                                return Err(A::Error::duplicate_field("per"));
+                            }
+                            per = Some(map.next_value()?);
+                        }
                         _ if key.starts_with('_') => {
                             map.next_value::<serde::de::IgnoredAny>()?;
                         }
                         _ => {
                             return Err(A::Error::custom(format!(
-                                "unknown field `{key}`, expected `objective` or `snapshot`"
+                                "unknown field `{key}`, expected `objective`, `snapshot` or `per`"
                             )));
                         }
                     }
@@ -1558,6 +1625,7 @@ impl<'de> Deserialize<'de> for TickObjective {
                 Ok(TickObjective {
                     objective,
                     snapshot: snapshot.unwrap_or(false),
+                    per,
                 })
             }
         }
@@ -2735,7 +2803,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string()
-                .contains("unknown field `snapshots`, expected `objective` or `snapshot`"),
+                .contains("unknown field `snapshots`, expected `objective`, `snapshot` or `per`"),
             "got: {e}"
         );
     }

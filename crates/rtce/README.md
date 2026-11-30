@@ -125,7 +125,10 @@ mechanic, via `max_stacks` (default `1`; `0` = unbounded) and
 A `tick_objective` DoT is either LIVE (re-evaluated on every state change,
 × the stack count) or `{ "objective": …, "snapshot": true }`, where each
 instance captures its rate at its own application and ticks it unchanged
-to expiry. `SimReport` reports each buff's computed `uptime` and its
+to expiry. Either form may add `"per": "<resource>"`: the rate is then
+multiplied by that resource's current amount at every instant, integrated
+exactly across regeneration, the cap, costs and gains ("per charge held";
+with a rate of `1`, the amount's time integral). `SimReport` reports each buff's computed `uptime` and its
 time-integrated `avg_stacks` alongside per-action casts/damage/share,
 per-resource starvation and cap time, and proc fire counts.
 

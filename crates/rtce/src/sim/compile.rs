@@ -449,6 +449,10 @@ pub struct CompiledTick {
     /// `false` — the rate is re-evaluated live and multiplied by the
     /// instance count. See [`crate::simdef::TickObjective::snapshot`].
     pub snapshot: bool,
+    /// Index into [`SimPlan::resources`] of the resource whose current
+    /// amount multiplies the rate, if any. See
+    /// [`crate::simdef::TickObjective::per`].
+    pub per: Option<usize>,
 }
 
 /// One compiled [`crate::simdef::EffectDef`], resolved to an index —
@@ -1267,6 +1271,29 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     ),
                 });
             }
+            if let Some(per) = &t.per {
+                if !simdef.resources.contains_key(per) {
+                    let names: Vec<&str> = simdef.resources.keys().map(String::as_str).collect();
+                    let hint = match crate::config_keys::nearest(per, &names) {
+                        Some(best) => format!(" — did you mean `{best}`?"),
+                        None if names.is_empty() => "; the sim defines no resources".to_string(),
+                        None => format!(
+                            "; expected one of: {}",
+                            names
+                                .iter()
+                                .map(|r| format!("`{r}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    };
+                    return Err(PlanError {
+                        what: format!(
+                            "buff `{name}`: tick_objective `per` names `{per}`, which is \
+                             not a resource{hint}"
+                        ),
+                    });
+                }
+            }
         }
         // `strongest` compares candidate instances BY THEIR SNAPSHOT RATE,
         // and replaces rather than stacks. Both preconditions are checked
@@ -1737,6 +1764,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 .position(|o| *o == t.objective)
                 .expect("tick_objective validated above"),
             snapshot: t.snapshot,
+            per: t.per.as_ref().map(|r| {
+                simdef
+                    .resources
+                    .keys()
+                    .position(|k| k == r)
+                    .expect("tick_objective per validated above")
+            }),
         });
         let duration = compile_value(&b.duration, &syms, || format!("buff `{name}` duration"))?;
         buffs.push(CompiledBuff {
@@ -2135,6 +2169,7 @@ mod tests {
             Some(CompiledTick {
                 objective: 1, // "dot_dps"
                 snapshot: false,
+                per: None,
             })
         );
         assert_eq!(sp.buffs[1].name, "combustion");
@@ -2386,6 +2421,7 @@ mod tests {
             Some(CompiledTick {
                 objective: 1, // "dot_dps"
                 snapshot: true,
+                per: None,
             })
         );
     }

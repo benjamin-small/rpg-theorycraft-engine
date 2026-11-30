@@ -25,7 +25,25 @@ seconds after it lands, in the world the impact lands in.
 short window holds the rotation instead of letting a lower rule start,
 the way SimulationCraft waits for it.
 
+**Ticks per resource held.** A buff's tick can scale with a resource's
+amount over time ("X per second per charge held"), so a config can price
+what a pool holds across the fight, not only at an instant.
+
 ### Added
+- `TickObjective::per` (`"tick_objective": { "objective": …, "per":
+  "<resource>" }`, default absent = unscaled): the buff's tick rate, in
+  any of its modes (live × stacks, snapshot sum, EV `expected` × `P`), is
+  multiplied by the resource's current amount at every instant — the
+  bare-name word's reading, `min(amount + regen × dt, max)` — and
+  integrated EXACTLY over the pool's piecewise-linear course (trapezoids
+  while regenerating, flat at the cap, jumps at costs and gains). It
+  never changes a decision, an RNG draw or the event order, only that
+  buff's tick damage. Both modes integrate their own run's trajectory
+  (EV: the accumulator timeline its costs and `when` already read). With
+  a rate of `1` the buff ticks the amount's time integral, so `damage /
+  live time` is the mean amount held. `per` must name a resource (a
+  compile error with a did-you-mean). Pinned by `tests/resource_tick.rs`
+  (7 tests), and the lexicon gains a `tick_objective.per` entry.
 - `SimDefaults::queue_window` (default absent = no queueing; a finite
   number `> 0`, read at compile time): at a decision outside a cast, a
   rule whose `when` holds and whose cooldown and cost are both ready
@@ -74,6 +92,11 @@ the way SimulationCraft waits for it.
   so struct literals need it.
 - `EffectDef` and `CompiledEffect` gain a variant (both are
   `#[non_exhaustive]`).
+- `TickObjective` has a new public field (`per`), so struct literals need
+  `per: None` (`TickObjective::live` / `snapshot` set it; `.per(name)`
+  sets it). `CompiledTick` gains `per` (it is `#[non_exhaustive]`). The
+  object form now omits `snapshot` when it is `false`; a tick with
+  neither still serializes to the bare name.
 
 ## [0.12.0] — 2026-11-28
 

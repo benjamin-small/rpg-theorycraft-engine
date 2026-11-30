@@ -960,6 +960,43 @@ struct ResourceRt {
     /// resource; cleared (flushing the elapsed span into `time_starved`)
     /// the next time this resource is actually spent.
     starved_since: Option<f64>,
+    /// Whether some buff's tick objective is `per` this resource
+    /// ([`crate::simdef::TickObjective::per`]): only then is
+    /// [`ResourceRt::integral`] kept, so a config naming no `per` does no
+    /// extra arithmetic at all.
+    tracked: bool,
+    /// `∫ amount dt` over every span settled so far, the amount being the
+    /// one the bare-name sim word reads (`min(amount + regen × dt, max)`).
+    /// Kept only when [`ResourceRt::tracked`]; see [`amount_integral`].
+    integral: f64,
+}
+
+/// `∫₀^dt min(a + g·s, m) ds` — the amount a pool reads over a span it
+/// settles across ([`Sim::settle_resource`] and
+/// [`Sim::resource_amount_now`] read `min(amount + regen × dt, max)`):
+/// linear until it meets the cap, flat after. `a` above `m` (a cap that
+/// dropped) reads `m` until a falling line crosses below it. Exact for
+/// piecewise-linear pools, which is every pool this executor keeps.
+fn amount_integral(a: f64, g: f64, m: f64, dt: f64) -> f64 {
+    if dt <= 0.0 {
+        return 0.0;
+    }
+    let end = a + g * dt;
+    if a <= m && end <= m {
+        // Under the cap throughout (a line between two points under it).
+        return 0.5 * (a + end) * dt;
+    }
+    if a >= m && end >= m {
+        // At or above the cap throughout: the reading is the cap.
+        return m * dt;
+    }
+    // Crosses the cap once, at `s*`.
+    let cross = (m - a) / g;
+    if a < m {
+        0.5 * (a + m) * cross + m * (dt - cross)
+    } else {
+        m * cross + 0.5 * (m + end) * (dt - cross)
+    }
 }
 
 /// ONE live application of a buff — the unit a [`BuffRt`]'s instance list
@@ -1016,6 +1053,10 @@ struct BuffRt {
     /// `tick_objective` integration: the value/time last flushed.
     tick_last_eval: f64,
     tick_rate: f64,
+    /// A `per` tick objective only ([`crate::simdef::TickObjective::per`]):
+    /// the resource's `∫ amount dt` as of `tick_last_eval`, so the span
+    /// since is `tick_rate × (∫ now − this)`. Unread otherwise.
+    tick_amount_mark: f64,
     /// `∫ stacks dt` over every span already absorbed — the numerator of
     /// the report's `avg_stacks` (see [`Sim::flush_stacks`]).
     stack_seconds: f64,
@@ -1438,6 +1479,8 @@ impl<'a> Sim<'a, '_> {
                     time_capped: 0.0,
                     time_starved: 0.0,
                     starved_since: None,
+                    tracked: false,
+                    integral: 0.0,
                 })
                 .collect(),
             resource_max: vec![0.0; n_resources],
@@ -1452,6 +1495,7 @@ impl<'a> Sim<'a, '_> {
                     active_seconds: 0.0,
                     tick_last_eval: 0.0,
                     tick_rate: 0.0,
+                    tick_amount_mark: 0.0,
                     stack_seconds: 0.0,
                     stack_since: 0.0,
                     log: RollLog::default(),
@@ -1507,6 +1551,11 @@ impl<'a> Sim<'a, '_> {
             );
         }
 
+        for b in &sim_plan.buffs {
+            if let Some(ri) = b.tick_objective.and_then(|t| t.per) {
+                sim.resources[ri].tracked = true;
+            }
+        }
         sim.refresh_effective_state()?;
         for ri in 0..n_resources {
             sim.resources[ri].amount = sim.resource_max[ri];
@@ -1815,11 +1864,21 @@ impl<'a> Sim<'a, '_> {
                 None => self.active_buff_set[k],
                 Some(j) => self.expected_list[j],
             };
-            if self.sim_plan.buffs[bi].tick_objective.is_some() {
+            if let Some(tick) = self.sim_plan.buffs[bi].tick_objective {
+                // A `per` tick integrates `rate × amount(t)`: the rate is
+                // constant since the last flush, so the span is the rate
+                // times the amount's integral over it.
+                let per = tick.per.map(|ri| self.resource_integral_now(ri, now));
                 let b = &mut self.buffs[bi];
                 let since = b.tick_last_eval;
-                let elapsed = now - since;
-                let dmg = elapsed * b.tick_rate;
+                let dmg = match per {
+                    None => (now - since) * b.tick_rate,
+                    Some(i) => {
+                        let amount_seconds = i - b.tick_amount_mark;
+                        b.tick_amount_mark = i;
+                        amount_seconds * b.tick_rate
+                    }
+                };
                 b.tick_last_eval = now;
                 b.damage += dmg;
                 self.total_damage += dmg;
@@ -1872,9 +1931,13 @@ impl<'a> Sim<'a, '_> {
                     let val = self.eval_objective(tick.objective, None)?;
                     val * self.buffs[bi].instances.len() as f64
                 };
+                let mark = tick.per.map(|ri| self.resource_integral_now(ri, now));
                 let b = &mut self.buffs[bi];
                 b.tick_rate = rate;
                 b.tick_last_eval = now;
+                if let Some(i) = mark {
+                    b.tick_amount_mark = i;
+                }
             }
         }
         // An EV expected buff's live DoT ticks `rate × P` (`sim::compile`
@@ -1890,9 +1953,13 @@ impl<'a> Sim<'a, '_> {
                 } else {
                     self.eval_objective(tick.objective, None)? * p
                 };
+                let mark = tick.per.map(|ri| self.resource_integral_now(ri, now));
                 let b = &mut self.buffs[bi];
                 b.tick_rate = rate;
                 b.tick_last_eval = now;
+                if let Some(i) = mark {
+                    b.tick_amount_mark = i;
+                }
             }
         }
         Ok(())
@@ -2718,6 +2785,9 @@ impl<'a> Sim<'a, '_> {
         let r = &mut self.resources[ri];
         let dt = now - r.last_update;
         if dt > 0.0 {
+            if r.tracked {
+                r.integral += amount_integral(r.amount, regen, max, dt);
+            }
             let projected = r.amount + regen * dt;
             if projected > max {
                 if r.amount >= max {
@@ -2732,6 +2802,22 @@ impl<'a> Sim<'a, '_> {
             }
             r.last_update = now;
         }
+    }
+
+    /// `∫ amount dt` from the start of the run to `now` for a TRACKED
+    /// resource ([`ResourceRt::tracked`]), without settling it: settling
+    /// splits the pool's linear span, which moves its float rounding, so
+    /// reading the integral must leave the pool exactly as it was.
+    fn resource_integral_now(&self, ri: usize, now: f64) -> f64 {
+        let r = &self.resources[ri];
+        debug_assert!(r.tracked, "a `per` resource is tracked in Sim::new");
+        r.integral
+            + amount_integral(
+                r.amount,
+                self.resource_regen[ri],
+                self.resource_max[ri],
+                now - r.last_update,
+            )
     }
 
     fn resource_amount_now(&self, ri: usize, now: f64) -> f64 {
