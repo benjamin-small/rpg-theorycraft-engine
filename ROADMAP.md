@@ -188,6 +188,15 @@
     by `a_cancel_checks_the_winners_cost_in_the_world_it_pays_in`).
     Nested cancels (an instant-first-segment winner cancelled at the
     same instant) are pinned for one level only.
+  - Open debt from `tick_objective.per` (Unreleased): the tick is
+    LINEAR in the amount (the objective cannot read a resource, since
+    the `Plan` world has none), so a quantity that is a non-linear
+    function of what a pool holds (a per-charge speed rounded at each
+    count) is only approximated by its per-unit slope. Reading a
+    resource from a `Plan` objective, or a tick per amount LEVEL, would
+    close it. `per` on a buff whose resource REGENERATES is pinned for
+    live ticks only (the snapshot and EV `expected` cells are pinned with
+    jumps alone).
 
 - [x] ~~**Publish 0.3.0** to crates.io~~ — DONE: `rtce` 0.3.0 is live on
       the registry (`cargo search` confirms), alongside `rtce-testkit`

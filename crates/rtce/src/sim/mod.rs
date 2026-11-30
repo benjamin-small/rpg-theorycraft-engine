@@ -92,7 +92,12 @@
 //! count) or `{ "objective": …, "snapshot": true }` (each instance
 //! captures the rate at its own application and ticks it unchanged to
 //! expiry; the buff's rate is the SUM over instances). See
-//! [`crate::simdef::TickObjective`].
+//! [`crate::simdef::TickObjective`]. Either shape may name a resource in
+//! `per`: the rate is then multiplied by that resource's amount at every
+//! instant (the bare-name word's reading), integrated exactly over the
+//! pool's piecewise-linear course — the one place a resource's amount over
+//! TIME, rather than at an instant, reaches the report
+//! ([`crate::simdef::TickObjective::per`]).
 //!
 //! Five further fields are expression-valued (P7b) and compile against
 //! this SAME space, each evaluated at its own documented instant rather
