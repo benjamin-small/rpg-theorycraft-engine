@@ -66,6 +66,17 @@ impl Pcg32 {
     pub(crate) fn next_f64(&mut self) -> f64 {
         (self.next_u32() as f64) / 4294967296.0 // 2^32
     }
+
+    /// A NEW generator for a side stream named by `salt`, derived from
+    /// this one's current (state, stream) pair WITHOUT advancing it — so
+    /// splitting off a stream leaves every later draw of `self` exactly
+    /// where it was. Two salts give two unrelated streams (the seed goes
+    /// through [`mix_seed`], a different algorithm from PCG32 itself).
+    /// Used for Monte Carlo's sampled ticks (`sim::exec`), one stream per
+    /// sampled buff.
+    pub(crate) fn split(&self, salt: u64) -> Pcg32 {
+        Pcg32::new(mix_seed(self.state ^ self.inc.rotate_left(32), salt))
+    }
 }
 
 /// SplitMix64's mixing step, used ONLY to derive each Monte Carlo
@@ -107,6 +118,31 @@ mod tests {
             let v = rng.next_f64();
             assert!((0.0..1.0).contains(&v), "got {v} — must be in [0, 1)");
         }
+    }
+
+    /// `split` leaves the parent's stream untouched, is deterministic, and
+    /// gives different salts different streams.
+    #[test]
+    fn split_does_not_advance_the_parent() {
+        let mut a = Pcg32::new(9);
+        let mut b = Pcg32::new(9);
+        let mut s1 = a.split(1);
+        let mut s1_again = b.split(1);
+        let mut s2 = a.split(2);
+        let av: Vec<f64> = (0..5).map(|_| a.next_f64()).collect();
+        let bv: Vec<f64> = (0..5).map(|_| b.next_f64()).collect();
+        let plain: Vec<f64> = {
+            let mut c = Pcg32::new(9);
+            (0..5).map(|_| c.next_f64()).collect()
+        };
+        assert_eq!(av, plain, "splitting must not move the parent");
+        assert_eq!(av, bv);
+        let x1: Vec<f64> = (0..5).map(|_| s1.next_f64()).collect();
+        let y1: Vec<f64> = (0..5).map(|_| s1_again.next_f64()).collect();
+        let x2: Vec<f64> = (0..5).map(|_| s2.next_f64()).collect();
+        assert_eq!(x1, y1, "same parent, same salt, same stream");
+        assert_ne!(x1, x2, "different salts diverge");
+        assert_ne!(x1, plain, "a split stream is not the parent's");
     }
 
     /// Different seeds must diverge (this PCG32 initializes each seed to

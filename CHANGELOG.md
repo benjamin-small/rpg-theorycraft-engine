@@ -29,7 +29,36 @@ the way SimulationCraft waits for it.
 amount over time ("X per second per charge held"), so a config can price
 what a pool holds across the fight, not only at an instant.
 
+**Sampled ticks.** In Monte Carlo a buff's tick can arrive as discrete
+hits, one per interval, each rolling its own crit, so a pet's or
+minion's damage carried by a live tick gets a spread (EV is unchanged).
+
 ### Added
+- `TickObjective::sample` (`"tick_objective": { "objective": …,
+  "sample": { "interval": …, "crit_chance": …, "crit_multiplier": … } }`,
+  default absent = never sampled; `TickSample`, all three required,
+  numbers or sim expressions): in Monte Carlo the buff's tick is one HIT
+  per `interval` seconds of its live time, each rolling its own crit. The
+  objective stays the EXPECTED rate; interval `k` draws `u` and credits
+  the live tick's damage over it × `(u < c ? m : 1) / (1 + c (m − 1))`,
+  whose mean is exactly 1, so the MC mean equals the unsampled tick by
+  construction (per phase too). The clock starts with the buff on a
+  fresh roll, survives reapplications and refolds, and is discarded when
+  the buff falls off; it advances in fractions, so a mid-interval
+  `interval` change finishes the remaining fraction at the new length. A
+  partial last interval (horizon, expiry) credits its fraction with its
+  own roll. The fields are read at each refold of the tick rate (plain
+  effective build, `objective.<name>` legal); `crit_chance` is clamped to
+  `[0, 1]`, `interval` and `crit_multiplier` must be `> 0` (fail closed).
+  One roll per interval stands for every stack / snapshot instance. Each
+  sampled buff draws from its OWN stream split off the iteration's
+  generator without advancing it, so no other draw (crit masks, proc
+  rolls) moves: every report field but that buff's damage and the totals
+  it feeds is the unsampled run's. `Mode::Expected` never reads `sample`
+  (bit-identical, fields unevaluated). A sampled hit fires no proc.
+  `sample` with `per` is a compile error. Pinned by
+  `tests/sampled_tick.rs` (13 tests); the lexicon gains a
+  `tick_objective.sample` entry.
 - `TickObjective::per` (`"tick_objective": { "objective": …, "per":
   "<resource>" }`, default absent = unscaled): the buff's tick rate, in
   any of its modes (live × stacks, snapshot sum, EV `expected` × `P`), is
@@ -97,6 +126,11 @@ what a pool holds across the fight, not only at an instant.
   sets it). `CompiledTick` gains `per` (it is `#[non_exhaustive]`). The
   object form now omits `snapshot` when it is `false`; a tick with
   neither still serializes to the bare name.
+- `TickObjective` also gains `sample` (struct literals need `sample:
+  None`; `.sampled(TickSample { … })` sets it) and NO LONGER implements
+  `Eq` (only `PartialEq`), since `TickSample` holds `NumOrExpr`s.
+  `CompiledBuff` gains `tick_sample: Option<CompiledTickSample>` (both
+  `#[non_exhaustive]`).
 
 ## [0.12.0] — 2026-11-28
 

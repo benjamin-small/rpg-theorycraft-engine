@@ -1397,20 +1397,22 @@ pub enum EvUptime {
 /// "tick_objective": "dot_dps"
 /// "tick_objective": { "objective": "dot_dps", "snapshot": true }
 /// "tick_objective": { "objective": "speed", "per": "frenzy_charges" }
+/// "tick_objective": { "objective": "minion_dps",
+///                     "sample": { "interval": 1.2, "crit_chance": 0.1, "crit_multiplier": 2.5 } }
 /// ```
 ///
 /// The bare string is rtce 0.2.0's form and means `snapshot: false` — so
 /// every 0.2.0 config parses and behaves unchanged. An object with
 /// `snapshot: false` and no `per` means exactly the same thing as the
 /// bare string and SERIALIZES back to it; the object form only carries
-/// information when `snapshot` is `true` or `per` names a resource
-/// ([`TickObjective::per`]). An unrecognized key inside the object form is
+/// information when `snapshot` is `true`, `per` names a resource
+/// ([`TickObjective::per`]) or `sample` is set ([`TickObjective::sample`]). An unrecognized key inside the object form is
 /// rejected rather than ignored (a typo'd `"snapshots": true` silently
 /// meaning "live" is precisely the silent wrong answer this crate refuses
 /// to give) — with the P8a carve-out that `_`-prefixed keys are the
 /// annotation namespace and pass here as at every other nesting level
 /// (accepted and dropped; this struct stores no `extra`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(into = "TickObjectiveRepr")]
 pub struct TickObjective {
     /// The `Plan` objective whose value is this buff's DoT rate. Must name
@@ -1487,7 +1489,166 @@ pub struct TickObjective {
     ///   an EV `expected` buff the reading is `rate × P × amount`.
     /// - It changes only this buff's tick damage (and so the totals and
     ///   `BuffDamage` events): no decision, RNG draw or event order.
+    /// - Not combinable with [`TickObjective::sample`] (a compile error):
+    ///   a sampled interval's damage would need the amount's integral up
+    ///   to each interval boundary, which the pool does not keep.
     pub per: Option<String>,
+    /// Monte Carlo sampling of this tick as discrete HITS, one per
+    /// [`TickSample::interval`], each rolling its own crit — for a pet or
+    /// minion whose damage is a buff's live tick. See [`TickSample`] for
+    /// the full semantics.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`): the tick is never sampled, in either mode — a
+    /// config naming no `sample` runs byte-identically.
+    ///
+    /// # Evaluation instant
+    ///
+    /// `Mode::Expected` NEVER reads it: the tick is exactly the unsampled
+    /// one, bit for bit, and none of the three fields is evaluated (so an
+    /// expression in them that would fail fails only in Monte Carlo). In
+    /// Monte Carlo the fields are read on every refold of the tick rate
+    /// (the same instants a live rate is re-evaluated at).
+    ///
+    /// # Interactions
+    ///
+    /// - `per`: a compile error (see [`TickObjective::per`]).
+    /// - `snapshot` and stacks: the interval's hit is the buff's WHOLE
+    ///   tick (the live rate × stacks, or the snapshot sum): one roll per
+    ///   interval stands for every instance.
+    /// - `ev_uptime: expected`: EV ticks `rate × P` unsampled, as without
+    ///   `sample`; Monte Carlo plays the real buff, so it samples it.
+    pub sample: Option<TickSample>,
+}
+
+/// How Monte Carlo samples a buff's tick ([`TickObjective::sample`]): the
+/// tick's damage arrives as one HIT per `interval` seconds of the buff's
+/// live time, and each hit rolls its own crit.
+///
+/// ```json
+/// "tick_objective": { "objective": "minion_dps",
+///                     "sample": { "interval": "objective.minion_attack_time",
+///                                 "crit_chance": "objective.minion_crit",
+///                                 "crit_multiplier": 2.5 } }
+/// ```
+///
+/// The objective stays the tick's EXPECTED rate (crits averaged in), and
+/// the sampling is a reweighting of it with mean exactly one. With chance
+/// `c` and multiplier `m` (a crit deals `m` × a non-crit), each interval
+/// draws one uniform `u` and credits the expected damage the live tick
+/// accrues over that interval × `w`, where
+///
+/// ```text
+/// w = (u < c ? m : 1) / (1 + c × (m − 1))
+/// ```
+///
+/// `E[w] = ((1 − c) + c × m) / (1 + c × (m − 1)) = 1`, so the Monte Carlo
+/// mean equals the unsampled tick BY CONSTRUCTION, stretch by stretch
+/// (per phase too), and an objective that already averages its crits as
+/// `noncrit × (1 + c(m − 1))` comes out as `noncrit` on a non-crit
+/// interval and `m × noncrit` on a crit one.
+///
+/// # Instants and the clock
+///
+/// - The CLOCK starts when the buff goes up (`0 → 1` instance) with a
+///   fresh roll, runs only while it is up, and is discarded when it falls
+///   off: a reapplication of a live buff (any policy) or a refold never
+///   restarts it.
+/// - `interval`, `crit_chance` and `crit_multiplier` are read on every
+///   refold of the tick rate (each state change while the buff is up),
+///   against the plain effective build, like a proc `chance`. The clock
+///   advances in FRACTIONS of an interval, so a mid-interval change of
+///   `interval` (an attack-speed buff) finishes the remaining fraction at
+///   the new length. A mid-interval change of `c` or `m` reweights the
+///   rest of that interval against the SAME `u` (each stretch's weight
+///   still has mean one), so a constant chance is one crit-or-not hit
+///   per interval.
+/// - The damage is credited as the tick accrues it (same flushes, phases
+///   and `BuffDamage` events as unsampled), not lumped at the hit: a
+///   PARTIAL interval at the horizon or at expiry credits the fraction it
+///   accrued with its own roll, which is what keeps the mean exact.
+///
+/// # Randomness
+///
+/// Each sampled buff draws from its OWN stream, split from the
+/// iteration's generator before the run draws anything (seeded by the
+/// generator's state and the buff's index; the parent is not advanced).
+/// No tick draw moves any other draw: the rotation's crit masks, proc
+/// rolls and every other report field are exactly the unsampled run's,
+/// and only this buff's damage (and the totals and phase damage it feeds)
+/// changes. One draw per interval; a tiny `interval` over a long fight
+/// is that many draws.
+///
+/// A sampled hit fires no proc (`on_crit` sees only casts), raises no
+/// event of its own and is not counted anywhere but in the damage.
+///
+/// # Fail-closed
+///
+/// At each read, in Monte Carlo: `interval` must be finite and `> 0`,
+/// `crit_multiplier` finite and `> 0`, and `crit_chance` finite (it is
+/// clamped to `[0, 1]`, as a cast's crit chance is). All three are
+/// required. Unknown non-`_` keys are a parse error.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TickSample {
+    /// Seconds of the buff's live time per sampled hit (an attack time).
+    pub interval: NumOrExpr,
+    /// Each hit's crit chance, clamped to `[0, 1]`.
+    pub crit_chance: NumOrExpr,
+    /// A crit's damage as a multiple of a non-crit's (`2.5` = +150%).
+    pub crit_multiplier: NumOrExpr,
+}
+
+impl<'de> Deserialize<'de> for TickSample {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = TickSample;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "a `{ \"interval\": …, \"crit_chance\": …, \"crit_multiplier\": … }` object",
+                )
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<TickSample, A::Error> {
+                use serde::de::Error as _;
+                let mut interval: Option<NumOrExpr> = None;
+                let mut crit_chance: Option<NumOrExpr> = None;
+                let mut crit_multiplier: Option<NumOrExpr> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    let slot = match key.as_str() {
+                        "interval" => &mut interval,
+                        "crit_chance" => &mut crit_chance,
+                        "crit_multiplier" => &mut crit_multiplier,
+                        _ if key.starts_with('_') => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            continue;
+                        }
+                        _ => {
+                            return Err(A::Error::custom(format!(
+                                "unknown field `{key}`, expected `interval`, `crit_chance` \
+                                 or `crit_multiplier`"
+                            )));
+                        }
+                    };
+                    if slot.is_some() {
+                        return Err(A::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    *slot = Some(map.next_value()?);
+                }
+                Ok(TickSample {
+                    interval: interval.ok_or_else(|| A::Error::missing_field("interval"))?,
+                    crit_chance: crit_chance
+                        .ok_or_else(|| A::Error::missing_field("crit_chance"))?,
+                    crit_multiplier: crit_multiplier
+                        .ok_or_else(|| A::Error::missing_field("crit_multiplier"))?,
+                })
+            }
+        }
+        d.deserialize_map(V)
+    }
 }
 
 impl TickObjective {
@@ -1499,6 +1660,7 @@ impl TickObjective {
             objective: objective.into(),
             snapshot: false,
             per: None,
+            sample: None,
         }
     }
 
@@ -1510,6 +1672,7 @@ impl TickObjective {
             objective: objective.into(),
             snapshot: true,
             per: None,
+            sample: None,
         }
     }
 
@@ -1518,6 +1681,14 @@ impl TickObjective {
     #[must_use]
     pub fn per(mut self, resource: impl Into<String>) -> Self {
         self.per = Some(resource.into());
+        self
+    }
+
+    /// This tick objective sampled as discrete hits in Monte Carlo — see
+    /// [`TickObjective::sample`].
+    #[must_use]
+    pub fn sampled(mut self, sample: TickSample) -> Self {
+        self.sample = Some(sample);
         self
     }
 }
@@ -1542,6 +1713,8 @@ enum TickObjectiveRepr {
         snapshot: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         per: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sample: Option<TickSample>,
     },
 }
 
@@ -1550,11 +1723,12 @@ impl From<TickObjective> for TickObjectiveRepr {
     /// came from, so round-tripping a 0.2.0 config never rewrites its
     /// `tick_objective` into the object form.
     fn from(t: TickObjective) -> Self {
-        if t.snapshot || t.per.is_some() {
+        if t.snapshot || t.per.is_some() || t.sample.is_some() {
             TickObjectiveRepr::Object {
                 objective: t.objective,
                 snapshot: t.snapshot,
                 per: t.per,
+                sample: t.sample,
             }
         } else {
             TickObjectiveRepr::Name(t.objective)
@@ -1563,8 +1737,8 @@ impl From<TickObjective> for TickObjectiveRepr {
 }
 
 /// Hand-written (P8a): a bare string is the live 0.2.0 form; a map takes
-/// exactly `objective` (required), `snapshot` (default `false`) and
-/// `per` (default absent), plus
+/// exactly `objective` (required), `snapshot` (default `false`), `per`
+/// and `sample` (both default absent), plus
 /// `_`-prefixed annotation keys, which are skipped. Any other key is the
 /// fail-closed error "unknown field `…`, expected `objective` or
 /// `snapshot`" — positioned, instead of serde's untagged "did not match
@@ -1591,6 +1765,7 @@ impl<'de> Deserialize<'de> for TickObjective {
                 let mut objective: Option<String> = None;
                 let mut snapshot: Option<bool> = None;
                 let mut per: Option<String> = None;
+                let mut sample: Option<TickSample> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "objective" => {
@@ -1611,12 +1786,18 @@ impl<'de> Deserialize<'de> for TickObjective {
                             }
                             per = Some(map.next_value()?);
                         }
+                        "sample" => {
+                            if sample.is_some() {
+                                return Err(A::Error::duplicate_field("sample"));
+                            }
+                            sample = Some(map.next_value()?);
+                        }
                         _ if key.starts_with('_') => {
                             map.next_value::<serde::de::IgnoredAny>()?;
                         }
                         _ => {
                             return Err(A::Error::custom(format!(
-                                "unknown field `{key}`, expected `objective`, `snapshot` or `per`"
+                                "unknown field `{key}`, expected `objective`, `snapshot`, `per` or `sample`"
                             )));
                         }
                     }
@@ -1626,6 +1807,7 @@ impl<'de> Deserialize<'de> for TickObjective {
                     objective,
                     snapshot: snapshot.unwrap_or(false),
                     per,
+                    sample,
                 })
             }
         }
@@ -2802,8 +2984,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            e.to_string()
-                .contains("unknown field `snapshots`, expected `objective`, `snapshot` or `per`"),
+            e.to_string().contains(
+                "unknown field `snapshots`, expected `objective`, `snapshot`, `per` or `sample`"
+            ),
             "got: {e}"
         );
     }

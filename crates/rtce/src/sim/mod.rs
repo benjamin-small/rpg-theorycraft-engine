@@ -97,7 +97,12 @@
 //! instant (the bare-name word's reading), integrated exactly over the
 //! pool's piecewise-linear course — the one place a resource's amount over
 //! TIME, rather than at an instant, reaches the report
-//! ([`crate::simdef::TickObjective::per`]).
+//! ([`crate::simdef::TickObjective::per`]). Or it may name a `sample`
+//! (not both): Monte Carlo then credits the tick as one hit per interval,
+//! each interval's expected damage reweighted by its own crit roll from a
+//! per-buff RNG stream that no other draw shares, with mean exactly the
+//! unsampled tick; `Mode::Expected` never reads it
+//! ([`crate::simdef::TickSample`]).
 //!
 //! Five further fields are expression-valued (P7b) and compile against
 //! this SAME space, each evaluated at its own documented instant rather
@@ -373,8 +378,8 @@ mod expected;
 mod report;
 pub use compile::{
     compile, CompiledAction, CompiledBuff, CompiledDelayedCast, CompiledEffect, CompiledProc,
-    CompiledResource, CompiledRule, CompiledSegment, CompiledTick, CompiledValue, SimPlan,
-    SimProgram,
+    CompiledResource, CompiledRule, CompiledSegment, CompiledTick, CompiledTickSample,
+    CompiledValue, SimPlan, SimProgram,
 };
 pub use events::{
     BuffChange, ResourceChange, SimCrit, SimEvent, SimEventKind, EVENT_SCHEMA_VERSION,
