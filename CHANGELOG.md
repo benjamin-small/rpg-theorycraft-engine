@@ -7,6 +7,39 @@ until then, per semver's "anything goes" pre-1.0 clause).
 
 ## [Unreleased]
 
+### Added
+- `TickSample::count` (`"sample": { …, "count": n }`, default absent =
+  one hit; a number or sim expression): in Monte Carlo each interval of
+  a sampled tick is `n` INDEPENDENT hits sharing its damage equally —
+  `n` minions attacking in step, each rolling its own crit. The interval
+  draws `n` uniforms from the buff's own stream, counts the `k` below
+  `c`, and weights the live tick by `((n − k) + k m) / n / (1 + c (m −
+  1))`: the mean of `n` single-hit weights, so the mean is still the
+  unsampled tick by construction and an interval's variance is `1 / n`
+  of one hit's (pinned: `count: 4` halves the sd, `7.91` against
+  `15.81`). Absent and `count: 1` are the single hit draw for draw
+  (byte-identical reports, pinned), and `Mode::Expected` still never
+  reads `sample`. Read with the other fields at each refold; a new count
+  applies from the next interval, or at once when read before any of
+  the current interval has run (so the first interval already has its
+  `n` draws). Fails closed unless a whole number from 1 to 10000.
+  `TickSample` gains the public field, so a Rust struct literal needs
+  `count: None`.
+
+### Changed
+- **`crit_rolls: "per_hit"` Monte Carlo evaluates each crit mask once
+  per cast.** A cast's `n` per-hit samples share one measured world, and
+  with one branched stage a sample's value depends only on its mask, so
+  the executor now draws each sample's mask exactly as before (one
+  uniform per event, in event order) and evaluates the plan only for a
+  mask not yet seen in that cast: at most `2^events` evaluations instead
+  of `n` (`Plan::evaluate_phase_sampled_repeat`; other shapes still
+  evaluate every sample). Bit for bit and draw for draw the old loop
+  (pinned against `n` separate evaluations over 40 seeds × 1–9 draws,
+  generator state included; `diablo4_rotation` output byte-identical).
+  A consumer splitting a hit into one sample per minion (13 per hit)
+  stays near the cost of one.
+
 ## [0.13.0] — 2026-11-30
 
 **In-cast actions and decision polling.** An instant, off-GCD action can
