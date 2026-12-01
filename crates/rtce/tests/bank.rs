@@ -1,0 +1,388 @@
+//! `BuffDef::bank`: a rolling damage bank (WoW's Ignite). Damaging
+//! landings deposit a second objective from the same evaluation; the bank
+//! pays out `bank / ticks left` every `period`, and a deposit pushes the
+//! window out to the first tick at or after `now + duration`.
+//!
+//! The fixture game: `hit = 10 × event_multiplier` (crit-branched on
+//! `crit`, chance `cc`, factor 2) and `dep = hit × share`, the bank's
+//! objective. `bolt` (cast time 2.25, no GCD) is the only action, so with
+//! `share = 0.5` and `cc = 0` it lands at 2.25, 4.5, 6.75 and 9.0, each
+//! hitting for 10 and depositing 5. Every pin below is derived by hand
+//! in its comment; each comes with a contrast run that changes only the
+//! key under test.
+
+use rtce::build::BuildState;
+use rtce::gamedef::GameDef;
+use rtce::plan;
+use rtce::scenario::Scenario;
+use rtce::sim::{self, Mode, SimEventKind};
+use rtce::simdef::{Rotation, SimDef};
+
+fn game() -> GameDef {
+    serde_json::from_str(
+        r#"{ "stats": ["share", "cc"],
+             "events": { "crit": { "chance": "cc", "factor": "2" } },
+             "pipeline": [ { "name": "hit", "expr": "10 * event_multiplier", "branched": true },
+                           { "name": "dep", "expr": "hit * share" } ],
+             "objectives": ["hit", "dep"] }"#,
+    )
+    .unwrap()
+}
+
+fn try_compile(simdef: &str, rotation: &str) -> Result<(plan::Plan, sim::SimPlan), String> {
+    let plan = plan::compile(&game()).unwrap();
+    let simdef: SimDef = serde_json::from_str(simdef).map_err(|e| e.to_string())?;
+    let rotation: Rotation = serde_json::from_str(rotation).map_err(|e| e.to_string())?;
+    let sp = sim::compile(&plan, &simdef, &rotation).map_err(|e| e.to_string())?;
+    Ok((plan, sp))
+}
+
+fn scenario(seconds: f64) -> Scenario {
+    serde_json::from_str(&format!(
+        r#"{{ "phases": [ {{ "name": "p", "weight": {seconds} }} ] }}"#
+    ))
+    .unwrap()
+}
+
+fn build(share: f64, cc: f64) -> BuildState {
+    serde_json::from_str(&format!(
+        r#"{{ "stats": {{ "share": {share}, "cc": {cc} }} }}"#
+    ))
+    .unwrap()
+}
+
+fn mc(iterations: u32, seed: u64) -> Mode {
+    Mode::MonteCarlo { iterations, seed }
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * b.abs().max(1.0)
+}
+
+/// `bolt` deposits into `ignite`, whose `bank` is `bank` (JSON) and whose
+/// duration is `duration`. `stats` is bolt's damage stat overlay.
+fn def(duration: &str, bank: &str, stats: &str) -> String {
+    format!(
+        r#"{{ "actions": {{ "bolt": {{ "cast_time": "2.25", "damage": {{ "stats": {stats} }} }} }},
+             "buffs": {{ "ignite": {{ "duration": {duration}, "bank": {bank} }} }},
+             "damage_objective": "hit" }}"#
+    )
+}
+
+const BANK: &str = r#"{ "objective": "dep", "period": 1 }"#;
+const ALWAYS: &str = r#"{ "rules": [ { "action": "bolt" } ] }"#;
+const TWICE: &str = r#"{ "rules": [ { "action": "bolt", "when": "casts.bolt < 2" } ] }"#;
+
+fn run(simdef: &str, rotation: &str, b: &BuildState, seconds: f64, mode: Mode) -> sim::SimReport {
+    let (plan, sp) = try_compile(simdef, rotation).unwrap();
+    sim::run(&plan, &sp, b, &scenario(seconds), mode).unwrap()
+}
+
+/// Deposits of 5 at 2.25, 4.5, 6.75, 9.0; window 3, ticks every 1 from
+/// 2.25 (so at 3.25, 4.25, …), fight 10s:
+///
+/// | t | event | n | tick | bank after |
+/// |---|---|---|---|---|
+/// | 2.25 | deposit, window → 5.25 | | | 5 |
+/// | 3.25 | tick | 3 | 5/3 | 10/3 |
+/// | 4.25 | tick | 2 | 5/3 | 5/3 |
+/// | 4.5 | deposit, window → 8.25 (first tick ≥ 7.5) | | | 20/3 |
+/// | 5.25 | tick | 4 | 5/3 | 5 |
+/// | 6.25 | tick | 3 | 5/3 | 10/3 |
+/// | 6.75 | deposit, window → 10.25 (≥ 9.75) | | | 25/3 |
+/// | 7.25 | tick | 4 | 25/12 | 25/4 |
+/// | 8.25 | tick | 3 | 25/12 | 25/6 |
+/// | 9.0 | deposit, window → 12.25 (≥ 12) | | | 55/6 |
+/// | 9.25 | tick | 4 | 55/24 | 55/8 |
+///
+/// The 10.25 tick is past the horizon: 55/8 = 6.875 is never dealt.
+/// Ticks: 4 × 5/3 + 2 × 25/12 + 55/24 = 315/24 = 13.125; direct 4 × 10.
+/// Up from 2.25 to the end: uptime 7.75 / 10.
+#[test]
+fn rolling_bank_schedule_is_hand_worked() {
+    let r = run(
+        &def("3", BANK, "{}"),
+        ALWAYS,
+        &build(0.5, 0.0),
+        10.0,
+        mc(1, 1),
+    );
+    let ig = &r.buffs["ignite"];
+    assert!(close(ig.damage, 13.125), "bank damage {}", ig.damage);
+    assert!(close(r.actions["bolt"].damage, 40.0));
+    assert!(close(r.total.total_damage, 53.125));
+    assert_eq!(ig.applications, 4);
+    assert!(close(ig.uptime, 0.775), "uptime {}", ig.uptime);
+
+    // Contrast: a fight long enough for every tick pays the whole 20.
+    let long = run(
+        &def("3", BANK, "{}"),
+        ALWAYS,
+        &build(0.5, 0.0),
+        12.25,
+        mc(1, 1),
+    );
+    let dealt = long.buffs["ignite"].damage;
+    // 12.25s: 5 deposits (the 5th at 11.25) — the bank still holds some
+    // at the end, but strictly more is dealt than at 10s.
+    assert!(dealt > 13.125 + 1.0, "12.25s dealt {dealt}");
+}
+
+/// Each tick, traced: the amounts of the table above, in order, as
+/// `BuffDamage` events on `ignite`.
+#[test]
+fn ticks_are_traced_with_their_amounts() {
+    let (plan, sp) = try_compile(&def("3", BANK, "{}"), ALWAYS).unwrap();
+    let mut ticks = Vec::new();
+    sim::run_with_events(
+        &plan,
+        &sp,
+        &build(0.5, 0.0),
+        &scenario(10.0),
+        mc(1, 1),
+        0,
+        |e| {
+            if let SimEventKind::BuffDamage { buff, damage, .. } = e.kind {
+                assert_eq!(buff, "ignite");
+                ticks.push((e.time, damage));
+            }
+        },
+    )
+    .unwrap();
+    let want = [
+        (3.25, 5.0 / 3.0),
+        (4.25, 5.0 / 3.0),
+        (5.25, 5.0 / 3.0),
+        (6.25, 5.0 / 3.0),
+        (7.25, 25.0 / 12.0),
+        (8.25, 25.0 / 12.0),
+        (9.25, 55.0 / 24.0),
+    ];
+    assert_eq!(ticks.len(), want.len(), "ticks {ticks:?}");
+    for ((t, d), (wt, wd)) in ticks.iter().zip(want) {
+        assert!(
+            close(*t, wt) && close(*d, wd),
+            "got ({t}, {d}), want ({wt}, {wd})"
+        );
+    }
+}
+
+/// Two deposits (2.25, 4.5), then nothing: the window ends at 8.25 and
+/// every deposit is paid in full, 10 = share × direct damage. With
+/// `cc = 0.5` each hit crits or not, and its deposit must follow THAT
+/// hit's sample: the bank pays exactly `0.5 ×` the direct damage on every
+/// seed (10, 15 or 20 of 20, 30 or 40). Contrast: `cc` 0 and 1 pin both
+/// ends (10 and 20).
+#[test]
+fn a_deposit_shares_its_hits_sampled_crit() {
+    let d = def("3", BANK, "{}");
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 0..64 {
+        let r = run(&d, TWICE, &build(0.5, 0.5), 20.0, mc(1, seed));
+        let direct = r.actions["bolt"].damage;
+        assert!(
+            close(r.buffs["ignite"].damage, 0.5 * direct),
+            "seed {seed}: bank {} vs direct {direct}",
+            r.buffs["ignite"].damage
+        );
+        seen.insert(direct as u64);
+    }
+    assert_eq!(seen.len(), 3, "all of 20, 30, 40 occur: {seen:?}");
+    let none = run(&d, TWICE, &build(0.5, 0.0), 20.0, mc(1, 1));
+    assert!(close(none.buffs["ignite"].damage, 10.0));
+    let all = run(&d, TWICE, &build(0.5, 1.0), 20.0, mc(1, 1));
+    assert!(close(all.buffs["ignite"].damage, 20.0));
+}
+
+/// A zero deposit applies nothing: bolt's overlay sets `share` to 0, so
+/// `ignite` is never up. Contrast: the same overlay at 0.5 applies it.
+#[test]
+fn a_zero_deposit_does_not_apply_the_buff() {
+    let r = run(
+        &def("3", BANK, r#"{ "share": 0 }"#),
+        ALWAYS,
+        &build(0.5, 0.0),
+        10.0,
+        mc(1, 1),
+    );
+    assert_eq!(r.buffs["ignite"].applications, 0);
+    assert_eq!(r.buffs["ignite"].uptime, 0.0);
+    assert_eq!(r.buffs["ignite"].damage, 0.0);
+    let on = run(
+        &def("3", BANK, r#"{ "share": 0.5 }"#),
+        ALWAYS,
+        &build(0.0, 0.0),
+        10.0,
+        mc(1, 1),
+    );
+    assert_eq!(on.buffs["ignite"].applications, 4);
+}
+
+/// A window shorter than one period rounds UP to the grid: duration 0.5,
+/// one deposit of 5 at 2.25 pays all 5 at 3.25 (n = 1), then the buff
+/// ends: up 2.25 → 3.25, uptime 1/20. Contrast: duration 3 pays 5/3 at
+/// 3.25 and is up until 5.25.
+#[test]
+fn a_short_window_rounds_up_to_one_tick() {
+    let once = r#"{ "rules": [ { "action": "bolt", "when": "casts.bolt < 1" } ] }"#;
+    let short = run(
+        &def("0.5", BANK, "{}"),
+        once,
+        &build(0.5, 0.0),
+        20.0,
+        mc(1, 1),
+    );
+    assert!(close(short.buffs["ignite"].damage, 5.0));
+    assert!(close(short.buffs["ignite"].uptime, 1.0 / 20.0));
+    let long = run(
+        &def("3", BANK, "{}"),
+        once,
+        &build(0.5, 0.0),
+        20.0,
+        mc(1, 1),
+    );
+    assert!(close(long.buffs["ignite"].damage, 5.0));
+    assert!(close(long.buffs["ignite"].uptime, 3.0 / 20.0));
+}
+
+/// A negative deposit fails closed, naming the buff.
+#[test]
+fn a_negative_deposit_fails_closed() {
+    let (plan, sp) = try_compile(&def("3", BANK, "{}"), ALWAYS).unwrap();
+    let e = sim::run(&plan, &sp, &build(-0.5, 0.0), &scenario(10.0), mc(1, 1)).unwrap_err();
+    assert!(e.to_string().contains("ignite"), "got: {e}");
+    assert!(e.to_string().contains("deposit"), "got: {e}");
+}
+
+/// EV mode refuses a bank (Monte Carlo only). Contrast: the same SimDef
+/// without the bank runs in EV.
+#[test]
+fn ev_mode_fails_closed() {
+    let (plan, sp) = try_compile(&def("3", BANK, "{}"), ALWAYS).unwrap();
+    let e = sim::run(
+        &plan,
+        &sp,
+        &build(0.5, 0.0),
+        &scenario(10.0),
+        Mode::Expected,
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("bank"), "got: {e}");
+    let plain = r#"{ "actions": { "bolt": { "cast_time": "2.25", "damage": { "stats": {} } } },
+                     "buffs": { "ignite": { "duration": 3 } }, "damage_objective": "hit" }"#;
+    let (plan, sp) = try_compile(plain, ALWAYS).unwrap();
+    sim::run(
+        &plan,
+        &sp,
+        &build(0.5, 0.0),
+        &scenario(10.0),
+        Mode::Expected,
+    )
+    .unwrap();
+}
+
+/// The compile-time constraints, each naming the buff.
+#[test]
+fn compile_rejects_what_a_bank_cannot_be() {
+    let bad = |simdef: String, want: &str| {
+        let e = try_compile(&simdef, ALWAYS).unwrap_err();
+        assert!(
+            e.contains("ignite") && e.contains(want),
+            "want `{want}`, got: {e}"
+        );
+    };
+    bad(
+        def("3", r#"{ "objective": "nope", "period": 1 }"#, "{}"),
+        "nope",
+    );
+    bad(
+        def("3", r#"{ "objective": "dep", "period": 0 }"#, "{}"),
+        "period",
+    );
+    bad(
+        def("3", r#"{ "objective": "dep", "period": -1 }"#, "{}"),
+        "period",
+    );
+    bad(
+        def(
+            "3",
+            r#"{ "objective": "dep", "period": 1, "perod": 2 }"#,
+            "{}",
+        ),
+        "perod",
+    );
+    let with = |extra: &str| {
+        format!(
+            r#"{{ "actions": {{ "bolt": {{ "cast_time": "2.25", "damage": {{ "stats": {{}} }} }} }},
+                 "buffs": {{ "ignite": {{ "duration": 3, "bank": {BANK}, {extra} }} }},
+                 "damage_objective": "hit" }}"#
+        )
+    };
+    bad(
+        with(r#""max_stacks": 2, "on_reapply": "add_refresh_all""#),
+        "max_stacks",
+    );
+    bad(with(r#""on_reapply": "strongest""#), "on_reapply");
+    bad(with(r#""tick_objective": "dep""#), "tick_objective");
+    for effect in ["apply_buff", "remove_buff", "remove_stack"] {
+        let d = format!(
+            r#"{{ "actions": {{ "bolt": {{ "cast_time": "2.25", "damage": {{ "stats": {{}} }},
+                                          "effects": [ {{ "{effect}": "ignite" }} ] }} }},
+                 "buffs": {{ "ignite": {{ "duration": 3, "bank": {BANK} }} }},
+                 "damage_objective": "hit" }}"#
+        );
+        bad(d, effect);
+    }
+    // Contrast: the plain bank compiles.
+    try_compile(&def("3", BANK, "{}"), ALWAYS).unwrap();
+}
+
+/// A deposit never shortens the window. Duration
+/// `6 − 5 × (casts.bolt >= 2)`: the first deposit (2.25) opens 2.25 → 8.25; the second (4.5)
+/// asks for 4.5 + 1 = 5.5, i.e. 6.25 on the grid, and the window keeps
+/// 8.25. Both 5s are paid in full by then (10), up 2.25 → 8.25: uptime
+/// 6/20. Contrast (the mutation this pins): a window cut to 6.25 would
+/// read 4/20.
+#[test]
+fn a_deposit_never_shortens_the_window() {
+    let r = run(
+        &def(r#""6 - 5 * (casts.bolt >= 2)""#, BANK, "{}"),
+        TWICE,
+        &build(0.5, 0.0),
+        20.0,
+        mc(1, 1),
+    );
+    assert!(close(r.buffs["ignite"].damage, 10.0));
+    assert!(
+        close(r.buffs["ignite"].uptime, 6.0 / 20.0),
+        "uptime {}",
+        r.buffs["ignite"].uptime
+    );
+}
+
+/// A free cast (a proc's `cast_action`) deposits like it deals damage:
+/// its EXPECTED value. Every bolt free-casts `spark` (same damage stats),
+/// whose damage is the expected `10 × 1.5 = 15` at `cc = 0.5` and whose
+/// deposit is `7.5`. Two bolts, a 20s fight, every deposit paid: the
+/// bank deals exactly `0.5 ×` (bolt + spark) on every seed. Contrast: no
+/// proc, and the bank is `0.5 ×` bolt alone.
+#[test]
+fn a_free_cast_deposits_its_expected_value() {
+    let d = r#"{ "actions": { "bolt": { "cast_time": "2.25", "damage": { "stats": {} } },
+                              "spark": { "cast_time": "0", "damage": { "stats": {} } } },
+                 "buffs": { "ignite": { "duration": 3, "bank": { "objective": "dep", "period": 1 } } },
+                 "procs": { "p": { "trigger": "on_cast", "chance": "1", "actions": ["bolt"],
+                                   "effects": [ { "cast_action": "spark" } ] } },
+                 "damage_objective": "hit" }"#;
+    for seed in 0..16 {
+        let r = run(d, TWICE, &build(0.5, 0.5), 20.0, mc(1, seed));
+        let spark = r.actions["spark"].damage;
+        assert!(close(spark, 30.0), "spark {spark}");
+        let both = r.actions["bolt"].damage + spark;
+        assert!(
+            close(r.buffs["ignite"].damage, 0.5 * both),
+            "seed {seed}: bank {} vs 0.5 × {both}",
+            r.buffs["ignite"].damage
+        );
+    }
+}

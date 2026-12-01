@@ -436,6 +436,23 @@ pub struct CompiledBuff {
     /// reaching here implies every compile-time constraint listed there
     /// held — [`compile`] rejects the config otherwise.
     pub ev_uptime: EvUptime,
+    /// The compiled [`crate::simdef::BuffDef::bank`], if this buff is a
+    /// rolling damage bank. `Some` implies `max_stacks == 1`, `refresh`,
+    /// no `tick_objective`, and no effect naming this buff — [`compile`]
+    /// rejects the config otherwise.
+    pub bank: Option<CompiledBank>,
+}
+
+/// One compiled [`crate::simdef::BankDef`]: the deposit objective
+/// RESOLVED to its index in the `Plan`'s objective slice, and the tick
+/// period.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CompiledBank {
+    /// Index into the `Plan`'s objective slice of the deposit objective.
+    pub objective: usize,
+    /// Seconds between ticks; finite and `> 0`.
+    pub period: f64,
 }
 
 /// One compiled [`crate::simdef::TickObjective`]: the objective RESOLVED
@@ -985,6 +1002,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             crate::simdef::BuffDef::KNOWN_KEYS,
             &b.extra,
         )?;
+        if let Some(bank) = &b.bank {
+            crate::config_keys::reject_unknown(
+                &format!("buff `{name}` bank"),
+                crate::simdef::BankDef::KNOWN_KEYS,
+                &bank.extra,
+            )?;
+        }
     }
     for (name, p) in &simdef.procs {
         crate::config_keys::reject_unknown(
@@ -1271,6 +1295,19 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
     // resolution): a NaN here would fold into every capture and come back
     // `Ok(NaN)` — the 0.3.0 release review's standing repro.
     for (name, buff) in &simdef.buffs {
+        if let Some(bank) = &buff.bank {
+            validate_bank(name, buff, bank, &objective_names, simdef)?;
+            if plan.branched_stage_count() > 1 {
+                return Err(PlanError {
+                    what: format!(
+                        "buff `{name}`: a bank deposit replays its hit's sampled events, \
+                         which is exact only with at most one branched pipeline stage \
+                         (this Plan has {})",
+                        plan.branched_stage_count()
+                    ),
+                });
+            }
+        }
         for c in &buff.contributions {
             if !c.value.is_finite() {
                 return Err(PlanError {
@@ -1835,6 +1872,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             max_stacks: b.max_stacks,
             on_reapply: b.on_reapply,
             ev_uptime: b.ev_uptime,
+            bank: b.bank.as_ref().map(|k| CompiledBank {
+                objective: objective_names
+                    .iter()
+                    .position(|o| *o == k.objective)
+                    .expect("bank objective validated above"),
+                period: k.period,
+            }),
         });
     }
 
@@ -1983,6 +2027,84 @@ fn free_cast_target(e: &EffectDef) -> Option<&String> {
     }
 }
 
+/// The [`crate::simdef::BankDef`] constraints (see its docs), each
+/// failing closed with the buff's name.
+fn validate_bank(
+    name: &str,
+    buff: &crate::simdef::BuffDef,
+    bank: &crate::simdef::BankDef,
+    objective_names: &[&str],
+    simdef: &SimDef,
+) -> Result<(), PlanError> {
+    let fail = |what: String| {
+        Err(PlanError {
+            what: format!("buff `{name}`: {what}"),
+        })
+    };
+    if !objective_names.iter().any(|o| *o == bank.objective) {
+        return fail(format!(
+            "bank objective `{}` is not a plan objective",
+            bank.objective
+        ));
+    }
+    if !(bank.period.is_finite() && bank.period > 0.0) {
+        return fail(format!(
+            "bank period must be finite and > 0, got {}",
+            bank.period
+        ));
+    }
+    if buff.max_stacks != 1 {
+        return fail(format!(
+            "a bank is one pool with one window, so max_stacks must be 1 (got {})",
+            buff.max_stacks
+        ));
+    }
+    if buff.on_reapply != ReapplyPolicy::Refresh {
+        return fail(format!(
+            "a bank's deposits move its one window, so on_reapply must be `refresh` (got {:?})",
+            buff.on_reapply
+        ));
+    }
+    if buff.tick_objective.is_some() {
+        return fail(
+            "a bank pays out its own ticks, so it cannot also have a tick_objective".to_string(),
+        );
+    }
+    let names_it = |e: &EffectDef| matches!(e, EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) | EffectDef::RemoveStack(b) if b == name);
+    let mut users: Vec<(String, &'static str)> = Vec::new();
+    for (an, a) in &simdef.actions {
+        for e in a
+            .effects
+            .iter()
+            .chain(a.segments.iter().flat_map(|s| s.effects.iter()))
+        {
+            if names_it(e) {
+                users.push((format!("action `{an}`"), effect_key(e)));
+            }
+        }
+        if a.apply_buff.iter().any(|b| b == name) {
+            users.push((format!("action `{an}`"), "apply_buff"));
+        }
+    }
+    for (pn, p) in &simdef.procs {
+        for e in &p.effects {
+            if names_it(e) {
+                users.push((format!("proc `{pn}`"), effect_key(e)));
+            }
+        }
+        if p.apply_buff.as_deref() == Some(name) {
+            users.push((format!("proc `{pn}`"), "apply_buff"));
+        }
+    }
+    if let Some((who, key)) = users.first() {
+        return fail(format!(
+            "{who} names it in a `{key}` effect, but a bank's deposits are its only \
+             application and nothing may remove it"
+        ));
+    }
+    Ok(())
+}
+
 /// An effect's config key, for error messages.
 fn effect_key(e: &EffectDef) -> &'static str {
     match e {
@@ -2102,6 +2224,7 @@ mod tests {
                 contributions: Vec::new(),
                 conditions: vuln_conditions,
                 tick_objective: None,
+                bank: None,
             },
         );
         buffs.insert(
@@ -2120,6 +2243,7 @@ mod tests {
                 }],
                 conditions: BTreeMap::new(),
                 tick_objective: None,
+                bank: None,
             },
         );
         buffs.insert(
@@ -2127,6 +2251,7 @@ mod tests {
             BuffDef {
                 extra: Default::default(),
                 ev_uptime: Default::default(),
+                bank: None,
                 duration: NumOrExpr::Num(6.0),
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,

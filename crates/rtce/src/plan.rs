@@ -1792,6 +1792,36 @@ impl Plan {
         Ok((&scratch.objectives, fired_mask))
     }
 
+    /// pub(crate): how many `branched` stages the pipeline has. With at
+    /// most one, a sampled draw's value is a pure function of its fired
+    /// mask, which [`Plan::evaluate_phase_forced`] relies on.
+    pub(crate) fn branched_stage_count(&self) -> usize {
+        self.stages
+            .iter()
+            .filter(|s| matches!(s.kind, CompiledStageKind::Expression { branched: true, .. }))
+            .count()
+    }
+
+    /// pub(crate): every objective for ONE given fired-event `mask` — the
+    /// value a [`Plan::evaluate_phase_sampled`] draw that sampled `mask`
+    /// returns, bit for bit (the same engine with [`EvalKind::Forced`];
+    /// no RNG is drawn). The sim's rolling banks read their deposit
+    /// objective through it, so a deposit follows the hit's own sample.
+    pub(crate) fn evaluate_phase_forced<'s>(
+        &self,
+        build: &BuildState,
+        phase: &Phase,
+        mask: u32,
+        scratch: &'s mut EvalScratch,
+    ) -> Result<&'s [f64], PlanError> {
+        self.validate_and_resolve_build_for_phase(build, phase, scratch)?;
+        for o in scratch.objectives.iter_mut() {
+            *o = 0.0;
+        }
+        self.eval_phase(build, phase, 1.0, scratch, EvalKind::Forced(mask))?;
+        Ok(&scratch.objectives)
+    }
+
     /// pub(crate): `n` independent [`Plan::evaluate_phase_sampled`] draws
     /// over ONE `(build, phase)`, each handed to `each` in order as
     /// (objective `objective`'s value, fired mask) — bit for bit and draw
