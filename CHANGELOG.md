@@ -7,6 +7,13 @@ until then, per semver's "anything goes" pre-1.0 clause).
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-11-30
+
+**Independent hits per sampled interval.** A sampled tick can stand for
+several hits that each roll their own crit (`sample.count`), and
+`per_hit` crit sampling evaluates each crit mask once per cast.
+Expected value is unchanged bit for bit.
+
 ### Added
 - `TickSample::count` (`"sample": { …, "count": n }`, default absent =
   one hit; a number or sim expression): in Monte Carlo each interval of
