@@ -508,33 +508,18 @@ fn interrupt_if_reads_react_too() {
 }
 
 // ---------------------------------------------------------------------
-// `certain_seen`: a gain whose cause was certain is perceived at once.
+// `ProcDef::seen`: a proc's gains perceived at once when it holds.
 //
-// The crit fixture is `hit = dmg × event_factors` with one event,
-// `crit` (chance `cc`, factor 2); the build has `cc = 0.5`. `zap`
-// (instant, 100s cooldown unless overridden) overlays its own `cc`
-// through `damage.stats` — `"1"` is a forced crit, `"0"` a forced
-// non-crit — and proc `p` (only zap's casts) applies `b`. `arm` applies
-// `b` from an ACTION's own effects (out of `certain_seen`'s scope).
+// `zap` (instant, 100s cooldown unless overridden) fires proc `p`
+// (`on_cast` of zap only, chance 1), which applies `b`; `seen` is the
+// proc's `seen` key (omitted when `None`). `arm` applies `b` from an
+// ACTION's own effects.
 // ---------------------------------------------------------------------
 
-fn crit_game() -> GameDef {
-    serde_json::from_str(
-        r#"{ "stats": ["dmg", "cc"],
-             "events": { "crit": { "chance": "cc", "factor": "2" } },
-             "pipeline": [ { "name": "hit", "expr": "dmg * event_factors", "branched": true } ],
-             "objectives": ["hit"] }"#,
-    )
-    .unwrap()
-}
-
-fn crit_build() -> BuildState {
-    serde_json::from_str(r#"{ "stats": { "dmg": 100.0, "cc": 0.5 } }"#).unwrap()
-}
-
-/// `zap`'s body (after its `cast_time`), and proc `p`'s trigger and
-/// chance; `extra` adds actions.
-fn crit_def(defaults: &str, zap: &str, trigger: &str, chance: &str, extra: &str) -> String {
+/// `zap`'s body, proc `p`'s trigger and `seen`; `defaults` and `extra`
+/// as in [`def`].
+fn seen_def(defaults: &str, zap: &str, trigger: &str, seen: Option<&str>, extra: &str) -> String {
+    let seen = seen.map_or(String::new(), |e| format!(r#", "seen": "{e}""#));
     format!(
         r#"{{ "defaults": {{ {defaults} }}, "actions": {{
             "arm": {{ "cast_time": "0", "cooldown": 100, "effects": [ {{ "apply_buff": "b" }} ] }},
@@ -542,62 +527,19 @@ fn crit_def(defaults: &str, zap: &str, trigger: &str, chance: &str, extra: &str)
             "zap": {{ {zap} }} {extra} }},
           "buffs": {{ "b": {{ "duration": 5.0, "max_stacks": 3,
                               "on_reapply": "add_refresh_all" }} }},
-          "procs": {{ "p": {{ "trigger": "{trigger}", "chance": "{chance}", "actions": ["zap"],
-                             "effects": [ {{ "apply_buff": "b" }} ] }} }},
+          "procs": {{ "p": {{ "trigger": "{trigger}", "chance": "1", "actions": ["zap"],
+                             "effects": [ {{ "apply_buff": "b" }} ] {seen} }} }},
           "damage_objective": "hit" }}"#
     )
 }
 
-/// zap at `cc`, instant, once.
-fn zap(cc: &str) -> String {
-    format!(r#""cast_time": "0", "cooldown": 100, "damage": {{ "stats": {{ "cc": "{cc}" }} }}"#)
-}
+const ZAP: &str = r#""cast_time": "0", "cooldown": 100"#;
 
-/// zap at `cc`, instant, a 1s cooldown: casts at 0 and 1.
-fn zap_twice(cc: &str) -> String {
-    format!(r#""cast_time": "0", "cooldown": 1, "damage": {{ "stats": {{ "cc": "{cc}" }} }}"#)
-}
-
-fn crit_rot(gate: &str, rest: &str) -> String {
+fn zap_rot(gate: &str, rest: &str) -> String {
     format!(
         r#"{{ "rules": [ {{ "action": "strike", "when": "{gate}" }},
                         {{ "action": "zap", "when": "casts.zap < 2" }} {rest} ] }}"#
     )
-}
-
-const CERTAIN: &str = r#""reaction": { "mean": 0.5, "certain_seen": true }"#;
-
-fn crit_run_iter(
-    simdef: &str,
-    rotation: &str,
-    seconds: f64,
-    mode: sim::Mode,
-    iteration: u32,
-) -> Vec<(f64, String)> {
-    let plan = plan::compile(&crit_game()).unwrap();
-    let simdef: SimDef = serde_json::from_str(simdef).unwrap();
-    let rotation: Rotation = serde_json::from_str(rotation).unwrap();
-    let sp = sim::compile(&plan, &simdef, &rotation).unwrap();
-    let mut starts = Vec::new();
-    sim::run_with_events(
-        &plan,
-        &sp,
-        &crit_build(),
-        &scenario(seconds),
-        mode,
-        iteration,
-        |e: SimEvent<'_>| {
-            if let SimEventKind::CastStarted { action, .. } = e.kind {
-                starts.push((e.time, action.to_string()));
-            }
-        },
-    )
-    .unwrap();
-    starts
-}
-
-fn crit_run(simdef: &str, rotation: &str, mode: sim::Mode) -> Vec<(f64, String)> {
-    crit_run_iter(simdef, rotation, 10.0, mode, 0)
 }
 
 const MC3: sim::Mode = sim::Mode::MonteCarlo {
@@ -605,173 +547,72 @@ const MC3: sim::Mode = sim::Mode::MonteCarlo {
     seed: 9,
 };
 
-/// A forced crit (`cc = 1`) fires `on_crit` proc `p` (chance 1) for
-/// certain: zap at 0 applies `b`, and under `certain_seen` the rotation
-/// sees it at once — strike at 0, in both modes. Contrast without
-/// `certain_seen` (the old behavior): strike at 0.5.
+/// zap at 0 fires `p`, which applies `b`. `seen: "1"`: the rotation
+/// sees it at once, strike at 0, in both modes. `seen: "0"` and no
+/// `seen`: the 0.5 reaction, strike at 0.5.
 #[test]
-fn a_gain_from_a_forced_crit_is_seen_at_once() {
-    let fixed = r#""reaction": { "mean": 0.5 }"#;
-    let off = r#""reaction": { "mean": 0.5, "certain_seen": false }"#;
+fn a_seen_proc_gain_is_perceived_at_once() {
     for mode in [EV, MC3] {
-        let d = crit_def(CERTAIN, &zap("1"), "on_crit", "1", "");
-        let s = crit_run(&d, &crit_rot("react.b >= 1", ""), mode);
-        assert_eq!(times(&s, "zap"), [0.0], "{mode:?}");
-        assert_eq!(times(&s, "strike"), [0.0], "{mode:?}");
-        for defaults in [fixed, off] {
-            let d = crit_def(defaults, &zap("1"), "on_crit", "1", "");
-            let s = crit_run(&d, &crit_rot("react.b >= 1", ""), mode);
-            assert_eq!(times(&s, "strike"), [0.5], "{defaults} {mode:?}");
+        for (seen, want) in [(Some("1"), 0.0), (Some("0"), 0.5), (None, 0.5)] {
+            let d = seen_def(FIXED, ZAP, "on_cast", seen, "");
+            let s = run(&d, &zap_rot("react.b >= 1", ""), 10.0, mode);
+            assert_eq!(times(&s, "zap"), [0.0], "{seen:?} {mode:?}");
+            assert_eq!(times(&s, "strike"), [want], "{seen:?} {mode:?}");
         }
     }
 }
 
-/// The same proc from a crit that was NOT forced (`cc = 0.5`) still
-/// waits the reaction. MC: whenever zap at 0 crit, strike at 0.5 (and
-/// both outcomes occur across 20 iterations). EV: the 0.5 weight
-/// crosses at zap's second cast, 1 → strike at 1.5; contrast forced:
-/// the first cast fires, strike at 0.
+/// `seen` reads the firing's live state: zap (1s cooldown) at 0 and 1,
+/// `seen: "casts.zap >= 2"` (the landing counts its own cast). The
+/// first stack is seen at 0.5, the second at once at 1: strike
+/// (`react.b >= 2`) at 1. Contrast `seen: "0"`: 1.5.
 #[test]
-fn a_gain_from_a_random_crit_still_waits() {
-    let d = crit_def(CERTAIN, &zap("0.5"), "on_crit", "1", "");
-    let rules = crit_rot("react.b >= 1", "");
-    let mc = sim::Mode::MonteCarlo {
-        iterations: 20,
-        seed: 5,
-    };
-    let mut fired = 0;
-    for i in 0..20 {
-        let s = crit_run_iter(&d, &rules, 10.0, mc, i);
-        match times(&s, "strike").as_slice() {
-            [] => {}
-            [t] => {
-                fired += 1;
-                assert_eq!(*t, 0.5, "#{i}: {s:?}");
-            }
-            more => panic!("#{i}: {more:?}"),
-        }
-    }
-    assert!(fired > 0 && fired < 20, "both outcomes: {fired}/20");
-    let s = crit_run(
-        &crit_def(CERTAIN, &zap_twice("0.5"), "on_crit", "1", ""),
-        &rules,
-        EV,
-    );
-    assert_eq!(times(&s, "zap"), [0.0, 1.0]);
-    assert_eq!(times(&s, "strike"), [1.5]);
-    let s = crit_run(
-        &crit_def(CERTAIN, &zap_twice("1"), "on_crit", "1", ""),
-        &rules,
-        EV,
-    );
-    assert_eq!(times(&s, "strike"), [0.0]);
-}
-
-/// A proc whose own chance is below 1 is not certain, even from a
-/// forced crit. MC (chance 0.9): whenever it fired at zap's cast, strike
-/// at 0.5. EV (chance 0.5): it crosses at zap's second cast, 1 → strike
-/// at 1.5, not 1.
-#[test]
-fn a_proc_below_chance_one_is_not_certain_from_a_forced_crit() {
-    let rules = crit_rot("react.b >= 1", "");
-    let d = crit_def(CERTAIN, &zap("1"), "on_crit", "0.9", "");
-    let mc = sim::Mode::MonteCarlo {
-        iterations: 20,
-        seed: 5,
-    };
-    let mut fired = 0;
-    for i in 0..20 {
-        let s = crit_run_iter(&d, &rules, 10.0, mc, i);
-        if let Some(t) = times(&s, "strike").first() {
-            fired += 1;
-            assert_eq!(*t, 0.5, "#{i}: {s:?}");
-        }
-    }
-    assert!(fired > 0, "the proc must fire somewhere");
-    let d = crit_def(CERTAIN, &zap_twice("1"), "on_crit", "0.5", "");
-    let s = crit_run(&d, &rules, EV);
-    assert_eq!(times(&s, "zap"), [0.0, 1.0]);
-    assert_eq!(times(&s, "strike"), [1.5]);
-}
-
-/// `on_non_crit` is certain when the hit cannot crit (`cc = 0`): strike
-/// at 0 in both modes. Contrast `cc = 0.5` in EV: the 0.5 weight
-/// crosses at the second zap, 1 → strike at 1.5.
-#[test]
-fn a_forced_non_crit_is_certain_for_on_non_crit() {
-    let rules = crit_rot("react.b >= 1", "");
+fn seen_is_evaluated_per_firing() {
+    let zap = r#""cast_time": "0", "cooldown": 1"#;
+    let rules = zap_rot("react.b >= 2", "");
     for mode in [EV, MC3] {
-        let d = crit_def(CERTAIN, &zap("0"), "on_non_crit", "1", "");
-        let s = crit_run(&d, &rules, mode);
-        assert_eq!(times(&s, "strike"), [0.0], "{mode:?}");
-    }
-    let d = crit_def(CERTAIN, &zap_twice("0.5"), "on_non_crit", "1", "");
-    let s = crit_run(&d, &rules, EV);
-    assert_eq!(times(&s, "strike"), [1.5]);
-}
-
-/// `on_cast` and `on_hit` have no random outcome of their own: at
-/// chance 1 they are certain whatever the crit chance (`cc = 0.5`) —
-/// strike at 0 in both modes. Contrast `certain_seen` off: 0.5.
-#[test]
-fn on_cast_and_on_hit_at_chance_one_are_certain() {
-    let rules = crit_rot("react.b >= 1", "");
-    for trigger in ["on_cast", "on_hit"] {
-        for mode in [EV, MC3] {
-            let d = crit_def(CERTAIN, &zap("0.5"), trigger, "1", "");
-            let s = crit_run(&d, &rules, mode);
-            assert_eq!(times(&s, "strike"), [0.0], "{trigger} {mode:?}");
-            let d = crit_def(
-                r#""reaction": { "mean": 0.5 }"#,
-                &zap("0.5"),
-                trigger,
-                "1",
-                "",
-            );
-            let s = crit_run(&d, &rules, mode);
-            assert_eq!(times(&s, "strike"), [0.5], "{trigger} {mode:?}");
-        }
+        let d = seen_def(FIXED, zap, "on_cast", Some("casts.zap >= 2"), "");
+        let s = run(&d, &rules, 10.0, mode);
+        assert_eq!(times(&s, "zap"), [0.0, 1.0], "{mode:?}");
+        assert_eq!(times(&s, "strike"), [1.0], "{mode:?}");
+        let d = seen_def(FIXED, zap, "on_cast", Some("0"), "");
+        let s = run(&d, &rules, 10.0, mode);
+        assert_eq!(times(&s, "strike"), [1.5], "{mode:?}");
     }
 }
 
 /// An ACTION's own `apply_buff` is out of scope: arm at 0 still waits
-/// 0.5 under `certain_seen`.
+/// 0.5 though `p` has `seen: "1"`.
 #[test]
-fn an_action_effect_gain_still_waits_under_certain_seen() {
-    let d = crit_def(CERTAIN, &zap("1"), "on_crit", "1", "");
+fn an_action_effect_gain_still_waits() {
+    let d = seen_def(FIXED, ZAP, "on_cast", Some("1"), "");
     let rules = r#"{ "rules": [ { "action": "strike", "when": "react.b >= 1" },
                                 { "action": "arm" } ] }"#;
     for mode in [EV, MC3] {
-        let s = crit_run(&d, rules, mode);
+        let s = run(&d, rules, 10.0, mode);
         assert_eq!(times(&s, "arm"), [0.0]);
         assert_eq!(times(&s, "strike"), [0.5], "{mode:?}");
     }
 }
 
-/// A certain gain ENDS a pending reaction: arm at 0 (react 0.5), then
-/// zap (0.2s cast, forced crit) lands at 0.2 — the player now sees the
-/// live count, strike at 0.2. Contrast `certain_seen` off: the landing
+/// A seen gain ENDS a pending reaction: arm at 0 (react 0.5), then zap
+/// (0.2s cast) lands at 0.2 with `seen: "1"` — the player now sees the
+/// live count, strike at 0.2. Contrast `seen: "0"`: the landing
 /// restarts the reaction, strike at 0.7.
 #[test]
-fn a_certain_gain_ends_a_pending_reaction() {
-    let slow_zap = r#""cast_time": "0.2", "cooldown": 100, "damage": { "stats": { "cc": "1" } }"#;
-    let rules = r#"{ "rules": [ { "action": "strike", "when": "react.b >= 1", "while_casting": false },
+fn a_seen_gain_ends_a_pending_reaction() {
+    let slow_zap = r#""cast_time": "0.2", "cooldown": 100"#;
+    let rules = r#"{ "rules": [ { "action": "strike", "when": "react.b >= 1" },
                                 { "action": "arm" },
                                 { "action": "zap", "when": "casts.zap < 1" } ] }"#;
     for mode in [EV, MC3] {
-        let d = crit_def(CERTAIN, slow_zap, "on_crit", "1", "");
-        let s = crit_run(&d, rules, mode);
+        let d = seen_def(FIXED, slow_zap, "on_cast", Some("1"), "");
+        let s = run(&d, rules, 10.0, mode);
         assert_eq!(times(&s, "arm"), [0.0]);
         assert_eq!(times(&s, "zap"), [0.0]);
         assert_eq!(times(&s, "strike"), [0.2], "{mode:?}");
-        let d = crit_def(
-            r#""reaction": { "mean": 0.5 }"#,
-            slow_zap,
-            "on_crit",
-            "1",
-            "",
-        );
-        let s = crit_run(&d, rules, mode);
+        let d = seen_def(FIXED, slow_zap, "on_cast", Some("0"), "");
+        let s = run(&d, rules, 10.0, mode);
         assert!(
             (times(&s, "strike")[0] - 0.7).abs() < 1e-12,
             "{mode:?} {s:?}"
@@ -779,30 +620,32 @@ fn a_certain_gain_ends_a_pending_reaction() {
     }
 }
 
-/// A travelling forced crit is certain at its impact: zap (travel 0.3)
-/// at 0, `b` at 0.3, strike at 0.3. Contrast `certain_seen` off: 0.8.
-/// (MC only: EV refuses travel.)
+/// A travelling cast's `on_hit` proc evaluates `seen` at the IMPACT:
+/// zap (travel 0.3) at 0, `seen: "time >= 0.3"` holds at the impact
+/// (it would not at the landing, t=0), so `b` at 0.3 is seen at once:
+/// strike at 0.3. Contrast `seen: "time < 0.3"` (true at the landing
+/// only): 0.8. (Monte Carlo only: EV refuses travel.)
 #[test]
-fn a_travelling_forced_crit_is_certain_at_impact() {
-    let flying =
-        r#""cast_time": "0", "cooldown": 100, "travel": 0.3, "damage": { "stats": { "cc": "1" } }"#;
-    let rules = crit_rot("react.b >= 1", "");
-    let s = crit_run(&crit_def(CERTAIN, flying, "on_crit", "1", ""), &rules, MC3);
+fn a_travelling_cast_evaluates_seen_at_the_impact() {
+    let flying = r#""cast_time": "0", "cooldown": 100, "travel": 0.3, "damage": {}"#;
+    let rules = zap_rot("react.b >= 1", "");
+    let d = seen_def(FIXED, flying, "on_hit", Some("time >= 0.3"), "");
+    let s = run(&d, &rules, 10.0, MC3);
     assert_eq!(times(&s, "strike"), [0.3]);
-    let d = crit_def(r#""reaction": { "mean": 0.5 }"#, flying, "on_crit", "1", "");
-    let s = crit_run(&d, &rules, MC3);
+    let d = seen_def(FIXED, flying, "on_hit", Some("time < 0.3"), "");
+    let s = run(&d, &rules, 10.0, MC3);
     assert!((times(&s, "strike")[0] - 0.8).abs() < 1e-12, "{s:?}");
 }
 
-/// A certain gain draws NOTHING from the buff's reaction stream. Run A:
-/// zap (forced crit) at 0 gives `b` for certain, then `slow` (1s cast,
-/// applies `b` from its own effects) lands at 1 — its delay is the
-/// stream's FIRST draw, so strike (`react.b >= 2`) at `1 + d₁`. Run B:
-/// no zap; slow lands at 1 and strike (`react.b >= 1`) at `1 + d₁`
-/// too, iteration by iteration. Contrast `certain_seen` off: zap's gain
-/// takes `d₁`, slow's `d₂`, and the runs disagree.
+/// A seen gain draws NOTHING from the buff's reaction stream. Run A:
+/// zap at 0 gives `b` seen at once, then `slow` (1s cast, applies `b`
+/// from its own effects) lands at 1 — its delay is the stream's FIRST
+/// draw, so strike (`react.b >= 2`) at `1 + d₁`. Run B: no zap; slow
+/// lands at 1 and strike (`react.b >= 1`) at `1 + d₁` too, iteration by
+/// iteration. Contrast `seen: "0"` in A: zap's gain takes `d₁`, slow's
+/// `d₂`, and the runs disagree.
 #[test]
-fn a_certain_gain_draws_nothing_from_the_reaction_stream() {
+fn a_seen_gain_draws_nothing_from_the_reaction_stream() {
     let slow = r#", "slow": { "cast_time": "1", "effects": [ { "apply_buff": "b" } ] }"#;
     let a_rules = r#"{ "rules": [ { "action": "strike", "when": "react.b >= 2" },
                                   { "action": "zap", "when": "casts.zap < 1" },
@@ -813,22 +656,71 @@ fn a_certain_gain_draws_nothing_from_the_reaction_stream() {
         iterations: 20,
         seed: 13,
     };
-    let reaction = |certain: bool| {
-        format!(r#""reaction": {{ "mean": 0.5, "stddev": 0.1, "certain_seen": {certain} }}"#)
-    };
+    let reaction = r#""reaction": { "mean": 0.5, "stddev": 0.1 }"#;
     let mut differ = 0;
     for i in 0..20 {
-        let strike = |defaults: &str, rules: &str| {
-            let d = crit_def(defaults, &zap("1"), "on_crit", "1", slow);
-            times(&crit_run_iter(&d, rules, 10.0, mc, i), "strike")
+        let strike = |seen: &str, rules: &str| {
+            let d = seen_def(reaction, ZAP, "on_cast", Some(seen), slow);
+            times(&run_iter(&d, rules, 10.0, mc, i).1, "strike")
         };
-        let a = strike(&reaction(true), a_rules);
-        let b = strike(&reaction(true), b_rules);
+        let a = strike("1", a_rules);
+        let b = strike("1", b_rules);
         assert_eq!(a.len(), 1, "#{i}: {a:?}");
         assert!(a[0] > 1.0, "#{i}: {a:?}");
         assert_eq!(a, b, "#{i}");
-        let a_off = strike(&reaction(false), a_rules);
-        differ += usize::from(a_off != b);
+        differ += usize::from(strike("0", a_rules) != b);
     }
     assert!(differ > 10, "the contrast must move the draws: {differ}/20");
+}
+
+#[test]
+fn seen_without_a_reaction_block_fails_closed() {
+    let d = seen_def("", ZAP, "on_cast", Some("1"), "");
+    let err = try_compile(&d, &zap_rot("buff.b", "")).expect_err("must fail");
+    assert!(err.contains("proc `p`"), "{err}");
+    assert!(err.contains("seen"), "{err}");
+    assert!(err.contains("defaults.reaction"), "{err}");
+    // Absent `seen` without the block is fine.
+    let d = seen_def("", ZAP, "on_cast", None, "");
+    assert!(try_compile(&d, &zap_rot("buff.b", "")).is_ok());
+}
+
+#[test]
+fn seen_is_checked_like_chance() {
+    // `react.<buff>` is a rule-condition word only.
+    let d = seen_def(FIXED, ZAP, "on_cast", Some("react.b >= 1"), "");
+    let err = try_compile(&d, &zap_rot("react.b >= 1", "")).expect_err("must fail");
+    assert!(
+        err.contains("proc `p` seen") && err.contains("react.b"),
+        "{err}"
+    );
+    // An unknown name is the usual positioned error.
+    let d = seen_def(FIXED, ZAP, "on_cast", Some("nope"), "");
+    let err = try_compile(&d, &zap_rot("react.b >= 1", "")).expect_err("must fail");
+    assert!(
+        err.contains("proc `p` seen") && err.contains("nope"),
+        "{err}"
+    );
+}
+
+/// `seen` sees an EARLIER fire of the same batch: zap hits twice
+/// (`hits_per_use` 2) and `p` rolls `per_hit` (no ICD), so it fires
+/// twice at 0. `seen: "stacks.b >= 1"` is false at the first fire (the
+/// 0.5 reaction starts) and true at the second, which ends it: strike
+/// (`react.b >= 2`) at 0. Had `seen` read the state from before the
+/// batch, both fires would wait: 0.5.
+#[test]
+fn seen_reads_an_earlier_fire_in_the_same_batch() {
+    let twice = r#""cast_time": "0", "cooldown": 100,
+                   "damage": { "stats": { "hits_per_use": "2" } }"#;
+    let d = seen_def(FIXED, twice, "on_hit", Some("stacks.b >= 1"), "")
+        .replace(r#""chance": "1","#, r#""chance": "1", "rolls": "per_hit","#);
+    assert!(d.contains("per_hit"));
+    for mode in [EV, MC3] {
+        let s = run(&d, &zap_rot("react.b >= 2", ""), 10.0, mode);
+        assert_eq!(times(&s, "strike"), [0.0], "{mode:?}");
+        let d = d.replace("stacks.b >= 1", "stacks.b >= 9");
+        let s = run(&d, &zap_rot("react.b >= 2", ""), 10.0, mode);
+        assert_eq!(times(&s, "strike"), [0.5], "{mode:?}");
+    }
 }

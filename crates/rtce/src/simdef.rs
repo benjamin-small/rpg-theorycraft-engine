@@ -350,33 +350,17 @@ impl SimDefaults {
 /// [`Rule::while_casting`] rule). A reaction ending at or after the
 /// horizon starts nothing, like any event there.
 ///
-/// # Certain gains (`certain_seen`)
+/// # Gains seen at once (`ProcDef::seen`)
 ///
-/// With [`ReactionDef::certain_seen`] set, a gain whose CAUSE was
-/// certain is perceived at once: no delay is drawn (Monte Carlo
-/// consumes nothing from the buff's reaction stream, so its later
-/// delays are the ones it would have drawn without this gain) and no
-/// wake is scheduled, and a reaction already pending ENDS — the player
-/// now sees the live count. In both modes alike. A gain is certain when
-/// a PROC applied it (an `apply_buff` entry of [`ProcDef::effects`]) in a firing whose
-/// outcome was certain, decided per firing:
-///
-/// - the proc's own `chance` evaluated to `>= 1` at the roll, AND
-/// - its trigger's outcome was certain: [`Trigger::OnCast`] and
-///   [`Trigger::OnHit`] have no random outcome of their own (every cast
-///   / damaging hit qualifies), so they always are;
-///   [`Trigger::OnCrit`] is when the triggering hit's crit chance (the
-///   `"crit"` event's chance in its measured world, clamped to
-///   `[0, 1]`) was `>= 1`; [`Trigger::OnNonCrit`] when it was `<= 0`.
-///   A travelling cast's impact uses the chance measured at its landing.
-///
-/// SimulationCraft (observed as a black box) reacts at once to a buff
-/// from a spell that always crits, or a crit forced by a window, and
-/// with the sampled delay to the same buff from an ordinary random
-/// crit. Everything else keeps the delay: a buff an ACTION's own
-/// [`ActionDef::effects`] applies (a proc's `cast_action` free cast
-/// included — a free cast rolls no procs, so there is no proc cascade to
-/// follow), a bank's deposit, and every firing above that is not certain.
+/// A proc's [`ProcDef::seen`] expression, when it holds at a firing,
+/// makes every stack gain that firing's own `apply_buff` effects make
+/// perceived at once: no delay is drawn (Monte Carlo consumes nothing
+/// from the buff's reaction stream, so its later delays are the ones it
+/// would have drawn without this gain), no wake is scheduled, and a
+/// reaction already pending ENDS — the player now sees the live count.
+/// Same rule in both modes. Every other gain keeps the delay, notably a
+/// buff an ACTION's own [`ActionDef::effects`] apply (a proc's
+/// `cast_action` free cast included).
 ///
 /// # Where `react.<buff>` is legal
 ///
@@ -398,11 +382,6 @@ pub struct ReactionDef {
     /// closed.
     #[serde(default)]
     pub tail: f64,
-    /// Whether a gain whose cause was CERTAIN is perceived at once —
-    /// see "Certain gains" above for what counts as certain. Default
-    /// `false`: every gain draws its delay.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub certain_seen: bool,
     /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
     /// "Unknown keys").
     #[serde(flatten)]
@@ -411,8 +390,7 @@ pub struct ReactionDef {
 
 impl ReactionDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
-        &["mean", "stddev", "tail", "certain_seen"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["mean", "stddev", "tail"];
 }
 
 /// The instant ONE cast's world is measured at — the moment the
@@ -2838,6 +2816,39 @@ pub struct ProcDef {
     /// list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<EffectDef>,
+    /// Whether the player perceives this proc's buff gains AT ONCE,
+    /// bypassing [`SimDefaults::reaction`]: an expression (same symbols
+    /// and legality as [`ProcDef::chance`]; `react.<buff>` is not legal
+    /// here), truthy when nonzero like a rule's `when`. Written
+    /// `"seen": "1"` for a spell that always crits, or e.g.
+    /// `"seen": "buff.firestarter"` for a window that forces the crit.
+    ///
+    /// When it holds at a firing, every stack gain that firing's own
+    /// `apply_buff` effects make on a buff some `react.<buff>` reads is
+    /// perceived at once — see [`ReactionDef`]'s "Gains seen at once".
+    /// A `cast_action` entry's free cast is an action: its effects keep
+    /// the delay.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`): every gain this proc makes draws its reaction
+    /// delay, as before.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Each FIRING, before its effects run, against the live state of
+    /// that instant (the time-varying symbols refreshed, so an earlier
+    /// fire in the same batch is visible): a cast's landing, or a
+    /// travelling cast's impact ([`ActionDef::travel`]) when the proc
+    /// rolls there, like its `chance`. No RNG draw, in either mode
+    /// (EV evaluates it at each accumulator crossing).
+    ///
+    /// # Fail-closed
+    ///
+    /// At `sim::compile`: setting it without `defaults.reaction` (it
+    /// would mean nothing), and the expression errors `chance` has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this proc.
@@ -2858,6 +2869,7 @@ impl ProcDef {
         "actions",
         "rolls",
         "effects",
+        "seen",
     ];
 }
 

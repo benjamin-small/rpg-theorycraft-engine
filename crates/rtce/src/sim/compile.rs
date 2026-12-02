@@ -600,6 +600,9 @@ pub struct CompiledProc {
     /// buffs this proc's `effects` apply: deduped (a buff named twice is
     /// one event), in index order. Empty for a proc applying none.
     pub expected_buffs: Vec<usize>,
+    /// [`crate::simdef::ProcDef::seen`], compiled; `None` when absent
+    /// (every gain this proc makes takes the reaction delay).
+    pub seen: Option<SimProgram>,
 }
 
 /// One compiled [`crate::simdef::Rule`]: the action index it casts and its
@@ -730,9 +733,6 @@ pub struct CompiledReaction {
     pub stddev: f64,
     /// The exponential part's mean, seconds.
     pub tail: f64,
-    /// [`crate::simdef::ReactionDef::certain_seen`]: a gain whose cause
-    /// was certain is perceived at once.
-    pub certain_seen: bool,
     /// First slot of the `react.<buff>` range: buff `bi`'s perceived
     /// count is slot `base + bi`. The range sits right after the
     /// `prev_gcd.<action>` range and before [`SimPlan::objective_base`].
@@ -2007,6 +2007,23 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             || format!("proc `{name}` chance"),
             ObjectiveReads::Legal,
         )?;
+        let seen = match &p.seen {
+            None => None,
+            Some(_) if simdef.defaults.reaction.is_none() => {
+                return Err(PlanError {
+                    what: format!(
+                        "proc `{name}` sets `seen`, but `defaults.reaction` is not set: \
+                         `seen` bypasses a reaction time, and there is none to bypass"
+                    ),
+                });
+            }
+            Some(src) => Some(compile_sim(
+                src,
+                &syms,
+                || format!("proc `{name}` seen"),
+                ObjectiveReads::Legal,
+            )?),
+        };
         // `icd` is a bare literal, not a `NumOrExpr`, so its fail-closed
         // check lands here rather than at an evaluation instant. Both
         // rejected values used to fail SILENTLY, in the worst direction:
@@ -2070,6 +2087,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 .map(|list| list.iter().map(|a| action_index(a)).collect()),
             rolls: p.rolls.unwrap_or(simdef.defaults.proc_rolls),
             expected_buffs,
+            seen,
         });
     }
 
@@ -2119,7 +2137,6 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         mean: r.mean,
         stddev: r.stddev,
         tail: r.tail,
-        certain_seen: r.certain_seen,
         base: syms.react_base,
         buffs: syms.react_reads.borrow().iter().copied().collect(),
     });
@@ -2395,6 +2412,7 @@ mod tests {
             ProcDef {
                 extra: Default::default(),
                 rolls: None,
+                seen: None,
                 trigger: Trigger::OnCrit,
                 chance: "lucky_hit_chance / 100 * 0.3".into(),
                 icd: 2.0,

@@ -34,19 +34,21 @@ until then, per semver's "anything goes" pre-1.0 clause).
   layout, events and draws (`diablo4_rotation` byte-identical).
   `SimDefaults` and `SimPlan` gain public fields (`reaction: None` in a
   Rust `SimDefaults` literal).
-- `ReactionDef::certain_seen` (`"reaction": { …, "certain_seen": true }`,
-  default `false`): a gain whose cause was CERTAIN is perceived at once
-  — a proc's `apply_buff` in a firing whose `chance` evaluated `>= 1`
-  and whose trigger outcome was certain (`on_cast`/`on_hit` always;
-  `on_crit` when the hit's crit chance was `>= 1`, `on_non_crit` when
-  it was `<= 0`; a travelling cast's impact uses its landing's). No
-  delay is drawn (the buff's reaction stream is untouched), no wake is
-  scheduled, and a pending reaction ends. Action-effect gains keep the
-  delay. Monte Carlo measures a damaging landing's crit chance only
-  under the flag. Pinned by `tests/react.rs` (forced crit seen at 0 vs
-  0.5; random crit still 0.5; chance 0.9 / EV 0.5 not certain; forced
-  non-crit; pending reaction ended at 0.2 vs 0.7; travel impact 0.3 vs
-  0.8; no draw consumed), each pin mutation-checked.
+- `ProcDef::seen` (`"seen": "<expr>"`, default absent): when it holds
+  (nonzero) at a firing, every stack gain that firing's own
+  `apply_buff` effects make on a `react.<buff>`-tracked buff is
+  perceived at once — no reaction delay drawn (the buff's reaction
+  stream is untouched), no wake, and a pending reaction ends. Evaluated
+  per firing, before its effects, against the live state (a travelling
+  cast's impact when the proc rolls there), with `chance`'s symbols and
+  legality; no RNG in either mode. For a spell-level guaranteed crit
+  (`"1"`) or a crit-forcing window (`"buff.firestarter"`). Without
+  `defaults.reaction` it is a compile error; action-effect gains keep
+  the delay. Pinned by `tests/react.rs` (seen 0 vs 0.5; per-firing
+  `casts.zap >= 2` 1 vs 1.5; pending reaction ended 0.2 vs 0.7; impact
+  `time >= 0.3` 0.3 vs 0.8; same-batch fire 0 vs 0.5; no stream draw),
+  mutation-checked. `ProcDef` and `CompiledProc` gain public fields
+  (`seen: None` in a Rust `ProcDef` literal).
 - `BuffDef::bank` (`"bank": { "objective": …, "period": … }`, default
   absent): a rolling damage BANK — WoW's Ignite. Every damaging landing
   deposits `hits ×` the named `Plan` objective, from the same evaluation
