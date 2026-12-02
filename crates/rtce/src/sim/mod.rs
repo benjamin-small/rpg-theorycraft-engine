@@ -58,7 +58,10 @@
 //!   rotation is re-decided when a reaction ends. Legal ONLY in a
 //!   rotation rule's `when` and `interrupt_if`, and only with
 //!   `defaults.reaction` set — anywhere else, or without the block, a
-//!   compile error. See [`crate::simdef::ReactionDef`] for the exact
+//!   compile error. With `defaults.reaction.certain_seen`, a gain a proc
+//!   applied in a CERTAIN firing (chance `>= 1` and a trigger outcome
+//!   that could not have gone otherwise — a forced crit for `on_crit`)
+//!   is seen at once. See [`crate::simdef::ReactionDef`] for the exact
 //!   rule.
 //! - `objective.<name>` — a `Plan` objective's DETERMINISTIC
 //!   `evaluate_phase` value (branch-weighted expectation, never sampled,

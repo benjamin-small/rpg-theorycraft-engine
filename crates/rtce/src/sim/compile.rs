@@ -730,6 +730,9 @@ pub struct CompiledReaction {
     pub stddev: f64,
     /// The exponential part's mean, seconds.
     pub tail: f64,
+    /// [`crate::simdef::ReactionDef::certain_seen`]: a gain whose cause
+    /// was certain is perceived at once.
+    pub certain_seen: bool,
     /// First slot of the `react.<buff>` range: buff `bi`'s perceived
     /// count is slot `base + bi`. The range sits right after the
     /// `prev_gcd.<action>` range and before [`SimPlan::objective_base`].
@@ -2116,6 +2119,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         mean: r.mean,
         stddev: r.stddev,
         tail: r.tail,
+        certain_seen: r.certain_seen,
         base: syms.react_base,
         buffs: syms.react_reads.borrow().iter().copied().collect(),
     });

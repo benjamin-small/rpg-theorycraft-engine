@@ -34,6 +34,19 @@ until then, per semver's "anything goes" pre-1.0 clause).
   layout, events and draws (`diablo4_rotation` byte-identical).
   `SimDefaults` and `SimPlan` gain public fields (`reaction: None` in a
   Rust `SimDefaults` literal).
+- `ReactionDef::certain_seen` (`"reaction": { …, "certain_seen": true }`,
+  default `false`): a gain whose cause was CERTAIN is perceived at once
+  — a proc's `apply_buff` in a firing whose `chance` evaluated `>= 1`
+  and whose trigger outcome was certain (`on_cast`/`on_hit` always;
+  `on_crit` when the hit's crit chance was `>= 1`, `on_non_crit` when
+  it was `<= 0`; a travelling cast's impact uses its landing's). No
+  delay is drawn (the buff's reaction stream is untouched), no wake is
+  scheduled, and a pending reaction ends. Action-effect gains keep the
+  delay. Monte Carlo measures a damaging landing's crit chance only
+  under the flag. Pinned by `tests/react.rs` (forced crit seen at 0 vs
+  0.5; random crit still 0.5; chance 0.9 / EV 0.5 not certain; forced
+  non-crit; pending reaction ended at 0.2 vs 0.7; travel impact 0.3 vs
+  0.8; no draw consumed), each pin mutation-checked.
 - `BuffDef::bank` (`"bank": { "objective": …, "period": … }`, default
   absent): a rolling damage BANK — WoW's Ignite. Every damaging landing
   deposits `hits ×` the named `Plan` objective, from the same evaluation

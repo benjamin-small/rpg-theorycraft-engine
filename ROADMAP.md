@@ -594,6 +594,12 @@ their shape. Three groups:
   clamp-corrected expectation `E[max(0, N)] + tail`; the two differ only
   when `stddev` is a sizable fraction of `mean` (unpinned beyond the
   `stddev`-ignoring EV pin in `tests/react.rs`).
+- **`certain_seen` covers proc gains only.** A buff an ACTION's own
+  `effects` apply (a free cast's included) always takes the delay, even
+  when the cast's outcome was certain (SimulationCraft's Fire Blast →
+  Heating Up is a proc in our configs, so this has not bitten yet).
+  Certainty is also all-or-nothing per firing: a `per_hit` crit sample
+  whose `p` is 1 is certain, any `p < 1` is not, however many hits.
 - **No trace record.** A reaction's start and end are not
   `SimEvent`s; the wake shows only as the decision it causes.
 - **A superseded `BuffExpire` still decides; a superseded reaction wake

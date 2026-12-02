@@ -49,7 +49,13 @@
 //! [`Event::ReactWake`] at its end; the slot reads
 //! [`Sim::perceived_stacks`]. Monte Carlo draws the delay from the buff's
 //! own split stream, EV uses `mean + tail` — the semantics are on
-//! [`crate::simdef::ReactionDef`].
+//! [`crate::simdef::ReactionDef`]. Under `certain_seen`, a proc firing
+//! whose outcome was certain passes `certain` down
+//! ([`Sim::run_proc_effects`] → [`Sim::apply_buff`] →
+//! [`Sim::react_gain`]): that gain is seen at once, drawing nothing.
+//! Monte Carlo then measures each damaging landing's crit chance (a
+//! pure `Plan` query) so `on_crit` / `on_non_crit` can tell a forced
+//! outcome from a sampled one.
 //!
 //! # Expression-valued fields and their evaluation instants (P7b)
 //!
@@ -840,10 +846,12 @@ enum Event {
     /// A travelling cast of `action` ([`crate::simdef::ActionDef::travel`])
     /// hits: its hit procs roll now against `crit`, the outcome sampled at
     /// its landing, with `hits` measured at `measured_at`. `cast_id` is
-    /// the landing cast's trace id.
+    /// the landing cast's trace id. `crit_p` is the crit chance measured
+    /// at the landing when `certain_seen` needs it ([`Sim::land`]).
     Impact {
         action: usize,
         crit: CritOutcome,
+        crit_p: Option<f64>,
         hits: f64,
         measured_at: f64,
         cast_id: Option<u64>,
@@ -2432,9 +2440,17 @@ impl<'a> Sim<'a, '_> {
     /// deliberately does NOT reach `duration`, which reads sim STATE
     /// through the slot array rather than a build, and is therefore live
     /// and sequential on both paths — the P8c scope boundary.
-    fn apply_buff(&mut self, bi: usize, world: Option<&WorldSnapshot>) -> Result<(), PlanError> {
+    ///
+    /// `certain`: a proc firing whose outcome was certain applies it
+    /// ([`Sim::run_proc_effects`]); read only by [`Sim::react_gain`].
+    fn apply_buff(
+        &mut self,
+        bi: usize,
+        world: Option<&WorldSnapshot>,
+        certain: bool,
+    ) -> Result<(), PlanError> {
         let duration = self.eval_buff_duration(bi)?;
-        self.apply_buff_for(bi, world, duration)
+        self.apply_buff_for(bi, world, duration, certain)
     }
 
     /// [`Sim::apply_buff`] with the window's `duration` already
@@ -2446,6 +2462,7 @@ impl<'a> Sim<'a, '_> {
         bi: usize,
         world: Option<&WorldSnapshot>,
         duration: f64,
+        certain: bool,
     ) -> Result<(), PlanError> {
         let now = self.time;
         if self.ev_expected[bi] {
@@ -2639,7 +2656,7 @@ impl<'a> Sim<'a, '_> {
             "a snapshot buff's total tick rate moved without a refold"
         );
         if self.buffs[bi].instances.len() > before {
-            self.react_gain(bi, before)?;
+            self.react_gain(bi, before, certain)?;
         }
 
         if before == 0 {
@@ -2718,7 +2735,7 @@ impl<'a> Sim<'a, '_> {
             b.bank_anchor = now;
             b.bank_next = 1;
             b.bank_last = last;
-            self.apply_buff_for(bi, None, last as f64 * period)?;
+            self.apply_buff_for(bi, None, last as f64 * period, false)?;
             let generation = self.buffs[bi].generation;
             self.schedule(
                 now + period,
@@ -3027,7 +3044,7 @@ impl<'a> Sim<'a, '_> {
         );
         for effect in effects {
             match *effect {
-                CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, Some(world))?,
+                CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, Some(world), false)?,
                 CompiledEffect::RemoveBuff(bi) => self.remove_buff(bi)?,
                 CompiledEffect::RemoveStack(bi) => self.remove_stack(bi)?,
                 // `sim::compile` rejects a `cast_action` effect on an
@@ -3563,6 +3580,14 @@ impl<'a> Sim<'a, '_> {
         }
     }
 
+    /// Whether [`crate::simdef::ReactionDef::certain_seen`] is on.
+    fn certain_seen(&self) -> bool {
+        self.sim_plan
+            .reaction
+            .as_ref()
+            .is_some_and(|r| r.certain_seen)
+    }
+
     /// `react.<bi>` at `now`: the live count once no reaction is
     /// pending, else `min(seen, live count)` — a loss is seen at once
     /// (see [`crate::simdef::ReactionDef`]).
@@ -3577,8 +3602,10 @@ impl<'a> Sim<'a, '_> {
     /// A gain of tracked buff `bi` from `before` stacks: start (or
     /// restart) its reaction and schedule the wake at its end — see
     /// [`crate::simdef::ReactionDef`] for the rule. A no-op for an
-    /// untracked buff (no draw, no event).
-    fn react_gain(&mut self, bi: usize, before: usize) -> Result<(), PlanError> {
+    /// untracked buff (no draw, no event). A `certain` gain under
+    /// `certain_seen` is perceived at once: any pending reaction ends
+    /// (its wake goes stale), and nothing is drawn or scheduled.
+    fn react_gain(&mut self, bi: usize, before: usize, certain: bool) -> Result<(), PlanError> {
         let now = self.time;
         let Some(cfg) = &self.sim_plan.reaction else {
             return Ok(());
@@ -3586,6 +3613,11 @@ impl<'a> Sim<'a, '_> {
         let Some(r) = self.reacts[bi].as_mut() else {
             return Ok(());
         };
+        if certain && cfg.certain_seen {
+            r.at = now;
+            r.generation += 1;
+            return Ok(());
+        }
         // Pending: keep the earlier perceived count, lowered by any loss
         // since (`before` is the count this gain starts from). Not
         // pending: the player saw exactly `before`.
@@ -4382,9 +4414,20 @@ impl<'a> Sim<'a, '_> {
         // section) and, vacuously, for a utility cast (no damage half →
         // no hit-trigger roll at all, the long-standing rule).
         if self.rng.is_some() {
+            // `certain_seen` only: the crit chance this landing's sample
+            // was drawn at, so a crit-gated firing can tell a forced
+            // outcome from a lucky one. A pure query of the measured
+            // world (no draw); nothing else reads it, so without the
+            // flag it is never evaluated.
+            let crit_p = match (&snap, damage_measure) {
+                (Some(s), Some(_)) if self.certain_seen() => {
+                    Some(self.eval_action_crit_chance(&s.build, &s.phase)?)
+                }
+                _ => None,
+            };
             let always = CritOutcome::Shared(true);
             if first {
-                self.roll_procs_mc(Trigger::OnCast, always, action, None)?;
+                self.roll_procs_mc(Trigger::OnCast, always, true, action, None)?;
             }
             if let Some(d) = damage_measure {
                 let travel = self.sim_plan.actions[action].travel;
@@ -4393,13 +4436,14 @@ impl<'a> Sim<'a, '_> {
                     let impact = Event::Impact {
                         action,
                         crit,
+                        crit_p,
                         hits: d.hits,
                         measured_at: d.measured_at,
                         cast_id: self.traced_cast_id(),
                     };
                     self.schedule(self.time + travel, impact)?;
                 } else {
-                    self.roll_hit_procs_mc(crit, action, d)?;
+                    self.roll_hit_procs_mc(crit, crit_p, action, d)?;
                 }
             }
         } else {
@@ -4910,6 +4954,15 @@ impl<'a> Sim<'a, '_> {
                 self.fill_objective_slots(ObjectiveWorld::Plain, "at a proc roll")?;
             }
             let base = self.sim_plan.procs[pi].chance.eval(&self.scratch.slots);
+            // `certain_seen`: the trigger qualifies for certain (its
+            // per-hit probability is 1 — always for on_cast/on_hit, a
+            // crit chance of 1 / 0 for on_crit / on_non_crit) and the
+            // proc's own chance is >= 1. See `ReactionDef`.
+            let certain = base >= 1.0
+                && match weight {
+                    CritWeight::Shared(w) => w >= 1.0,
+                    CritWeight::Independent { p_hit, .. } => p_hit >= 1.0,
+                };
             if !self.sim_plan.procs[pi].expected_buffs.is_empty() {
                 // Before the accumulator step: D is captured at the first
                 // contributor, before this proc's own fire can move state.
@@ -4958,7 +5011,7 @@ impl<'a> Sim<'a, '_> {
                 // documents (10th hit lands at `0.9999999999999998`, not
                 // `1.0`, without this).
                 if self.procs[pi].acc >= 1.0 - PROC_FIRE_EPSILON {
-                    self.fire_proc(pi, now)?;
+                    self.fire_proc(pi, now, certain)?;
                 }
             }
         }
@@ -5211,10 +5264,19 @@ impl<'a> Sim<'a, '_> {
     /// sample, a `per_cast` proc rolls once when ANY hit qualifies for
     /// its trigger, and a `per_hit` proc rolls once per qualifying hit
     /// (a count of 0 is not an event: no ICD check, no draw).
+    ///
+    /// # Certainty (`certain_seen`)
+    ///
+    /// `outcome_certain` says the trigger's outcome could not have gone
+    /// the other way (see [`crate::simdef::ReactionDef`]'s "Certain
+    /// gains"); a firing is certain when it is AND `chance >= 1` (the
+    /// draw, in `[0, 1)`, then always passes). It reaches the firing's
+    /// buff applications ([`Sim::run_proc_effects`]).
     fn roll_procs_mc(
         &mut self,
         trigger: Trigger,
         outcome: CritOutcome,
+        outcome_certain: bool,
         action: usize,
         measure: Option<&DamageMeasure>,
     ) -> Result<(), PlanError> {
@@ -5263,6 +5325,7 @@ impl<'a> Sim<'a, '_> {
                 self.fill_objective_slots(ObjectiveWorld::Plain, "at a proc roll")?;
             }
             let chance = self.sim_plan.procs[pi].chance.eval(&self.scratch.slots);
+            let certain = outcome_certain && chance >= 1.0;
             for _ in 0..rolls {
                 if self.procs[pi].icd_ready_at > now {
                     // A fire earlier in THIS loop armed the ICD; `now` is
@@ -5281,7 +5344,7 @@ impl<'a> Sim<'a, '_> {
                 if roll < chance {
                     self.procs[pi].fire_count += 1;
                     self.procs[pi].icd_ready_at = now + self.sim_plan.procs[pi].icd;
-                    self.run_proc_effects(pi)?;
+                    self.run_proc_effects(pi, certain)?;
                 }
             }
         }
@@ -5311,11 +5374,11 @@ impl<'a> Sim<'a, '_> {
     /// has no accumulator to consume, so it starts its own ICD and calls
     /// [`Sim::run_proc_effects`] directly; the effect execution itself is
     /// that ONE shared path in both modes.
-    fn fire_proc(&mut self, pi: usize, now: f64) -> Result<(), PlanError> {
+    fn fire_proc(&mut self, pi: usize, now: f64, certain: bool) -> Result<(), PlanError> {
         self.procs[pi].acc -= 1.0;
         self.procs[pi].fire_count += 1;
         self.procs[pi].icd_ready_at = now + self.sim_plan.procs[pi].icd;
-        self.run_proc_effects(pi)
+        self.run_proc_effects(pi, certain)
     }
 
     /// Execute proc `pi`'s compiled effects, in LIST order — the shared
@@ -5329,7 +5392,12 @@ impl<'a> Sim<'a, '_> {
     /// next entry runs — so a later entry's `duration` expression reads
     /// all of it (the 0.2/0.1 order pin in `mod effects_list`). A repeated
     /// entry applies that many times (the P7d list precedent).
-    fn run_proc_effects(&mut self, pi: usize) -> Result<(), PlanError> {
+    ///
+    /// `certain`: this firing's outcome was certain (see
+    /// [`Sim::roll_procs_mc`] / [`Sim::roll_procs_ev`]); it reaches only
+    /// this list's OWN `apply_buff` entries — a `cast_action` free
+    /// cast's effects are an action's, out of `certain_seen`'s scope.
+    fn run_proc_effects(&mut self, pi: usize, certain: bool) -> Result<(), PlanError> {
         // `sim_plan` is a `&'a` field — reading it out decouples the
         // iteration from `self`'s own borrow (see `Sim`'s docs).
         let sim_plan = self.sim_plan;
@@ -5352,7 +5420,7 @@ impl<'a> Sim<'a, '_> {
                 // cast event (see `Sim::land`). The proc's OTHER effects
                 // still fire here, discretely.
                 CompiledEffect::ApplyBuff(bi) if self.ev_expected[bi] => {}
-                CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, None)?,
+                CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, None, certain)?,
                 CompiledEffect::CastAction(ai) => self.free_cast(ai, pi)?,
                 CompiledEffect::RemoveBuff(bi) => self.remove_buff(bi)?,
                 CompiledEffect::RemoveStack(bi) => self.remove_stack(bi)?,
@@ -5374,20 +5442,39 @@ impl<'a> Sim<'a, '_> {
     /// Monte Carlo's hit-trigger rolls for one landing (or its impact):
     /// `on_hit`, then `on_crit` against `crit`, then `on_non_crit`
     /// against its complement.
+    ///
+    /// `crit_p` is the landing's measured crit chance when `certain_seen`
+    /// asked for it (`None` otherwise): `on_crit` was certain iff it is
+    /// `>= 1`, `on_non_crit` iff it is `<= 0`; `on_hit` always is.
     fn roll_hit_procs_mc(
         &mut self,
         crit: CritOutcome,
+        crit_p: Option<f64>,
         action: usize,
         d: &DamageMeasure,
     ) -> Result<(), PlanError> {
-        self.roll_procs_mc(Trigger::OnHit, CritOutcome::Shared(true), action, Some(d))?;
-        self.roll_procs_mc(Trigger::OnCrit, crit, action, Some(d))?;
+        let crit_certain = crit_p.is_some_and(|p| p >= 1.0);
+        let non_crit_certain = crit_p.is_some_and(|p| p <= 0.0);
+        self.roll_procs_mc(
+            Trigger::OnHit,
+            CritOutcome::Shared(true),
+            true,
+            action,
+            Some(d),
+        )?;
+        self.roll_procs_mc(Trigger::OnCrit, crit, crit_certain, action, Some(d))?;
         // The non-crit gate is the complement of the SAME outcome.
         let non_crit = match crit {
             CritOutcome::Shared(b) => CritOutcome::Shared(!b),
             counted @ CritOutcome::Counted { .. } => counted,
         };
-        self.roll_procs_mc(Trigger::OnNonCrit, non_crit, action, Some(d))
+        self.roll_procs_mc(
+            Trigger::OnNonCrit,
+            non_crit,
+            non_crit_certain,
+            action,
+            Some(d),
+        )
     }
 
     /// [`Event::Impact`]: a travelling cast's hit procs roll now, traced
@@ -5396,6 +5483,7 @@ impl<'a> Sim<'a, '_> {
         &mut self,
         action: usize,
         crit: CritOutcome,
+        crit_p: Option<f64>,
         hits: f64,
         measured_at: f64,
         cast_id: Option<u64>,
@@ -5410,7 +5498,7 @@ impl<'a> Sim<'a, '_> {
             measured_at,
             part: Part::Whole,
         };
-        self.roll_hit_procs_mc(crit, action, &d)?;
+        self.roll_hit_procs_mc(crit, crit_p, action, &d)?;
         if let Some(trace) = &mut self.trace {
             trace.cast_id = outer;
         }
@@ -5584,10 +5672,11 @@ impl<'a> Sim<'a, '_> {
                 Event::Impact {
                     action,
                     crit,
+                    crit_p,
                     hits,
                     measured_at,
                     cast_id,
-                } => self.impact(action, crit, hits, measured_at, cast_id)?,
+                } => self.impact(action, crit, crit_p, hits, measured_at, cast_id)?,
                 Event::BankTick { buff, generation } => self.bank_tick(buff, generation)?,
             }
             // No cast BEGINS at or after the horizon — only already

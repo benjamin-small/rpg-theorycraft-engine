@@ -350,6 +350,34 @@ impl SimDefaults {
 /// [`Rule::while_casting`] rule). A reaction ending at or after the
 /// horizon starts nothing, like any event there.
 ///
+/// # Certain gains (`certain_seen`)
+///
+/// With [`ReactionDef::certain_seen`] set, a gain whose CAUSE was
+/// certain is perceived at once: no delay is drawn (Monte Carlo
+/// consumes nothing from the buff's reaction stream, so its later
+/// delays are the ones it would have drawn without this gain) and no
+/// wake is scheduled, and a reaction already pending ENDS — the player
+/// now sees the live count. In both modes alike. A gain is certain when
+/// a PROC applied it (an `apply_buff` entry of [`ProcDef::effects`]) in a firing whose
+/// outcome was certain, decided per firing:
+///
+/// - the proc's own `chance` evaluated to `>= 1` at the roll, AND
+/// - its trigger's outcome was certain: [`Trigger::OnCast`] and
+///   [`Trigger::OnHit`] have no random outcome of their own (every cast
+///   / damaging hit qualifies), so they always are;
+///   [`Trigger::OnCrit`] is when the triggering hit's crit chance (the
+///   `"crit"` event's chance in its measured world, clamped to
+///   `[0, 1]`) was `>= 1`; [`Trigger::OnNonCrit`] when it was `<= 0`.
+///   A travelling cast's impact uses the chance measured at its landing.
+///
+/// SimulationCraft (observed as a black box) reacts at once to a buff
+/// from a spell that always crits, or a crit forced by a window, and
+/// with the sampled delay to the same buff from an ordinary random
+/// crit. Everything else keeps the delay: a buff an ACTION's own
+/// [`ActionDef::effects`] applies (a proc's `cast_action` free cast
+/// included — a free cast rolls no procs, so there is no proc cascade to
+/// follow), a bank's deposit, and every firing above that is not certain.
+///
 /// # Where `react.<buff>` is legal
 ///
 /// Only in a rotation rule's `when` and `interrupt_if`: every other sim
@@ -370,6 +398,11 @@ pub struct ReactionDef {
     /// closed.
     #[serde(default)]
     pub tail: f64,
+    /// Whether a gain whose cause was CERTAIN is perceived at once —
+    /// see "Certain gains" above for what counts as certain. Default
+    /// `false`: every gain draws its delay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub certain_seen: bool,
     /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
     /// "Unknown keys").
     #[serde(flatten)]
@@ -378,7 +411,8 @@ pub struct ReactionDef {
 
 impl ReactionDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["mean", "stddev", "tail"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
+        &["mean", "stddev", "tail", "certain_seen"];
 }
 
 /// The instant ONE cast's world is measured at — the moment the
