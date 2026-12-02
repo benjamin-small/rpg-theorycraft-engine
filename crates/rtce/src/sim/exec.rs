@@ -563,6 +563,15 @@ fn run_internal<'a>(
             if let Some(why) = &sim_plan.ev_inexact_removal {
                 return Err(PlanError { what: why.clone() });
             }
+            if let Some(b) = sim_plan.buffs.iter().find(|b| b.bank.is_some()) {
+                return Err(PlanError {
+                    what: format!(
+                        "buff `{}` has a `bank`, which Mode::Expected does not model: \
+                         run it in Mode::MonteCarlo",
+                        b.name
+                    ),
+                });
+            }
             if let Some(a) = sim_plan.actions.iter().find(|a| a.travel > 0.0) {
                 return Err(PlanError {
                     what: format!(
@@ -828,6 +837,10 @@ enum Event {
         measured_at: f64,
         cast_id: Option<u64>,
     },
+    /// Bank buff `buff` ([`crate::simdef::BuffDef::bank`]) pays its next
+    /// tick now, IF it is still at `generation` (its window ending bumps
+    /// it; a deposit does not — the tick clock never moves).
+    BankTick { buff: usize, generation: u64 },
 }
 
 /// The ordering CLASS of `event` under `order` — the middle key of
@@ -874,7 +887,9 @@ fn class_rank(event: &Event, order: EventOrder) -> u8 {
             // rotation cast's completion: the rest class. So does a
             // travelling cast's impact.
             | Event::DelayedCast { .. }
-            | Event::Impact { .. } => 1,
+            | Event::Impact { .. }
+            // A bank tick pays damage like a DoT: the rest class.
+            | Event::BankTick { .. } => 1,
         },
     }
 }
@@ -1189,6 +1204,16 @@ struct BuffRt {
     /// any — so a roll that does not move the log's earliest entry
     /// pushes nothing.
     age_scheduled: Option<(f64, u64)>,
+    /// [`crate::simdef::BuffDef::bank`] only (zero and unread otherwise):
+    /// the damage banked and not yet paid out.
+    bank: f64,
+    /// The bank's tick clock: tick `k` falls at `bank_anchor + k × period`
+    /// (the first deposit's instant), so tick instants never drift.
+    bank_anchor: f64,
+    /// Index of the next tick to pay.
+    bank_next: u64,
+    /// Index of the window's last tick (the window closes on it).
+    bank_last: u64,
 }
 
 /// One expected buff's per-cast-event accumulator in the EV roll block
@@ -1616,6 +1641,10 @@ impl<'a> Sim<'a, '_> {
                     p_since: 0.0,
                     age_generation: 0,
                     age_scheduled: None,
+                    bank: 0.0,
+                    bank_anchor: 0.0,
+                    bank_next: 0,
+                    bank_last: 0,
                 })
                 .collect(),
             active_buff_set: Vec::new(),
@@ -2341,8 +2370,21 @@ impl<'a> Sim<'a, '_> {
     /// through the slot array rather than a build, and is therefore live
     /// and sequential on both paths — the P8c scope boundary.
     fn apply_buff(&mut self, bi: usize, world: Option<&WorldSnapshot>) -> Result<(), PlanError> {
-        let now = self.time;
         let duration = self.eval_buff_duration(bi)?;
+        self.apply_buff_for(bi, world, duration)
+    }
+
+    /// [`Sim::apply_buff`] with the window's `duration` already
+    /// evaluated — a bank's first deposit ([`Sim::bank_deposit`]) passes
+    /// its window rounded up to the tick grid. A bank buff schedules no
+    /// `BuffExpire`: its last tick ends it ([`Sim::bank_tick`]).
+    fn apply_buff_for(
+        &mut self,
+        bi: usize,
+        world: Option<&WorldSnapshot>,
+        duration: f64,
+    ) -> Result<(), PlanError> {
+        let now = self.time;
         if self.ev_expected[bi] {
             // An EV `ev_uptime: expected` buff on an ACTION path (the
             // proc path never reaches here — `run_proc_effects` skips
@@ -2565,6 +2607,9 @@ impl<'a> Sim<'a, '_> {
             // than a half-applied window.
             self.refresh_after_change()?;
         }
+        if self.sim_plan.buffs[bi].bank.is_some() {
+            return Ok(());
+        }
         self.schedule(
             next,
             Event::BuffExpire {
@@ -2573,6 +2618,113 @@ impl<'a> Sim<'a, '_> {
             },
         )?;
         Ok(())
+    }
+
+    /// Deposit `amount` into bank buff `bi` now — see
+    /// [`crate::simdef::BankDef`] for the rule this implements. `action`
+    /// names the depositor in the fail-closed message.
+    fn bank_deposit(&mut self, bi: usize, amount: f64, action: usize) -> Result<(), PlanError> {
+        if !(amount.is_finite() && amount >= 0.0) {
+            return Err(PlanError {
+                what: format!(
+                    "buff `{}`: bank deposit from action `{}` must be finite and >= 0, got {amount}",
+                    self.sim_plan.buffs[bi].name, self.sim_plan.actions[action].name
+                ),
+            });
+        }
+        if amount == 0.0 {
+            return Ok(());
+        }
+        let period = self.sim_plan.buffs[bi]
+            .bank
+            .expect("bank_deposit is only called for a bank buff")
+            .period;
+        let now = self.time;
+        let duration = self.eval_buff_duration(bi)?;
+        // The tick index at or after `t` on the clock anchored at
+        // `anchor`; the epsilon keeps a `t` ON the grid from rounding up
+        // past it through float noise.
+        let grid = |anchor: f64, t: f64| ((t - anchor) / period - 1e-9).ceil().max(1.0) as u64;
+        if self.buffs[bi].instances.is_empty() {
+            let last = grid(now, now + duration);
+            let b = &mut self.buffs[bi];
+            b.bank = amount;
+            b.bank_anchor = now;
+            b.bank_next = 1;
+            b.bank_last = last;
+            self.apply_buff_for(bi, None, last as f64 * period)?;
+            let generation = self.buffs[bi].generation;
+            self.schedule(
+                now + period,
+                Event::BankTick {
+                    buff: bi,
+                    generation,
+                },
+            )?;
+        } else {
+            let b = &mut self.buffs[bi];
+            b.bank += amount;
+            b.bank_last = b.bank_last.max(grid(b.bank_anchor, now + duration));
+            let end = b.bank_anchor + b.bank_last as f64 * period;
+            b.instances[0].expire_at = end;
+            b.applications += 1;
+            if self.trace.is_some() {
+                self.trace_buff(bi, BuffChange::Applied, Some(end), self.traced_cast_id());
+            }
+        }
+        Ok(())
+    }
+
+    /// Bank buff `bi`'s scheduled tick: pay `bank / n` (`n` = ticks left,
+    /// this one included), and on the window's last tick end the buff.
+    /// Stale (a no-op) if the window it belonged to has ended.
+    fn bank_tick(&mut self, bi: usize, generation: u64) -> Result<(), PlanError> {
+        if self.buffs[bi].instances.is_empty() || self.buffs[bi].generation != generation {
+            return Ok(());
+        }
+        let now = self.time;
+        let period = self.sim_plan.buffs[bi]
+            .bank
+            .expect("only a bank buff schedules a BankTick")
+            .period;
+        let b = &mut self.buffs[bi];
+        let k = b.bank_next;
+        let n = b.bank_last - k + 1;
+        let paid = if n == 1 { b.bank } else { b.bank / n as f64 };
+        b.bank -= paid;
+        b.damage += paid;
+        b.bank_next += 1;
+        self.total_damage += paid;
+        self.phase_damage[self.current_phase] += paid;
+        if self.trace.is_some() && paid != 0.0 {
+            self.emit(SimEventKind::BuffDamage {
+                buff: &self.sim_plan.buffs[bi].name,
+                since: now - period,
+                damage: paid,
+            });
+        }
+        if n == 1 {
+            // The window closes on its last tick — the expiry sweep's
+            // transaction, by hand (no `BuffExpire` was scheduled).
+            self.flush_before_change();
+            self.flush_stacks(bi);
+            let b = &mut self.buffs[bi];
+            b.bank = 0.0;
+            b.instances.clear();
+            b.active_seconds += now - b.activated_at;
+            b.generation += 1;
+            self.active_buff_set.retain(|&x| x != bi);
+            self.trace_buff(bi, BuffChange::Expired, None, None);
+            return self.refresh_after_change();
+        }
+        let next = self.buffs[bi].bank_anchor + self.buffs[bi].bank_next as f64 * period;
+        self.schedule(
+            next,
+            Event::BankTick {
+                buff: bi,
+                generation,
+            },
+        )
     }
 
     /// Evaluate buff `bi`'s `duration` NOW, against the live slot array —
@@ -3974,6 +4126,9 @@ impl<'a> Sim<'a, '_> {
             None => self.capture_world(action, part, true, complete)?,
         };
         let mut damage = None;
+        // The landing's sampled fired masks, for its bank deposits: how
+        // many hits drew each mask (per_hit), or the one mask × `hits`.
+        let mut mask_hits = [0.0f64; 1 << crate::plan::MAX_EVENTS];
         if let Some(s) = &snap {
             if let Some(d) = &s.damage {
                 let dmg = if self.rng.is_some() {
@@ -4013,15 +4168,17 @@ impl<'a> Sim<'a, '_> {
                                 |hit, mask| {
                                     sum += hit * 1.0;
                                     crit_hits += u64::from(plan.is_crit_bit_set(mask));
+                                    mask_hits[mask as usize] += 1.0;
                                 },
                             )?;
                             crit = CritOutcome::Counted { crit_hits, hits: n };
                             sum
                         }
                         _ => {
-                            let (dmg, c) =
+                            let (dmg, c, mask) =
                                 self.eval_action_damage_sampled(&s.build, &s.phase, d.hits)?;
                             crit = CritOutcome::Shared(c);
+                            mask_hits[mask as usize] += d.hits;
                             dmg
                         }
                     }
@@ -4032,6 +4189,9 @@ impl<'a> Sim<'a, '_> {
                 self.phase_damage[self.current_phase] += dmg;
                 self.actions[action].damage += dmg;
                 damage = Some(dmg);
+                if self.rng.is_some() {
+                    self.bank_deposits(action, &s.build, &s.phase, Some(&mask_hits), d.hits)?;
+                }
             }
         }
 
@@ -4437,14 +4597,59 @@ impl<'a> Sim<'a, '_> {
         build: &BuildState,
         phase: &Phase,
         hits: f64,
-    ) -> Result<(f64, bool), PlanError> {
+    ) -> Result<(f64, bool, u32), PlanError> {
         let plan = self.plan;
         let rng = self.rng.as_mut().expect("caller checked rng.is_some()");
         let (objs, mask) =
             plan.evaluate_phase_sampled(build, phase, rng, &mut self.scratch.eval)?;
         let dmg = objs[self.sim_plan.damage_objective] * hits;
         let is_crit = plan.is_crit_bit_set(mask);
-        Ok((dmg, is_crit))
+        Ok((dmg, is_crit, mask))
+    }
+
+    /// Every bank buff's deposit for one damaging landing of `action`,
+    /// measured in `(build, phase)`. `mask_hits[m]` is how many hits drew
+    /// fired mask `m` (a sampled landing); `None` is a free cast, whose
+    /// damage is the expected value and whose deposit is too (`hits ×`
+    /// the expected objective). See [`crate::simdef::BankDef`].
+    fn bank_deposits(
+        &mut self,
+        action: usize,
+        build: &BuildState,
+        phase: &Phase,
+        mask_hits: Option<&[f64; 1 << crate::plan::MAX_EVENTS]>,
+        hits: f64,
+    ) -> Result<(), PlanError> {
+        for bi in 0..self.sim_plan.buffs.len() {
+            let Some(bank) = self.sim_plan.buffs[bi].bank else {
+                continue;
+            };
+            let amount = match mask_hits {
+                Some(counts) => {
+                    let mut sum = 0.0;
+                    for (mask, &n) in counts.iter().enumerate() {
+                        if n != 0.0 {
+                            let objs = self.plan.evaluate_phase_forced(
+                                build,
+                                phase,
+                                mask as u32,
+                                &mut self.scratch.eval,
+                            )?;
+                            sum += objs[bank.objective] * n;
+                        }
+                    }
+                    sum
+                }
+                None => {
+                    let objs = self
+                        .plan
+                        .evaluate_phase(build, phase, &mut self.scratch.eval)?;
+                    objs[bank.objective] * hits
+                }
+            };
+            self.bank_deposit(bi, amount, action)?;
+        }
+        Ok(())
     }
 
     /// EV mode: the accumulator method (see module docs). `weight` multiplies each
@@ -5117,6 +5322,9 @@ impl<'a> Sim<'a, '_> {
                 self.phase_damage[self.current_phase] += dmg;
                 self.actions[action].damage += dmg;
                 damage = Some(dmg);
+                if self.rng.is_some() {
+                    self.bank_deposits(action, &s.build, &s.phase, None, d.hits)?;
+                }
             }
         }
         if let Some(cast_id) = self.traced_cast_id() {
@@ -5231,6 +5439,7 @@ impl<'a> Sim<'a, '_> {
                     measured_at,
                     cast_id,
                 } => self.impact(action, crit, hits, measured_at, cast_id)?,
+                Event::BankTick { buff, generation } => self.bank_tick(buff, generation)?,
             }
             // No cast BEGINS at or after the horizon — only already
             // committed ones complete.
@@ -5314,6 +5523,9 @@ impl<'a> Sim<'a, '_> {
             ),
             Event::Impact { action, .. } => {
                 format!("impact of `{}`", self.sim_plan.actions[action].name)
+            }
+            Event::BankTick { buff, .. } => {
+                format!("bank tick of buff `{}`", self.sim_plan.buffs[buff].name)
             }
         };
         PlanError {
@@ -5593,6 +5805,7 @@ mod tests {
                 contributions: Vec::new(),
                 conditions: BTreeMap::new(),
                 tick_objective: None,
+                bank: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -5702,6 +5915,7 @@ mod tests {
                 contributions: Vec::new(),
                 conditions: BTreeMap::new(),
                 tick_objective: None,
+                bank: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -6166,6 +6380,7 @@ mod tests {
                 }],
                 conditions: BTreeMap::new(),
                 tick_objective: None,
+                bank: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -6510,6 +6725,7 @@ mod tests {
                     }],
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -6609,6 +6825,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                 },
             );
             let mut actions = BTreeMap::new();
@@ -6846,6 +7063,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions,
                     tick_objective: None,
+                    bank: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -7045,6 +7263,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                 },
             );
             (
@@ -7634,6 +7853,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -7744,6 +7964,7 @@ mod tests {
                         contributions: Vec::new(),
                         conditions: BTreeMap::new(),
                         tick_objective: None,
+                        bank: None,
                     },
                 );
                 let mut procs = BTreeMap::new();
@@ -8187,6 +8408,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -8328,6 +8550,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: empowered,
                     tick_objective: None,
+                    bank: None,
                 },
             );
             buffs.insert(
@@ -8341,6 +8564,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -8991,6 +9215,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -9102,6 +9327,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -10017,6 +10243,7 @@ mod tests {
                 BuffDef {
                     extra: Default::default(),
                     ev_uptime: Default::default(),
+                    bank: None,
                     duration: NumOrExpr::Num(duration),
                     max_stacks,
                     on_reapply,
@@ -10949,6 +11176,7 @@ mod tests {
                 }],
                 conditions: [("marked".to_string(), 1.0)].into_iter().collect(),
                 tick_objective: None,
+                bank: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -11073,6 +11301,7 @@ mod tests {
                 contributions: Vec::new(),
                 conditions: BTreeMap::new(),
                 tick_objective: None,
+                bank: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -11093,6 +11322,7 @@ mod tests {
                 }],
                 conditions: BTreeMap::new(),
                 tick_objective: None,
+                bank: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -11104,6 +11334,7 @@ mod tests {
             BuffDef {
                 extra: Default::default(),
                 ev_uptime: Default::default(),
+                bank: None,
                 duration: NumOrExpr::Num(duration),
                 contributions: Vec::new(),
                 conditions: BTreeMap::new(),
@@ -11339,6 +11570,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                     max_stacks: 0,
                     on_reapply: ReapplyPolicy::AddIndependent,
                 },
@@ -11352,6 +11584,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -11929,6 +12162,7 @@ mod tests {
                 contributions: Vec::new(),
                 conditions: [("marked".to_string(), v)].into_iter().collect(),
                 tick_objective: None,
+                bank: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             };
@@ -12008,6 +12242,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: [("marked".to_string(), 5.0)].into_iter().collect(),
                     tick_objective: None,
+                    bank: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -12724,6 +12959,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -12905,6 +13141,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -12944,6 +13181,7 @@ mod tests {
                     contributions: Vec::new(),
                     conditions: BTreeMap::new(),
                     tick_objective: None,
+                    bank: None,
                     max_stacks: 0,
                     on_reapply: ReapplyPolicy::AddIndependent,
                 },
@@ -15646,6 +15884,7 @@ mod tests {
                 BuffDef {
                     extra: Default::default(),
                     ev_uptime: Default::default(),
+                    bank: None,
                     duration: NumOrExpr::Num(4.0),
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,

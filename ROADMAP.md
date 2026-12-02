@@ -567,6 +567,19 @@ their shape. Three groups:
   cast); impacts of different casts at one instant resolve by `seq`,
   unpinned against each other.
 
+## `bank` (Unreleased) — open debt
+- **Monte Carlo only.** EV would need the bank's expected balance under
+  rolled deposits; `Mode::Expected` refuses a bank until a config needs it.
+- **Deposits at the landing, not the impact.** A travelling cast's
+  deposit lands with its damage (at cast completion), not at
+  `travel`'s impact. WoW's Ignite is fed at impact; the difference is the
+  travel time on each deposit's window.
+- **Ticks roll no procs.** A bank tick is raw damage: no `on_tick`
+  trigger exists, so a proc fed by Ignite's ticks can't be expressed.
+- **One branched stage.** A deposit replays its hit's fired mask through
+  `Plan::evaluate_phase_forced`, exact only with at most one branched
+  stage; `sim::compile` rejects more.
+
 ## Deferred out of P6 (v1 sequencing scope)
 - **Multi-target/AoE.** Packs stay approximated by target-profile stats;
   the timeline executor has no notion of more than one target.

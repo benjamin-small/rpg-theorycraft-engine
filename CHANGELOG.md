@@ -7,6 +7,28 @@ until then, per semver's "anything goes" pre-1.0 clause).
 
 ## [Unreleased]
 
+### Added
+- `BuffDef::bank` (`"bank": { "objective": …, "period": … }`, default
+  absent): a rolling damage BANK — WoW's Ignite. Every damaging landing
+  deposits `hits ×` the named `Plan` objective, from the same evaluation
+  as its damage (Monte Carlo: the same sampled events, so a crit doubles
+  its deposit; per-hit sampling sums each hit's own draw; a free cast
+  deposits its expected value, like its damage). The bank pays
+  `bank / ticks left` every `period` seconds on a clock anchored at the
+  first deposit; a later deposit adds to the bank and pushes the window
+  out to the first tick at or after `now + duration` (never earlier), so
+  between deposits every tick is equal. The last tick empties the bank
+  and ends the buff; a tick past the horizon is never paid, so what is
+  still banked at the end is lost. Ticks are traced as `BuffDamage` and
+  credited to the buff's `damage`. Pinned by `tests/bank.rs` (a
+  hand-worked 10s schedule: 13.125 paid, 6.875 left banked), each pin
+  mutation-checked. Fails closed at `sim::compile` unless `max_stacks`
+  is 1 with `refresh`, there is no `tick_objective`, no effect applies or
+  removes the buff, the objective exists, `period` is finite and `> 0`,
+  and the `Plan` has at most one branched stage; `Mode::Expected`
+  refuses a SimDef with a bank. `BuffDef` and `CompiledBuff` gain public
+  fields, so a Rust struct literal needs `bank: None`.
+
 ## [0.14.0] — 2026-11-30
 
 **Independent hits per sampled interval.** A sampled tick can stand for

@@ -2096,6 +2096,18 @@ pub struct BuffDef {
     ///   buff can differ from discrete by a ULP.
     #[serde(default)]
     pub ev_uptime: EvUptime,
+    /// A damage BANK this buff pays out over its window, if any — a
+    /// rolling DoT such as WoW's Ignite. Default `None`: an ordinary buff.
+    ///
+    /// Every damaging landing deposits its value of [`BankDef::objective`]
+    /// (see there for the evaluation instant); the bank then pays itself
+    /// out in equal-share ticks every [`BankDef::period`] seconds until
+    /// the window closes. See [`BankDef`] for the tick rule, how a deposit
+    /// moves the window, and the constraints (`sim::compile` rejects a
+    /// bank on a buff that stacks, ticks a `tick_objective`, or is applied
+    /// or removed by an effect; a run in EV mode fails closed).
+    #[serde(default)]
+    pub bank: Option<BankDef>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this buff (the
@@ -2117,6 +2129,7 @@ impl BuffDef {
         "max_stacks",
         "on_reapply",
         "ev_uptime",
+        "bank",
     ];
 }
 
@@ -2142,9 +2155,95 @@ impl Default for BuffDef {
             max_stacks: default_max_stacks(),
             on_reapply: ReapplyPolicy::default(),
             ev_uptime: EvUptime::default(),
+            bank: None,
             extra: BTreeMap::new(),
         }
     }
+}
+
+/// A rolling damage bank on a buff ([`BuffDef::bank`]): hits deposit
+/// into it, and it pays itself out in ticks — WoW's Ignite, where each
+/// spell hit adds a share of its damage to one DoT that keeps rolling.
+///
+/// ```json
+/// "ignite": { "duration": 9, "bank": { "objective": "ignite", "period": 1 } }
+/// ```
+///
+/// # Deposits
+///
+/// Every DAMAGING landing (a cast's completion, or a segment's) deposits
+/// `objective × hits` — the bank objective's value from the SAME `Plan`
+/// evaluation that produced the landing's damage: the same build (stat
+/// overlay and live buffs), the same phase and, in Monte Carlo, the SAME
+/// sampled events (a crit that doubled the hit doubles its deposit). With
+/// per-hit sampling ([`ProcRolls::PerHit`]) it is the sum over the hits'
+/// own draws. The deposit lands at that instant, after the landing's
+/// damage is credited and before its effects and proc rolls; a
+/// travelling cast ([`ActionDef::travel`]) deposits at its landing, like
+/// its damage, not at its impact.
+///
+/// A FREE cast (a proc's `cast_action` or `delayed_cast`) deals its
+/// EXPECTED damage, not a sample, and deposits the same way: `hits ×` the
+/// objective's expected value.
+///
+/// A deposit of `0` does nothing (so an action opts out by making the
+/// objective `0`, e.g. through a stat overlay). A negative or non-finite
+/// deposit fails closed, naming the buff and action.
+///
+/// # The window and the ticks
+///
+/// - **First deposit** (the buff down): the buff is applied, its tick
+///   clock starts NOW, and the window closes at `now + duration`
+///   ([`BuffDef::duration`], evaluated at each deposit like any
+///   application). Ticks fall at `now + k × period`, k = 1, 2, …
+/// - **Later deposits** (the buff up): the amount is added to the bank
+///   and the window is pushed out to the first tick instant at or after
+///   `now + duration` — the tick clock never moves, so the window always
+///   ends ON a tick. A deposit never shortens the window.
+/// - **Each tick** pays `bank / n`, `n` being the ticks left including
+///   this one (the window's last tick instant is the n-th), and takes it
+///   out of the bank. Between deposits every tick is therefore equal. The
+///   payout is credited to this buff's [`crate::sim::BuffReport::damage`]
+///   and to the totals, raw: no `Plan` evaluation runs at a tick, so
+///   nothing that changes after a deposit touches it. The last tick
+///   empties the bank and ends the buff (traced as `Expired`).
+/// - **The horizon**: a tick after the simulation's end never happens,
+///   so whatever is still banked then is simply not dealt.
+///
+/// A window whose `duration` is shorter than one `period` still pays at
+/// its first tick (`now + period`): the window is rounded UP to the grid.
+///
+/// # Constraints (fail closed at `sim::compile`, naming the buff)
+///
+/// A bank buff must:
+///
+/// 1. keep `max_stacks: 1` and `on_reapply: refresh` (one bank, one
+///    window);
+/// 2. have no `tick_objective` (one payout rule per buff);
+/// 3. not be applied, removed or stack-removed by any effect — deposits
+///    are its only application;
+/// 4. name a `Plan` objective, with a finite `period > 0`;
+/// 5. live in a `Plan` with at most one `branched` stage (a deposit
+///    replays its hit's sampled events, exact only then).
+///
+/// Banks are Monte Carlo only: `sim::run` in EV mode fails closed on a
+/// SimDef with one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BankDef {
+    /// The `Plan` objective each damaging landing deposits (× its hits).
+    /// Required; must name an objective of the `Plan`.
+    pub objective: String,
+    /// Seconds between ticks. Required; a finite literal `> 0`.
+    pub period: f64,
+    /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
+    /// "Unknown keys").
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl BankDef {
+    /// The declared field names, for `sim::compile`'s unknown-key walk.
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["objective", "period"];
 }
 
 /// What event a [`ProcDef`] rolls its chance against.
