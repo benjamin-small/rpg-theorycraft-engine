@@ -52,6 +52,14 @@
 //! - `stacks.<buff>` — `<buff>`'s live instance count as an `f64` (`0`
 //!   when inactive). The counted companion to `buff.<buff>`; see
 //!   [`crate::simdef::BuffDef`] for what a stack count scales.
+//! - `react.<buff>` — `<buff>`'s stack count as the PLAYER perceives it:
+//!   a stack gain shows only after a sampled reaction time
+//!   ([`crate::simdef::SimDefaults::reaction`]), a loss at once; the
+//!   rotation is re-decided when a reaction ends. Legal ONLY in a
+//!   rotation rule's `when` and `interrupt_if`, and only with
+//!   `defaults.reaction` set — anywhere else, or without the block, a
+//!   compile error. See [`crate::simdef::ReactionDef`] for the exact
+//!   rule.
 //! - `objective.<name>` — a `Plan` objective's DETERMINISTIC
 //!   `evaluate_phase` value (branch-weighted expectation, never sampled,
 //!   no RNG draw, in both modes: an objective downstream of a branched
@@ -363,8 +371,15 @@
 //! [ time, duration, resources…, cooldown.<action>…, buff.<buff>…,
 //!   buff_remaining.<buff>…, casts.<action>…, stacks.<buff>…,
 //!   segments_done, segments_remain, gcd_remaining, cast_remaining,
-//!   casting.<action>…, prev_gcd.<action>…, objective.<name>… ]
+//!   casting.<action>…, prev_gcd.<action>…, react.<buff>…,
+//!   objective.<name>… ]
 //! ```
+//!
+//! The `react.<buff>…` range exists only when
+//! [`crate::simdef::SimDefaults::reaction`] is set (it is empty
+//! otherwise, so every config without the block keeps its layout); its
+//! first slot is [`compile::CompiledReaction::base`], and the per-instant
+//! refresh writes only the slots of buffs some `react.<buff>` reads.
 //!
 //! The `objective.<name>…` region is one slot per `Plan` objective in
 //! the Plan's objective order (NOT name-sorted), and is the one region
@@ -378,7 +393,7 @@ mod expected;
 mod report;
 pub use compile::{
     compile, CompiledAction, CompiledBank, CompiledBuff, CompiledDelayedCast, CompiledEffect,
-    CompiledProc, CompiledResource, CompiledRule, CompiledSegment, CompiledTick,
+    CompiledProc, CompiledReaction, CompiledResource, CompiledRule, CompiledSegment, CompiledTick,
     CompiledTickSample, CompiledValue, SimPlan, SimProgram,
 };
 pub use events::{

@@ -231,6 +231,35 @@ pub struct SimDefaults {
     ///   queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_window: Option<f64>,
+    /// The player's reaction time to a buff GAIN, which the rule symbol
+    /// `react.<buff>` sees through: the buff's stack count as a player
+    /// perceives it, a sampled delay after each gain, where
+    /// `stacks.<buff>` sees the gain at once. SimulationCraft's
+    /// `buff.X.react`. See [`ReactionDef`] for the sampling, the
+    /// gain/restart/loss rules and the wake.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`) = no reaction model: a rule reading
+    /// `react.<buff>` is a compile error, and nothing changes for any
+    /// config that does not name it (no slot, no event, no RNG draw).
+    ///
+    /// # Evaluation instant
+    ///
+    /// Validated at compile time; one delay is drawn per stack GAIN of a
+    /// buff some `react.<buff>` reads, at the gain's instant.
+    ///
+    /// # Interactions
+    ///
+    /// - **Unread buffs** draw nothing: only buffs a `react.<buff>`
+    ///   symbol names are tracked, so this block alone changes no
+    ///   result.
+    /// - **[`SimDefaults::queue_window`], [`SimDefaults::poll`], the
+    ///   GCD**: a reaction's end is one more decision instant, like a
+    ///   wake; it starts whatever a decision may start then (an off-GCD
+    ///   rule in the lock, a [`Rule::while_casting`] rule mid-cast).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<ReactionDef>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this block.
@@ -249,6 +278,7 @@ impl SimDefaults {
         "gcd",
         "poll",
         "queue_window",
+        "reaction",
     ];
 
     /// `true` when serializing this block would write nothing a reader
@@ -266,6 +296,89 @@ impl SimDefaults {
     pub fn is_vacuous(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// [`SimDefaults::reaction`]: the reaction time between a buff's stack
+/// GAIN and the rotation acting on it, read through the rule symbol
+/// `react.<buff>`. Written `"reaction": { "mean": 0.42, "stddev": 0.06,
+/// "tail": 0.1 }`.
+///
+/// # The delay
+///
+/// Each gain draws one delay, an ex-Gaussian:
+///
+/// ```text
+/// delay = max(0, Normal(mean, stddev)) + Exponential(mean = tail)
+/// ```
+///
+/// `stddev: 0` makes the normal part exactly `mean`; `tail: 0` drops the
+/// exponential part. [`crate::sim::Mode::MonteCarlo`] samples it from a
+/// per-buff RNG stream that no other draw shares (so the main stream,
+/// and every other buff's, is untouched). [`crate::sim::Mode::Expected`]
+/// draws nothing and uses `mean + tail` exactly — the configured
+/// location, not the clamp-corrected expectation, which differs only
+/// when `stddev` is a sizable fraction of `mean` (EV's general rule:
+/// a sampled quantity becomes a fixed one, never a blend of timelines).
+///
+/// # What `react.<buff>` reads
+///
+/// The buff's PERCEIVED stack count: its live count once no reaction is
+/// pending (`now >= react_at`), else `min(seen, live count)`, where
+/// `seen` is the count the player last perceived. Per tracked buff:
+///
+/// - **A gain** (the count rises — a first application or an added
+///   stack): with no reaction pending, `seen` becomes the count just
+///   before the gain and `react_at = now + delay`. With one already
+///   pending, the reaction RESTARTS (`react_at = now + delay`, a fresh
+///   draw) and `seen` stays the earlier perceived count, lowered to the
+///   count just before this gain if a loss took it lower meanwhile — a
+///   player who has not yet reacted to the first gain does not react
+///   faster because a second one arrived.
+/// - **A loss** (stacks removed or expired) is seen at once: the `min`
+///   caps the perceived count at the live one, and a reaction pending
+///   across the loss can never reveal stacks that are gone.
+/// - **A refresh** that leaves the count unchanged is not a gain: it
+///   neither starts nor restarts a reaction.
+///
+/// # The wake
+///
+/// The rotation is re-decided at exactly `react_at` (one queue event of
+/// the rest class, see [`EventOrder`]; a restart makes the earlier one
+/// stale, and a stale one triggers no decision), so a rule gated on
+/// `react.<buff>` fires the moment the reaction ends — while idle, in
+/// the GCD lock (an off-GCD rule), or mid-cast (a
+/// [`Rule::while_casting`] rule). A reaction ending at or after the
+/// horizon starts nothing, like any event there.
+///
+/// # Where `react.<buff>` is legal
+///
+/// Only in a rotation rule's `when` and `interrupt_if`: every other sim
+/// expression fails closed at compile time naming the field. Reading it
+/// with no `reaction` block, or for an `ev_uptime: expected` buff, also
+/// fails closed; an unknown buff is the same error as `stacks.<buff>`'s.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReactionDef {
+    /// The normal part's mean, in seconds. Required; finite and `>= 0`.
+    pub mean: f64,
+    /// The normal part's standard deviation, in seconds. Default `0` (the
+    /// normal part is exactly `mean`); finite and `>= 0`.
+    #[serde(default)]
+    pub stddev: f64,
+    /// The exponential part's mean, in seconds. Default `0` (no
+    /// exponential part); finite and `>= 0`. All three `0` — a delay
+    /// that is identically zero, which is just `stacks.<buff>` — fails
+    /// closed.
+    #[serde(default)]
+    pub tail: f64,
+    /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
+    /// "Unknown keys").
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl ReactionDef {
+    /// The declared field names, for `sim::compile`'s unknown-key walk.
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["mean", "stddev", "tail"];
 }
 
 /// The instant ONE cast's world is measured at — the moment the

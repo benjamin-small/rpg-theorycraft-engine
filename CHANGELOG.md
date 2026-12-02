@@ -8,6 +8,32 @@ until then, per semver's "anything goes" pre-1.0 clause).
 ## [Unreleased]
 
 ### Added
+- `SimDefaults::reaction` (`"defaults": { "reaction": { "mean": 0.42,
+  "stddev": 0.06, "tail": 0.1 } }`, default absent) and the rule symbol
+  `react.<buff>`: a buff's stack count as the player perceives it —
+  SimulationCraft's `buff.X.react`. Each stack GAIN of a buff some
+  `react.<buff>` reads draws a delay `max(0, Normal(mean, stddev)) +
+  Exponential(mean = tail)` (Monte Carlo, from a per-buff split stream;
+  `Mode::Expected` uses `mean + tail` and draws nothing); until it
+  passes, `react.<buff>` reads the count from before the gain. A gain
+  while a reaction is pending restarts it (fresh draw) and keeps the
+  earlier perceived count; a loss is seen at once (the perceived count
+  never exceeds the live one, and lowers the count a pending reaction
+  falls back to); a refresh that leaves the count alone does nothing.
+  The rotation is re-decided exactly when a reaction ends (a new
+  rest-class queue event; one superseded by a restart decides nothing),
+  idle, in the GCD lock, or mid-cast for a `while_casting` rule. Legal
+  only in a rule's `when`/`interrupt_if`; reading it elsewhere, without
+  the block, or of an `ev_uptime: expected` buff fails closed, as do
+  non-finite or negative numbers, an identically-zero delay and unknown
+  keys (`stddev`/`tail` default 0). Pinned by `tests/react.rs` (a 0.5s
+  delay starts the gated rule at exactly 0.5 while idle and mid-cast;
+  restart 0.5 → 0.9 → 1.3; EV 0.375 + 0.125 = 0.5; the MC mean delay
+  0.52, and 0.3197 where half the normal draws clamp), each pin
+  mutation-checked. A SimDef without the block has the same slot
+  layout, events and draws (`diablo4_rotation` byte-identical).
+  `SimDefaults` and `SimPlan` gain public fields (`reaction: None` in a
+  Rust `SimDefaults` literal).
 - `BuffDef::bank` (`"bank": { "objective": …, "period": … }`, default
   absent): a rolling damage BANK — WoW's Ignite. Every damaging landing
   deposits `hits ×` the named `Plan` objective, from the same evaluation

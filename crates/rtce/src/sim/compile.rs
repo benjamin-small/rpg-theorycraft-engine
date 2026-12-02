@@ -144,6 +144,7 @@ fn compile_sim(
         unknown: RefCell::new(None),
         forbidden: RefCell::new(None),
         watched: RefCell::new(None),
+        react: RefCell::new(Vec::new()),
     };
     match compile_expr(src, &probe) {
         Ok(program) => {
@@ -158,6 +159,22 @@ fn compile_sim(
                         what()
                     ),
                 });
+            }
+            let reacts = probe.react.borrow();
+            if let Some((read, _)) = reacts.first() {
+                if !syms.react_legal.get() {
+                    return Err(PlanError {
+                        what: format!(
+                            "{} reads `{read}`: `react.<buff>` is legal only in a rotation \
+                             rule's `when` or `interrupt_if` (see `defaults.reaction`)",
+                            what()
+                        ),
+                    });
+                }
+                let mut reads = syms.react_reads.borrow_mut();
+                for s in reacts.iter().filter_map(|(_, s)| *s) {
+                    reads.insert(s as usize - syms.react_base);
+                }
             }
             let reads_objectives = probe.read.get();
             let reason = match objectives {
@@ -202,6 +219,15 @@ fn compile_sim(
             })
         }
         Err(e) => {
+            if let (false, Some((read, _))) = (syms.reaction, probe.react.borrow().first()) {
+                return Err(PlanError {
+                    what: format!(
+                        "{} reads `{read}`, but `defaults.reaction` is not set: \
+                         `react.<buff>` needs a reaction-time model to perceive through",
+                        what()
+                    ),
+                });
+            }
             if let Some(name) = probe.unknown.borrow().as_deref() {
                 return Err(PlanError {
                     what: format!(
@@ -231,6 +257,8 @@ struct ObjectiveProbe<'a, 'b> {
     /// The first read of a name in [`SimSymbols::ev_removal_watch`]:
     /// (name read, the buff, how a proc removes it).
     watched: RefCell<Option<(String, String, String)>>,
+    /// Every `react.<buff>` read, in order: (name read, resolved slot).
+    react: RefCell<Vec<(String, Option<u16>)>>,
 }
 
 impl Symbols for ObjectiveProbe<'_, '_> {
@@ -247,6 +275,9 @@ impl Symbols for ObjectiveProbe<'_, '_> {
             if f.is_none() {
                 *f = Some((name.to_string(), buff.clone()));
             }
+        }
+        if name.starts_with("react.") {
+            self.react.borrow_mut().push((name.to_string(), slot));
         }
         match slot {
             Some(s) if self.inner.is_objective_slot(s as usize) => self.read.set(true),
@@ -642,6 +673,9 @@ pub struct SimPlan {
     pub queue_window: Option<f64>,
     /// Whether any rule is [`CompiledRule::while_casting`].
     pub any_while_casting: bool,
+    /// [`crate::simdef::SimDefaults::reaction`], validated, with the
+    /// buffs some `react.<buff>` reads; `None` when the block is absent.
+    pub reaction: Option<CompiledReaction>,
     /// First slot of the `objective.<name>` region: one slot per Plan
     /// objective in `Plan::objective_names()` order, appended after the
     /// segment words. The executor writes the WHOLE region (one
@@ -683,6 +717,29 @@ pub struct SimPlan {
     pub event_order: EventOrder,
 }
 
+/// [`crate::simdef::ReactionDef`], validated (each number finite and
+/// `>= 0`, not all zero), plus where its symbols live.
+///
+/// `#[non_exhaustive]` for the same reason as [`CompiledAction`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct CompiledReaction {
+    /// The normal part's mean, seconds.
+    pub mean: f64,
+    /// The normal part's standard deviation, seconds.
+    pub stddev: f64,
+    /// The exponential part's mean, seconds.
+    pub tail: f64,
+    /// First slot of the `react.<buff>` range: buff `bi`'s perceived
+    /// count is slot `base + bi`. The range sits right after the
+    /// `prev_gcd.<action>` range and before [`SimPlan::objective_base`].
+    pub base: usize,
+    /// Indices into [`SimPlan::buffs`] of every buff some `react.<buff>`
+    /// reads, ascending — the only buffs the executor tracks (and draws
+    /// delays for).
+    pub buffs: Vec<usize>,
+}
+
 /// Compile-time symbol table over the extended sim space: the `Plan`'s own
 /// flat namespace (stats + conditions ONLY — buckets/stages stay
 /// invisible), plus `time`/`duration`/resources/`cooldown.*`/`buff.*`/
@@ -698,6 +755,18 @@ struct SimSymbols<'a> {
     cast_remaining_slot: usize,
     casting_base: usize,
     prev_gcd_base: usize,
+    /// Whether `defaults.reaction` is set: only then does `react.<buff>`
+    /// resolve (its range is empty otherwise).
+    reaction: bool,
+    /// First slot of the `react.<buff>` range (one per buff when
+    /// [`SimSymbols::reaction`], none otherwise), right before the
+    /// objective region.
+    react_base: usize,
+    /// Set by [`compile`] only while it compiles a rotation rule's `when`
+    /// or `interrupt_if`, the one place `react.<buff>` is legal.
+    react_legal: Cell<bool>,
+    /// Every buff index a legal `react.<buff>` read resolved to.
+    react_reads: RefCell<std::collections::BTreeSet<usize>>,
     objective_names: Vec<&'a str>,
     objective_base: usize,
     resource_names: Vec<&'a str>,
@@ -743,11 +812,15 @@ impl<'a> SimSymbols<'a> {
         let gcd_remaining_slot = segments_done_slot + 2;
         let casting_base = gcd_remaining_slot + 2;
         let prev_gcd_base = casting_base + action_names.len();
-        let objective_base = prev_gcd_base + action_names.len();
+        // The `react.<buff>` range exists only under `defaults.reaction`,
+        // so every config without one keeps its layout exactly.
+        let reaction = simdef.defaults.reaction.is_some();
+        let react_base = prev_gcd_base + action_names.len();
+        let objective_base = react_base + if reaction { buff_names.len() } else { 0 };
         let mut forbidden = BTreeMap::new();
         for (name, b) in &simdef.buffs {
             if b.ev_uptime == EvUptime::Expected {
-                for prefix in ["buff.", "buff_remaining.", "stacks."] {
+                for prefix in ["buff.", "buff_remaining.", "stacks.", "react."] {
                     forbidden.insert(format!("{prefix}{name}"), name.clone());
                 }
                 for c in b.conditions.keys() {
@@ -778,7 +851,7 @@ impl<'a> SimSymbols<'a> {
                         .map(|a| format!("proc `{pname}`'s free cast `{a}`"));
                 }
                 if let Some(via) = via {
-                    for prefix in ["buff.", "buff_remaining.", "stacks."] {
+                    for prefix in ["buff.", "buff_remaining.", "stacks.", "react."] {
                         ev_removal_watch
                             .entry(format!("{prefix}{bname}"))
                             .or_insert_with(|| (bname.clone(), via.clone()));
@@ -804,6 +877,10 @@ impl<'a> SimSymbols<'a> {
             cast_remaining_slot: gcd_remaining_slot + 1,
             casting_base,
             prev_gcd_base,
+            reaction,
+            react_base,
+            react_legal: Cell::new(false),
+            react_reads: RefCell::new(std::collections::BTreeSet::new()),
             objective_base,
             objective_names: plan.objective_names(),
             resource_names,
@@ -929,6 +1006,16 @@ impl Symbols for SimSymbols<'_> {
                 .position(|b| *b == rest)
                 .map(|i| (self.stacks_base + i) as u16);
         }
+        if let Some(rest) = name.strip_prefix("react.") {
+            if !self.reaction {
+                return None;
+            }
+            return self
+                .buff_names
+                .iter()
+                .position(|b| *b == rest)
+                .map(|i| (self.react_base + i) as u16);
+        }
         // Fall back to the plan's OWN flat namespace: stats + conditions
         // only. Buckets and pipeline stages are never registered here, so
         // a sim expression naming one falls through to `None` below —
@@ -961,6 +1048,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         crate::simdef::SimDefaults::KNOWN_KEYS,
         &simdef.defaults.extra,
     )?;
+    if let Some(r) = &simdef.defaults.reaction {
+        crate::config_keys::reject_unknown(
+            "`defaults.reaction`",
+            crate::simdef::ReactionDef::KNOWN_KEYS,
+            &r.extra,
+        )?;
+    }
     for (name, r) in &simdef.resources {
         crate::config_keys::reject_unknown(
             &format!("resource `{name}`"),
@@ -1093,6 +1187,25 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         if !(q.is_finite() && q > 0.0) {
             return Err(PlanError {
                 what: format!("`defaults.queue_window` must be a finite number > 0, got {q}"),
+            });
+        }
+    }
+    // `defaults.reaction`: three finite numbers >= 0, not all zero.
+    if let Some(r) = &simdef.defaults.reaction {
+        for (field, v) in [("mean", r.mean), ("stddev", r.stddev), ("tail", r.tail)] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(PlanError {
+                    what: format!(
+                        "`defaults.reaction.{field}` must be a finite number >= 0, got {v}"
+                    ),
+                });
+            }
+        }
+        if r.mean == 0.0 && r.stddev == 0.0 && r.tail == 0.0 {
+            return Err(PlanError {
+                what: "`defaults.reaction` is identically zero (`mean`, `stddev` and `tail` \
+                       all 0): that is no reaction at all — read `stacks.<buff>` instead"
+                    .into(),
             });
         }
     }
@@ -1959,6 +2072,8 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
 
     let mut rules = Vec::new();
     for rule in &rotation.rules {
+        // A rule condition is the one place `react.<buff>` is legal.
+        syms.react_legal.set(true);
         let when = match &rule.when {
             Some(w) => Some(compile_sim(
                 w,
@@ -1977,6 +2092,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             )?),
             None => None,
         };
+        syms.react_legal.set(false);
         rules.push(CompiledRule {
             action: action_index(&rule.action),
             when,
@@ -1996,7 +2112,15 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
     }
 
     let ev_inexact_removal = syms.ev_removal_hit.borrow().clone();
+    let reaction = simdef.defaults.reaction.as_ref().map(|r| CompiledReaction {
+        mean: r.mean,
+        stddev: r.stddev,
+        tail: r.tail,
+        base: syms.react_base,
+        buffs: syms.react_reads.borrow().iter().copied().collect(),
+    });
     Ok(SimPlan {
+        reaction,
         ev_inexact_removal,
         condition_expected,
         sim_base: syms.sim_base(),

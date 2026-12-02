@@ -38,7 +38,18 @@
 //! CONDITION prefix only on an effective-build change (via
 //! [`Plan::write_stat_condition_slots`]), the time-varying tail (`time`,
 //! resource amounts, `cooldown.*`, `buff.*`, `buff_remaining.*`,
-//! `casts.*`) right before every expression evaluation.
+//! `casts.*`, `stacks.*`, the in-cast words, and `react.*` for the
+//! buffs a rule reads it of) right before every expression evaluation.
+//!
+//! # Reaction time (`react.<buff>`)
+//!
+//! A buff some `react.<buff>` reads carries a [`ReactRt`]: every stack
+//! GAIN ([`Sim::apply_buff_for`] is the only place a count rises) starts
+//! or restarts a reaction ([`Sim::react_gain`]) and pushes an
+//! [`Event::ReactWake`] at its end; the slot reads
+//! [`Sim::perceived_stacks`]. Monte Carlo draws the delay from the buff's
+//! own split stream, EV uses `mean + tail` — the semantics are on
+//! [`crate::simdef::ReactionDef`].
 //!
 //! # Expression-valued fields and their evaluation instants (P7b)
 //!
@@ -841,6 +852,11 @@ enum Event {
     /// tick now, IF it is still at `generation` (its window ending bumps
     /// it; a deposit does not — the tick clock never moves).
     BankTick { buff: usize, generation: u64 },
+    /// A reaction to a gain of `buff` ends now
+    /// ([`crate::simdef::ReactionDef`]): like [`Event::Wake`], a fresh
+    /// decision — IF the buff's reaction is still at `generation` (a
+    /// later gain restarts it and bumps it). A stale one decides nothing.
+    ReactWake { buff: usize, generation: u64 },
 }
 
 /// The ordering CLASS of `event` under `order` — the middle key of
@@ -889,7 +905,9 @@ fn class_rank(event: &Event, order: EventOrder) -> u8 {
             | Event::DelayedCast { .. }
             | Event::Impact { .. }
             // A bank tick pays damage like a DoT: the rest class.
-            | Event::BankTick { .. } => 1,
+            | Event::BankTick { .. }
+            // A reaction's end is a wake: the rest class.
+            | Event::ReactWake { .. } => 1,
         },
     }
 }
@@ -1047,6 +1065,29 @@ struct BuffInstance {
 /// Salt naming the sampled-tick side streams ([`Pcg32::split`]); buff
 /// `bi`'s stream is `split(TICK_STREAM_SALT ^ bi)`.
 const TICK_STREAM_SALT: u64 = 0x7469_636B_5F68_6974; // "tick_hit"
+
+/// Salt naming the reaction-time side streams ([`Pcg32::split`]); buff
+/// `bi`'s stream is `split(REACT_STREAM_SALT ^ bi)`.
+const REACT_STREAM_SALT: u64 = 0x7265_6163_745F_746D; // "react_tm"
+
+/// One `react.<buff>`-tracked buff's perception state
+/// ([`crate::simdef::ReactionDef`]): what the player last perceived and
+/// when the pending reaction (if any) ends.
+struct ReactRt {
+    /// When the latest reaction ends; pending iff `now < at`. `0.0`
+    /// before any gain, so nothing is pending at t0.
+    at: f64,
+    /// The perceived count while a reaction is pending: `react.<buff>`
+    /// reads `min(seen, live count)` until `at`, the live count after.
+    seen: usize,
+    /// Bumped by every gain, so the [`Event::ReactWake`] a restart
+    /// superseded recognizes itself as stale.
+    generation: u64,
+    /// Monte Carlo: this buff's own delay stream, split off the
+    /// iteration's generator before anything draws. `None` in EV, which
+    /// uses `mean + tail` and draws nothing.
+    rng: Option<Pcg32>,
+}
 
 /// A sampled tick's hit clock ([`crate::simdef::TickSample`]): how far the
 /// current interval has run, its uniforms, and the weight the live tick's
@@ -1527,6 +1568,10 @@ struct Sim<'a, 'sink> {
     expected_list: Vec<usize>,
     /// Per-buff scratch for the EV roll block — see [`ExpectedRoll`].
     expected_rolls: Vec<ExpectedRoll>,
+    /// Per buff: `Some` exactly for the buffs some `react.<buff>` reads
+    /// ([`super::CompiledReaction::buffs`]); `None` for every other buff,
+    /// and for all of them without `defaults.reaction`.
+    reacts: Vec<Option<ReactRt>>,
 
     /// Test-only bookkeeping: live age-outs pushed / handled.
     #[cfg(test)]
@@ -1573,6 +1618,23 @@ impl<'a> Sim<'a, '_> {
             .collect();
         let expected_list: Vec<usize> = (0..n_buffs).filter(|&bi| ev_expected[bi]).collect();
 
+        // Split BEFORE the run draws anything, and without advancing
+        // the iteration's generator — so a SimDef without `reaction`
+        // (or with nothing reading it) draws exactly as before.
+        let reacts: Vec<Option<ReactRt>> = (0..n_buffs)
+            .map(|bi| {
+                let tracked = sim_plan
+                    .reaction
+                    .as_ref()
+                    .is_some_and(|r| r.buffs.contains(&bi));
+                tracked.then(|| ReactRt {
+                    at: 0.0,
+                    seen: 0,
+                    generation: 0,
+                    rng: rng.as_ref().map(|r| r.split(REACT_STREAM_SALT ^ bi as u64)),
+                })
+            })
+            .collect();
         let mut sim = Sim {
             plan,
             sim_plan,
@@ -1667,6 +1729,7 @@ impl<'a> Sim<'a, '_> {
             ev_expected,
             expected_list,
             expected_rolls: vec![ExpectedRoll::IDLE; n_buffs],
+            reacts,
             #[cfg(test)]
             age_outs_scheduled: 0,
             #[cfg(test)]
@@ -2575,6 +2638,9 @@ impl<'a> Sim<'a, '_> {
             transaction || !snapshot || self.snapshot_total(bi) == self.buffs[bi].tick_rate,
             "a snapshot buff's total tick rate moved without a refold"
         );
+        if self.buffs[bi].instances.len() > before {
+            self.react_gain(bi, before)?;
+        }
 
         if before == 0 {
             self.buffs[bi].activated_at = now;
@@ -3488,6 +3554,81 @@ impl<'a> Sim<'a, '_> {
                 f64::from(self.in_flight.is_some_and(|(a, _)| a == ai));
             self.scratch.slots[g + 2 + n + ai] = f64::from(self.prev_gcd == Some(ai));
         }
+        // `react.<buff>`, for the tracked buffs only (no other slot of
+        // the range is ever read).
+        if let Some(re) = &sim_plan.reaction {
+            for &bi in &re.buffs {
+                self.scratch.slots[re.base + bi] = self.perceived_stacks(bi, now) as f64;
+            }
+        }
+    }
+
+    /// `react.<bi>` at `now`: the live count once no reaction is
+    /// pending, else `min(seen, live count)` — a loss is seen at once
+    /// (see [`crate::simdef::ReactionDef`]).
+    fn perceived_stacks(&self, bi: usize, now: f64) -> usize {
+        let live = self.buffs[bi].instances.len();
+        match &self.reacts[bi] {
+            Some(r) if now < r.at => r.seen.min(live),
+            _ => live,
+        }
+    }
+
+    /// A gain of tracked buff `bi` from `before` stacks: start (or
+    /// restart) its reaction and schedule the wake at its end — see
+    /// [`crate::simdef::ReactionDef`] for the rule. A no-op for an
+    /// untracked buff (no draw, no event).
+    fn react_gain(&mut self, bi: usize, before: usize) -> Result<(), PlanError> {
+        let now = self.time;
+        let Some(cfg) = &self.sim_plan.reaction else {
+            return Ok(());
+        };
+        let Some(r) = self.reacts[bi].as_mut() else {
+            return Ok(());
+        };
+        // Pending: keep the earlier perceived count, lowered by any loss
+        // since (`before` is the count this gain starts from). Not
+        // pending: the player saw exactly `before`.
+        r.seen = if now < r.at {
+            r.seen.min(before)
+        } else {
+            before
+        };
+        let delay = match r.rng.as_mut() {
+            None => cfg.mean + cfg.tail,
+            Some(rng) => {
+                let normal = if cfg.stddev > 0.0 {
+                    // Box–Muller: `1 - u` keeps the log's argument in (0, 1].
+                    let u1 = 1.0 - rng.next_f64();
+                    let u2 = rng.next_f64();
+                    let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+                    cfg.mean + cfg.stddev * z
+                } else {
+                    cfg.mean
+                };
+                let tail = if cfg.tail > 0.0 {
+                    -cfg.tail * (1.0 - rng.next_f64()).ln()
+                } else {
+                    0.0
+                };
+                normal.max(0.0) + tail
+            }
+        };
+        r.at = now + delay;
+        r.generation += 1;
+        let (at, generation) = (r.at, r.generation);
+        // A zero delay is no reaction at all: the decision every event
+        // already runs sees the gain.
+        if at > now {
+            self.schedule(
+                at,
+                Event::ReactWake {
+                    buff: bi,
+                    generation,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// Write every `objective.<name>` slot for the current instant: ONE
@@ -5414,6 +5555,9 @@ impl<'a> Sim<'a, '_> {
                     return Err(self.horizon_drain_error(&item));
                 }
             }
+            // Every event re-runs the decision, except a stale reaction
+            // wake (a restart superseded it: nothing changed here).
+            let mut decide = true;
             match item.event {
                 Event::CastComplete { action } => self.complete_cast(action)?,
                 Event::SegmentLand { action, segment } => self.land_segment(action, segment)?,
@@ -5430,6 +5574,11 @@ impl<'a> Sim<'a, '_> {
                     self.refresh_after_change()?;
                 }
                 Event::Wake => {}
+                Event::ReactWake { buff, generation } => {
+                    decide = self.reacts[buff]
+                        .as_ref()
+                        .is_some_and(|r| r.generation == generation);
+                }
                 Event::Poll => self.poll_pending = false,
                 Event::DelayedCast { action, proc } => self.free_cast(action, proc)?,
                 Event::Impact {
@@ -5443,7 +5592,7 @@ impl<'a> Sim<'a, '_> {
             }
             // No cast BEGINS at or after the horizon — only already
             // committed ones complete.
-            if !at_horizon {
+            if !at_horizon && decide {
                 self.attempt_decision()?;
                 self.schedule_poll()?;
             }
@@ -5526,6 +5675,9 @@ impl<'a> Sim<'a, '_> {
             }
             Event::BankTick { buff, .. } => {
                 format!("bank tick of buff `{}`", self.sim_plan.buffs[buff].name)
+            }
+            Event::ReactWake { buff, .. } => {
+                format!("reaction to buff `{}`", self.sim_plan.buffs[buff].name)
             }
         };
         PlanError {

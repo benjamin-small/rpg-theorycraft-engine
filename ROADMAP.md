@@ -580,6 +580,27 @@ their shape. Three groups:
   `Plan::evaluate_phase_forced`, exact only with at most one branched
   stage; `sim::compile` rejects more.
 
+## `reaction` / `react.<buff>` (Unreleased) — open debt
+- **Rule conditions only.** `react.<buff>` is a compile error outside a
+  rule's `when`/`interrupt_if`. Elsewhere (proc `chance`, a `duration`)
+  it would need the same per-instant refresh, which those fields get,
+  but resource `max`/`regen_per_sec` are folded at state changes and a
+  reaction's end is not one; opened field by field when a config needs
+  it.
+- **Gains only.** A loss is perceived at once; SimulationCraft's
+  `react` likewise. Reacting to a stack LOSS (a separate delay) is not
+  modeled.
+- **EV uses `mean + tail`**, the configured location, not the
+  clamp-corrected expectation `E[max(0, N)] + tail`; the two differ only
+  when `stddev` is a sizable fraction of `mean` (unpinned beyond the
+  `stddev`-ignoring EV pin in `tests/react.rs`).
+- **No trace record.** A reaction's start and end are not
+  `SimEvent`s; the wake shows only as the decision it causes.
+- **A superseded `BuffExpire` still decides; a superseded reaction wake
+  does not.** Pinned for the wake (`a_superseded_wake_decides_nothing`);
+  the older event keeps its behavior so existing results stay
+  byte-identical.
+
 ## Deferred out of P6 (v1 sequencing scope)
 - **Multi-target/AoE.** Packs stay approximated by target-profile stats;
   the timeline executor has no notion of more than one target.
