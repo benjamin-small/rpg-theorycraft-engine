@@ -8,6 +8,20 @@ until then, per semver's "anything goes" pre-1.0 clause).
 ## [Unreleased]
 
 ### Added
+- `Measure::Impact` (`"measure": "impact"`, per action, segment or in
+  `defaults`): a travelling cast (`travel > 0`) is measured at its
+  impact instead of its landing, as SimulationCraft computes a
+  projectile's damage. Its damage, crit and every bank deposit come
+  from the impact's world, then its hit procs roll against that crit;
+  the landing keeps `gain`, `casts`, its effects and `on_cast` procs,
+  and is traced without damage. The new `SimEventKind::ImpactLanded`
+  traces the impact's damage, hits and crit. With no travel it is
+  `cast_complete`. Pinned by `tests/measure_impact.rs` (bolt marking
+  itself at its landing: 400 vs `cast_complete` 500; crit read from the
+  mark: 800 vs 900, `on_crit` at 1.5 and 2.5 vs 2.5; a bank deposit of
+  200 vs 100; no travel and `defaults` cases). Configs without it are
+  byte-identical. A serde parse error for `measure` now lists three
+  variants.
 - `ActionDef::free_cast_procs` (`"free_cast_procs": true`, default
   `false`): a free cast of the action (`cast_action` or
   `delayed_cast`) samples its crit in Monte Carlo like a landing (its

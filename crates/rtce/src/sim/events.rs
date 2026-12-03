@@ -29,6 +29,7 @@ impl<'a> SimEvent<'a> {
             SimEventKind::CastLanded {
                 damage: Some(_), ..
             }
+            | SimEventKind::ImpactLanded { .. }
             | SimEventKind::BuffDamage { .. } => (player, opponent),
             SimEventKind::CastStarted { .. }
             | SimEventKind::SegmentStarted { .. }
@@ -88,6 +89,16 @@ pub enum SimEventKind<'a> {
         damage: Option<f64>,
         hits: Option<f64>,
         crit: Option<SimCrit>,
+    },
+    /// A travelling cast measured at its impact (`measure: "impact"`)
+    /// hit: the damage it credited, its measured hits and its sampled
+    /// crit, before its hit procs roll. Its landing was traced as a
+    /// `cast_landed` without damage, under the same cast ID.
+    ImpactLanded {
+        cast_id: u64,
+        damage: f64,
+        hits: f64,
+        crit: SimCrit,
     },
     /// A rotation rule cancelled a segmented cast after this many landings.
     CastCancelled {
