@@ -864,10 +864,19 @@ enum Event {
         deposits: u64,
     },
     /// A travelling cast of `action` measured at its impact
-    /// ([`Measure::Impact`]) hits: it is measured, credited and rolls its
-    /// hit procs now ([`Sim::measured_impact`]). `cast_id` is the landing
-    /// cast's trace id.
-    MeasuredImpact { action: usize, cast_id: Option<u64> },
+    /// ([`Measure::Impact`]) hits: its outcome, drawn at the landing
+    /// (`crit`, and the fired masks keyed by `draw` in
+    /// `Sim::impact_draws`), is priced in the world now, credited, and
+    /// its hit procs roll ([`Sim::measured_impact`]). `hits` was measured
+    /// at `measured_at`; `cast_id` is the landing cast's trace id.
+    MeasuredImpact {
+        action: usize,
+        cast_id: Option<u64>,
+        crit: CritOutcome,
+        hits: f64,
+        measured_at: f64,
+        draw: u64,
+    },
     /// Bank buff `buff` ([`crate::simdef::BuffDef::bank`]) pays its next
     /// tick now, IF it is still at `generation` (its window ending bumps
     /// it; a deposit does not — the tick clock never moves).
@@ -1333,6 +1342,16 @@ struct ImpactDeposit {
     scale: f64,
 }
 
+/// The outcome an impact-measured cast drew at its landing
+/// ([`crate::simdef::Measure::Impact`]): how many hits drew each fired
+/// mask, to be priced at its impact.
+struct ImpactDraw {
+    /// The landing's [`Event::MeasuredImpact`] `draw` id.
+    id: u64,
+    /// `(mask, hits)` for every mask some hit drew.
+    masks: Vec<(u32, f64)>,
+}
+
 /// ONE cast's world, captured whole at the action's resolved
 /// [`Measure`] instant (see [`Sim::capture_world`]) so every `Plan`
 /// evaluation in that cast's completion transaction reads the same
@@ -1563,8 +1582,12 @@ struct Sim<'a, 'sink> {
     /// ([`crate::simdef::BankDef::impact_scale`]), in landing then buff
     /// order. Empty (never allocated) unless a bank sets it.
     impact_deposits: Vec<ImpactDeposit>,
+    /// Outcomes drawn at the landing of an impact-measured cast
+    /// ([`Measure::Impact`]), waiting for its [`Event::MeasuredImpact`].
+    impact_draws: Vec<ImpactDraw>,
     /// The last id handed to a travelling landing's [`Event::Impact`]
-    /// (its `deposits` key into `impact_deposits`).
+    /// (its `deposits` key into `impact_deposits`) or
+    /// [`Event::MeasuredImpact`] (its `draw` key into `impact_draws`).
     last_impact: u64,
 
     actions: Vec<ActionRt>,
@@ -1697,6 +1720,7 @@ impl<'a> Sim<'a, '_> {
             cast_rule: None,
             pending_snapshot: None,
             impact_deposits: Vec::new(),
+            impact_draws: Vec::new(),
             last_impact: 0,
             actions: (0..n_actions)
                 .map(|_| ActionRt {
@@ -4339,13 +4363,24 @@ impl<'a> Sim<'a, '_> {
         // wait for it (MC only, like the impact itself).
         let travels = self.sim_plan.actions[action].travel > 0.0;
         // `measure: "impact"` on a travelling cast (Monte Carlo only, like
-        // travel): the damage half waits for the impact
-        // (`Sim::measured_impact`); with no travel it is cast_complete.
+        // travel): the outcome is drawn here, against this world, and
+        // priced at the impact (`Sim::measured_impact`); with no travel
+        // it is cast_complete.
         let at_impact =
             travels && self.rng.is_some() && self.part_measure(action, part) == Measure::Impact;
         let mut impact_id = None;
         if let Some(s) = &snap {
-            if let Some(d) = s.damage.as_ref().filter(|_| !at_impact) {
+            if let (true, Some(d)) = (at_impact, &s.damage) {
+                let (_, c) = self.sample_damage(action, s, d, &mut mask_hits)?;
+                crit = c;
+                self.last_impact += 1;
+                impact_id = Some(self.last_impact);
+                let masks = (0u32..).zip(mask_hits).filter(|&(_, n)| n != 0.0).collect();
+                self.impact_draws.push(ImpactDraw {
+                    id: self.last_impact,
+                    masks,
+                });
+            } else if let Some(d) = &s.damage {
                 let dmg = if self.rng.is_some() {
                     let (dmg, c) = self.sample_damage(action, s, d, &mut mask_hits)?;
                     crit = c;
@@ -4425,11 +4460,15 @@ impl<'a> Sim<'a, '_> {
             if first {
                 self.roll_procs_mc(Trigger::OnCast, always, action, None)?;
             }
-            if at_impact && measured.is_some() {
+            if let (true, Some(d)) = (at_impact, measured) {
                 let travel = self.sim_plan.actions[action].travel;
                 let impact = Event::MeasuredImpact {
                     action,
                     cast_id: self.traced_cast_id(),
+                    crit,
+                    hits: d.hits,
+                    measured_at: d.measured_at,
+                    draw: impact_id.expect("an impact-measured landing took a draw id"),
                 };
                 self.schedule(self.time + travel, impact)?;
             }
@@ -5653,41 +5692,70 @@ impl<'a> Sim<'a, '_> {
     }
 
     /// [`Event::MeasuredImpact`]: a travelling cast measured at its
-    /// impact ([`Measure::Impact`]). It is measured against the live
-    /// world now, its damage sampled and credited, its bank deposits made
-    /// from the same measurement, and its hit procs rolled against the
-    /// crit just sampled, all traced under the landing cast's id.
-    fn measured_impact(&mut self, action: usize, cast_id: Option<u64>) -> Result<(), PlanError> {
+    /// impact ([`Measure::Impact`]). The outcome its landing drew (draw
+    /// `draw`, crit `crit`) is priced against the live world now: its
+    /// damage credited, its bank deposits made from the same masks, and
+    /// its hit procs rolled against `crit`, all traced under the landing
+    /// cast's id.
+    fn measured_impact(
+        &mut self,
+        action: usize,
+        cast_id: Option<u64>,
+        crit: CritOutcome,
+        hits: f64,
+        measured_at: f64,
+        draw: u64,
+    ) -> Result<(), PlanError> {
         let outer = self.traced_cast_id();
         if let Some(trace) = &mut self.trace {
             trace.cast_id = cast_id;
         }
+        let pos = self
+            .impact_draws
+            .iter()
+            .position(|x| x.id == draw)
+            .expect("every MeasuredImpact has its draw");
+        let ImpactDraw { masks, .. } = self.impact_draws.swap_remove(pos);
         let snap = self.capture_world(action, Part::Whole, false, "at impact")?;
-        if let Some(s) = &snap {
-            if let Some(d) = &s.damage {
-                let mut mask_hits = [0.0f64; 1 << crate::plan::MAX_EVENTS];
-                let (dmg, crit) = self.sample_damage(action, s, d, &mut mask_hits)?;
-                self.total_damage += dmg;
-                self.phase_damage[self.current_phase] += dmg;
-                self.actions[action].damage += dmg;
-                self.bank_deposits(action, &s.build, &s.phase, Some(&mask_hits), d.hits, None)?;
-                if let Some(cast_id) = self.traced_cast_id() {
-                    let crit = match crit {
-                        CritOutcome::Shared(critical) => SimCrit::Shared { critical },
-                        CritOutcome::Counted { crit_hits, hits } => SimCrit::Counted {
-                            critical_hits: crit_hits,
-                            sampled_hits: hits,
-                        },
-                    };
-                    self.emit(SimEventKind::ImpactLanded {
-                        cast_id,
-                        damage: dmg,
-                        hits: d.hits,
-                        crit,
-                    });
-                }
-                self.roll_hit_procs_mc(crit, action, d)?;
+        if let Some(s) = snap.as_ref().filter(|s| s.damage.is_some()) {
+            let mut mask_hits = [0.0f64; 1 << crate::plan::MAX_EVENTS];
+            let mut dmg = 0.0;
+            for (mask, n) in masks {
+                let objs = self.plan.evaluate_phase_forced(
+                    &s.build,
+                    &s.phase,
+                    mask,
+                    &mut self.scratch.eval,
+                )?;
+                dmg += objs[self.sim_plan.damage_objective] * n;
+                mask_hits[mask as usize] += n;
             }
+            self.total_damage += dmg;
+            self.phase_damage[self.current_phase] += dmg;
+            self.actions[action].damage += dmg;
+            self.bank_deposits(action, &s.build, &s.phase, Some(&mask_hits), hits, None)?;
+            if let Some(cast_id) = self.traced_cast_id() {
+                let crit = match crit {
+                    CritOutcome::Shared(critical) => SimCrit::Shared { critical },
+                    CritOutcome::Counted { crit_hits, hits } => SimCrit::Counted {
+                        critical_hits: crit_hits,
+                        sampled_hits: hits,
+                    },
+                };
+                self.emit(SimEventKind::ImpactLanded {
+                    cast_id,
+                    damage: dmg,
+                    hits,
+                    crit,
+                });
+            }
+            let d = DamageMeasure {
+                hits,
+                crit_chance: None,
+                measured_at,
+                part: Part::Whole,
+            };
+            self.roll_hit_procs_mc(crit, action, &d)?;
         }
         if let Some(trace) = &mut self.trace {
             trace.cast_id = outer;
@@ -5903,9 +5971,14 @@ impl<'a> Sim<'a, '_> {
                     cast_id,
                     deposits,
                 } => self.impact(action, crit, hits, measured_at, cast_id, deposits)?,
-                Event::MeasuredImpact { action, cast_id } => {
-                    self.measured_impact(action, cast_id)?
-                }
+                Event::MeasuredImpact {
+                    action,
+                    cast_id,
+                    crit,
+                    hits,
+                    measured_at,
+                    draw,
+                } => self.measured_impact(action, cast_id, crit, hits, measured_at, draw)?,
                 Event::BankTick { buff, generation } => self.bank_tick(buff, generation)?,
             }
             let decide = decide || deferred;
