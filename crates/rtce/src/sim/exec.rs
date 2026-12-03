@@ -587,6 +587,15 @@ fn run_internal<'a>(
                     ),
                 });
             }
+            if let Some(a) = sim_plan.actions.iter().find(|a| a.free_cast_procs) {
+                return Err(PlanError {
+                    what: format!(
+                        "action `{}` has `free_cast_procs`, which Mode::Expected does not \
+                         model: run it in Mode::MonteCarlo",
+                        a.name
+                    ),
+                });
+            }
             if let Some(a) = sim_plan.actions.iter().find(|a| a.travel > 0.0) {
                 return Err(PlanError {
                     what: format!(
@@ -5613,14 +5622,13 @@ impl<'a> Sim<'a, '_> {
     /// (only a cast rolls procs), so it costs the reentrancy guard
     /// nothing.
     ///
-    /// Same scope in EV and MC mode alike: damage is ALWAYS
-    /// `eval_action_damage` (EV/branch-blended),
-    /// even when the firing proc itself came from a MC roll. This is a
-    /// DELIBERATE v1 scope limit, not an oversight: no fixture in this
-    /// crate yet drives a proc-triggered free cast under `Mode::MonteCarlo`,
-    /// so sampling its damage (and feeding ITS crit back into further
-    /// `on_crit` procs) is future work once a config actually needs it —
-    /// tightening this later is additive, not a breaking change.
+    /// By default the same in EV and MC mode alike: damage is
+    /// `eval_action_damage` (EV/branch-blended), even when the firing
+    /// proc itself came from a MC roll, and no proc rolls. An action with
+    /// [`crate::simdef::ActionDef::free_cast_procs`] opts in (MC only):
+    /// its damage is sampled like a landing's and, after its effects, its
+    /// hit procs roll against that outcome. Those procs never cast
+    /// (`sim::compile` refuses it), so the reentrancy guard still holds.
     fn free_cast(&mut self, action: usize, proc: usize) -> Result<(), PlanError> {
         let now = self.time;
         let parent_cast_id = self.traced_cast_id();
@@ -5636,22 +5644,47 @@ impl<'a> Sim<'a, '_> {
         // firing proc's list (an `apply_buff`, say) IS visible here, per
         // the P8b sequential rule. Pinned by
         // `a_free_cast_measures_live_ambient_not_the_outer_casts_snapshot`.
-        // No crit chance: this path rolls no procs (see this method's doc
-        // comment). A free cast begins AND completes here, measured at
+        // No crit chance: EV never rolls procs here, and MC samples
+        // instead (see this method's doc comment). A free cast begins AND completes here, measured at
         // the completion position — "at cast complete" is its instant
         // whatever either action's `measure` says.
         let snap = self.capture_world(action, Part::Whole, false, "at cast complete")?;
         let mut damage = None;
+        // `free_cast_procs` (Monte Carlo only: Expected mode refuses
+        // it): the damage is sampled like a landing's, and its outcome
+        // feeds the hit procs below.
+        let sampled = self.sim_plan.actions[action].free_cast_procs && self.rng.is_some();
+        let mut rolled: Option<(bool, f64)> = None;
         if let Some(s) = &snap {
             if let Some(d) = &s.damage {
-                let dmg = self.eval_action_damage(&s.build, &s.phase, d.hits)?;
+                let dmg = if sampled {
+                    if self.per_hit_sample_count(action, d)?.is_some() {
+                        return Err(PlanError {
+                            what: format!(
+                                "action `{}`: `free_cast_procs` draws one crit per free \
+                                 cast, but its `crit_rolls` is per_hit over {} hits at t={now}",
+                                self.sim_plan.actions[action].name, d.hits
+                            ),
+                        });
+                    }
+                    let (dmg, c, mask) =
+                        self.eval_action_damage_sampled(&s.build, &s.phase, d.hits)?;
+                    let mut mask_hits = [0.0f64; 1 << crate::plan::MAX_EVENTS];
+                    mask_hits[mask as usize] += d.hits;
+                    self.bank_deposits(action, &s.build, &s.phase, Some(&mask_hits), d.hits, None)?;
+                    rolled = Some((c, d.hits));
+                    dmg
+                } else {
+                    let dmg = self.eval_action_damage(&s.build, &s.phase, d.hits)?;
+                    if self.rng.is_some() {
+                        self.bank_deposits(action, &s.build, &s.phase, None, d.hits, None)?;
+                    }
+                    dmg
+                };
                 self.total_damage += dmg;
                 self.phase_damage[self.current_phase] += dmg;
                 self.actions[action].damage += dmg;
                 damage = Some(dmg);
-                if self.rng.is_some() {
-                    self.bank_deposits(action, &s.build, &s.phase, None, d.hits, None)?;
-                }
             }
         }
         if let Some(cast_id) = self.traced_cast_id() {
@@ -5664,11 +5697,20 @@ impl<'a> Sim<'a, '_> {
                     .as_ref()
                     .and_then(|s| s.damage.as_ref())
                     .map(|d| d.hits),
-                crit: None,
+                crit: rolled.map(|(critical, _)| SimCrit::Shared { critical }),
             });
         }
         // Under THIS free cast's own world — see the doc comment.
         self.apply_action_buffs(action, Part::Whole, snap.as_ref())?;
+        if let Some((critical, hits)) = rolled {
+            let d = DamageMeasure {
+                hits,
+                crit_chance: None,
+                measured_at: now,
+                part: Part::Whole,
+            };
+            self.roll_hit_procs_mc(CritOutcome::Shared(critical), action, &d)?;
+        }
         if let Some(trace) = &mut self.trace {
             trace.cast_id = parent_cast_id;
         }
@@ -6133,6 +6175,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -6243,6 +6286,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -6354,6 +6398,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -6410,6 +6455,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -6481,6 +6527,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -6502,6 +6549,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -6570,6 +6618,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -6686,6 +6735,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -6704,6 +6754,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -6831,6 +6882,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -6938,6 +6990,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7032,6 +7085,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -7050,6 +7104,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7193,6 +7248,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7273,6 +7329,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -7374,6 +7431,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -7392,6 +7450,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7519,6 +7578,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7595,6 +7655,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7760,6 +7821,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7886,6 +7948,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8188,6 +8251,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8300,6 +8364,7 @@ mod tests {
                         gcd: None,
                         crit_rolls: None,
                         travel: None,
+                        free_cast_procs: false,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("1".into()),
@@ -8397,6 +8462,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8415,6 +8481,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -8502,6 +8569,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8574,6 +8642,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8729,6 +8798,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8750,6 +8820,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -8889,6 +8960,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9561,6 +9633,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9674,6 +9747,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10056,6 +10130,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -10211,6 +10286,7 @@ mod tests {
                         gcd: None,
                         crit_rolls: None,
                         travel: None,
+                        free_cast_procs: false,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("0".into()),
@@ -10575,6 +10651,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -10595,6 +10672,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -11625,6 +11703,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some(cast_time.into()),
@@ -11651,6 +11730,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some(cast_time.into()),
@@ -13297,6 +13377,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -13318,6 +13399,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -16248,6 +16330,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -16463,6 +16546,7 @@ mod tests {
                         gcd: None,
                         crit_rolls: None,
                         travel: None,
+                        free_cast_procs: false,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("1".into()),
@@ -16604,6 +16688,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),

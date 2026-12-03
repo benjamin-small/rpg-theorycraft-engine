@@ -8,6 +8,17 @@ until then, per semver's "anything goes" pre-1.0 clause).
 ## [Unreleased]
 
 ### Added
+- `ActionDef::free_cast_procs` (`"free_cast_procs": true`, default
+  `false`): a free cast of the action (`cast_action` or
+  `delayed_cast`) samples its crit in Monte Carlo like a landing (its
+  damage and bank deposits by the drawn outcome) and, after its
+  effects, rolls the `on_hit`, `on_crit` and `on_non_crit` procs that
+  consider it. Such procs may not cast (compile error: no chaining); a
+  per_hit action measuring 2+ hits and `Mode::Expected` are run errors.
+  Pinned by `tests/free_cast_procs.rs` (crit 100: 2000 vs 1200 off,
+  marks at 1, 2, 3; crit 0: on_non_crit and on_hit 1000 vs 600; a
+  delayed cast rolls at its landing, 1600 vs 1000). Configs without it
+  are byte-identical (no RNG draw).
 - `SimDefaults::settle` (`"defaults": { "settle": true }`, default
   `false`): decide once per instant, after every queue event at that
   time has resolved, so the rotation never sees two coincident events

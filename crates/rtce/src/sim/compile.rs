@@ -398,6 +398,8 @@ pub struct CompiledAction {
     pub crit_rolls: ProcRolls,
     /// [`crate::simdef::ActionDef::travel`], `0.0` when absent.
     pub travel: f64,
+    /// [`crate::simdef::ActionDef::free_cast_procs`].
+    pub free_cast_procs: bool,
     /// The compiled segments, in order; empty for an unsegmented action.
     /// See [`crate::simdef::ActionDef::segments`].
     pub segments: Vec<CompiledSegment>,
@@ -1942,6 +1944,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             measure: action_measure,
             crit_rolls: a.crit_rolls.unwrap_or(simdef.defaults.proc_rolls),
             travel: a.travel.unwrap_or(0.0),
+            free_cast_procs: a.free_cast_procs,
             segments,
         });
     }
@@ -2145,6 +2148,38 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         });
     }
 
+    // `free_cast_procs`: a free cast never chains into another.
+    for a in actions
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.free_cast_procs)
+    {
+        let (ai, action) = a;
+        for p in &procs {
+            let hit = matches!(
+                p.trigger,
+                Trigger::OnHit | Trigger::OnCrit | Trigger::OnNonCrit
+            );
+            let considers = p.actions.as_ref().is_none_or(|l| l.contains(&ai));
+            let casts = p.effects.iter().any(|e| {
+                matches!(
+                    e,
+                    CompiledEffect::CastAction(_) | CompiledEffect::DelayedCast(_)
+                )
+            });
+            if hit && considers && casts {
+                return Err(PlanError {
+                    what: format!(
+                        "proc `{}` casts from a hit of `{}`, whose `free_cast_procs` \
+                         rolls hit procs on its free casts: a free cast never chains \
+                         into another",
+                        p.name, action.name
+                    ),
+                });
+            }
+        }
+    }
+
     let mut condition_expected = BTreeMap::new();
     for (i, b) in buffs.iter().enumerate() {
         if b.ev_uptime == EvUptime::Expected {
@@ -2345,6 +2380,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1.0 / base_aps".into()),
@@ -2366,6 +2402,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -3330,6 +3367,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),

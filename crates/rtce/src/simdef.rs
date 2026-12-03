@@ -1080,10 +1080,46 @@ pub struct ActionDef {
     /// - `Mode::Expected` refuses a plan with any travel (a run error):
     ///   an expected-value roll at a later instant is not modeled.
     /// - A segmented action with travel is a compile error (out of
-    ///   scope). A proc-fired free cast of this action rolls no procs, so
-    ///   travel does nothing for it.
+    ///   scope). A proc-fired free cast of this action has no impact:
+    ///   with [`ActionDef::free_cast_procs`] its hit procs roll at its own
+    ///   landing, so travel does nothing for it either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub travel: Option<f64>,
+    /// Whether a FREE cast of this action (an [`EffectDef::CastAction`] or
+    /// [`EffectDef::DelayedCast`] landing) samples its crit and rolls its
+    /// hit procs, as a rotation cast's landing does: a meteor a proc
+    /// calls whose crits feed a crit-streak buff.
+    ///
+    /// # Default
+    ///
+    /// `false`: a free cast rolls no procs and its damage is EV/branch-
+    /// blended, exactly as before this field existed (no RNG draw, so
+    /// every config without it is byte-identical).
+    ///
+    /// # Evaluation instant
+    ///
+    /// A plain bool, read at `sim::compile`. At run time, in
+    /// `Mode::MonteCarlo`, the free cast's damage is SAMPLED at its
+    /// instant like a landing's (one crit draw, the outcome's damage
+    /// credited, its bank deposits by the drawn mask), then, after its
+    /// `effects`, the `on_hit`, `on_crit` and `on_non_crit` procs that
+    /// consider this action roll against that outcome, in that order.
+    /// `on_cast` and `on_start` procs still never roll for a free cast
+    /// (it has no cast pipeline).
+    ///
+    /// # Interactions
+    ///
+    /// - No chaining: a hit-triggered proc that considers this action
+    ///   (names it, or has no `actions` filter) may not
+    ///   `cast_action` or `delayed_cast` — a compile error. A free cast
+    ///   never starts another.
+    /// - One crit draw per free cast: a `crit_rolls: per_hit` action
+    ///   whose free cast measures more than one hit is a run error (out
+    ///   of scope).
+    /// - `Mode::Expected` refuses a plan with this flag set (a run
+    ///   error): an expected-value roll from a free cast is not modeled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free_cast_procs: bool,
     /// Buffs this action applies when its cast COMPLETES — one
     /// application per entry, in list order.
     ///
@@ -1292,6 +1328,7 @@ impl ActionDef {
         "effects",
         "crit_rolls",
         "travel",
+        "free_cast_procs",
         "segments",
     ];
 }
