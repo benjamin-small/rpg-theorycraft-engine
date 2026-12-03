@@ -1,6 +1,5 @@
-//! `measure: "impact"`: a travelling cast's outcome (its crit) is drawn
-//! at its landing and priced at its impact: its damage and bank deposits
-//! are measured in the impact's world. Every pin is
+//! `measure: "impact"`: a travelling cast's damage, crit and bank
+//! deposits are measured at its impact, not at its landing. Every pin is
 //! hand-derived from the schedule in its comment, and each comes with a
 //! contrast run (`cast_complete`) that changes only the setting under
 //! test.
@@ -136,16 +135,14 @@ fn damage_is_measured_at_the_impact() {
     assert!(off.trace.iter().all(|(_, w)| !w.starts_with("impact")));
 }
 
-/// The crit is drawn at the landing (SimulationCraft rolls it at
-/// execute) and priced at the impact; the hit procs roll against it at
-/// the impact. Crit chance `100 × buff.mark`: bolt 1 is drawn unmarked
-/// (no crit) and priced marked (200), bolt 2 drawn marked (crit) and
-/// priced marked (400): 600, `seen` firing at 2.5 only. A crit drawn at
-/// the impact would give 800 and fire at 1.5 too. Contrast,
+/// The crit is sampled at the impact too, and the hit procs roll against
+/// it. Crit chance `100 × buff.mark`: measured at the impact, every bolt
+/// crits (400 + 400 = 800) and `seen` fires at 1.5 and 2.5. Contrast,
 /// `cast_complete`: bolt 1 misses at its landing (100), bolts 2 and 3
-/// crit (400 each): 900.
+/// crit (400 each): 900, `seen` firing at bolt 2's impact only (bolt 3's
+/// is past the horizon).
 #[test]
-fn the_crit_is_drawn_at_the_landing_and_priced_at_the_impact() {
+fn the_crit_is_sampled_at_the_impact() {
     let seen = |r: &Run| -> Vec<f64> {
         r.trace
             .iter()
@@ -154,8 +151,8 @@ fn the_crit_is_drawn_at_the_landing_and_priced_at_the_impact() {
             .collect()
     };
     let r = run(&bolt(IMPACT, TRAVEL, "100 * buff.mark", ""), BOLT, 3.0);
-    assert_eq!(r.total, 600.0);
-    assert_eq!(seen(&r), [2.5]);
+    assert_eq!(r.total, 800.0);
+    assert_eq!(seen(&r), [1.5, 2.5]);
     let off = run(&bolt(COMPLETE, TRAVEL, "100 * buff.mark", ""), BOLT, 3.0);
     assert_eq!(off.total, 900.0);
     assert_eq!(seen(&off), [2.5]);

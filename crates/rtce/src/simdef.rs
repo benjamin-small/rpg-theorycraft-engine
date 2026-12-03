@@ -508,21 +508,18 @@ pub enum Measure {
     /// it starts. The snapshot then rides the in-flight cast to its
     /// completion transaction, where every `Plan` evaluation reads it.
     CastStart,
-    /// Price a travelling cast ([`ActionDef::travel`]) at its IMPACT,
-    /// SimulationCraft's model of a projectile: the OUTCOME (which events
-    /// fired: its crit) is drawn at the landing, against the landing's
-    /// world, as SimulationCraft rolls the result at execute; its
-    /// AMOUNT is evaluated at the impact under that outcome, so a buff
-    /// gained or lost during the flight changes what the hit is worth
-    /// but not whether it crit. The landing keeps everything else:
-    /// `gain`, the `casts` count, `hits_per_use`, the action's own
-    /// `effects` and its `on_cast` procs. At the impact, in order: price
-    /// and credit the damage (to the phase it lands in), make the bank
-    /// deposits from the same outcome, trace
+    /// Measure at the IMPACT of a travelling cast ([`ActionDef::travel`]),
+    /// SimulationCraft's model of a projectile: its damage, its crit and
+    /// its bank deposits are all taken against the world the impact lands
+    /// in, so a buff gained or lost during the flight counts. The
+    /// landing keeps everything else: `gain`, the `casts` count, the
+    /// action's own `effects` (against a landing-time capture) and its
+    /// `on_cast` procs. At the impact, in order: measure, credit the
+    /// damage (to the phase it lands in), make the bank deposits, trace
     /// [`crate::sim::SimEventKind::ImpactLanded`], roll the hit procs
-    /// against the drawn crit. The landing is traced without damage. An
-    /// impact past the horizon never happens, so neither does its
-    /// damage.
+    /// against the crit just sampled. The landing is traced without
+    /// damage. An impact past the horizon never happens, so neither does
+    /// its damage.
     ///
     /// With no travel (or on a segment, which cannot travel) the impact
     /// IS the landing, and this is exactly [`Measure::CastComplete`].
@@ -1095,9 +1092,8 @@ pub struct ActionDef {
     ///   `effects` and its `on_cast` procs stay at the landing, and so do
     ///   its bank deposits, except into a bank with
     ///   [`BankDef::impact_scale`], whose deposit is made at the impact
-    ///   (before the hit procs roll). [`Measure::Impact`] prices the
-    ///   damage and every bank deposit at the impact as well (the crit
-    ///   is still drawn at the landing).
+    ///   (before the hit procs roll). [`Measure::Impact`] moves the
+    ///   damage, its crit and every bank deposit to the impact as well.
     /// - The impact is its own event, in the rest class under
     ///   [`EventOrder::CompletionsFirst`] (like a delayed free cast). An
     ///   impact past the horizon never happens; one exactly at it does.
