@@ -844,13 +844,15 @@ enum Event {
     /// A travelling cast of `action` ([`crate::simdef::ActionDef::travel`])
     /// hits: its hit procs roll now against `crit`, the outcome sampled at
     /// its landing, with `hits` measured at `measured_at`. `cast_id` is
-    /// the landing cast's trace id.
+    /// the landing cast's trace id. `deposits` keys the landing's bank
+    /// deposits held for this impact (`Sim::impact_deposits`).
     Impact {
         action: usize,
         crit: CritOutcome,
         hits: f64,
         measured_at: f64,
         cast_id: Option<u64>,
+        deposits: u64,
     },
     /// Bank buff `buff` ([`crate::simdef::BuffDef::bank`]) pays its next
     /// tick now, IF it is still at `generation` (its window ending bumps
@@ -1303,6 +1305,19 @@ struct ProcRt {
     fire_count: u64,
 }
 
+/// A travelling landing's bank deposit, held for its impact
+/// ([`crate::simdef::BankDef::impact_scale`]).
+struct ImpactDeposit {
+    /// The landing's [`Event::Impact`] `deposits` id.
+    id: u64,
+    /// The bank buff.
+    buff: usize,
+    /// The deposit as computed at the landing.
+    amount: f64,
+    /// `impact_scale` at the landing: finite, `> 0`.
+    scale: f64,
+}
+
 /// ONE cast's world, captured whole at the action's resolved
 /// [`Measure`] instant (see [`Sim::capture_world`]) so every `Plan`
 /// evaluation in that cast's completion transaction reads the same
@@ -1529,6 +1544,13 @@ struct Sim<'a, 'sink> {
     /// storage story — the queue's `CastComplete` entry stays `Copy` and
     /// never carries the snapshot.
     pending_snapshot: Option<WorldSnapshot>,
+    /// Bank deposits waiting for their travelling cast's impact
+    /// ([`crate::simdef::BankDef::impact_scale`]), in landing then buff
+    /// order. Empty (never allocated) unless a bank sets it.
+    impact_deposits: Vec<ImpactDeposit>,
+    /// The last id handed to a travelling landing's [`Event::Impact`]
+    /// (its `deposits` key into `impact_deposits`).
+    last_impact: u64,
 
     actions: Vec<ActionRt>,
     resources: Vec<ResourceRt>,
@@ -1659,6 +1681,8 @@ impl<'a> Sim<'a, '_> {
             segments_done: 0,
             cast_rule: None,
             pending_snapshot: None,
+            impact_deposits: Vec::new(),
+            last_impact: 0,
             actions: (0..n_actions)
                 .map(|_| ActionRt {
                     cooldown_ready_at: 0.0,
@@ -4085,6 +4109,10 @@ impl<'a> Sim<'a, '_> {
             self.gcd_ready_at = now + gcd;
             self.prev_gcd = Some(action);
         }
+        // `Trigger::OnStart`: the cast is committed; nothing else of it
+        // has happened yet, so the refresh below (and everything after
+        // it: `cast_time`, the snapshot, an instant landing) sees a fire.
+        self.roll_start_procs(action)?;
 
         self.refresh_time_varying_slots();
         // A segmented action (no `cast_time`): the cast is in flight from
@@ -4292,6 +4320,10 @@ impl<'a> Sim<'a, '_> {
         // The landing's sampled fired masks, for its bank deposits: how
         // many hits drew each mask (per_hit), or the one mask × `hits`.
         let mut mask_hits = [0.0f64; 1 << crate::plan::MAX_EVENTS];
+        // A travelling landing's impact id: its `impact_scale` deposits
+        // wait for it (MC only, like the impact itself).
+        let travels = self.sim_plan.actions[action].travel > 0.0;
+        let mut impact_id = None;
         if let Some(s) = &snap {
             if let Some(d) = &s.damage {
                 let dmg = if self.rng.is_some() {
@@ -4353,7 +4385,18 @@ impl<'a> Sim<'a, '_> {
                 self.actions[action].damage += dmg;
                 damage = Some(dmg);
                 if self.rng.is_some() {
-                    self.bank_deposits(action, &s.build, &s.phase, Some(&mask_hits), d.hits)?;
+                    if travels {
+                        self.last_impact += 1;
+                        impact_id = Some(self.last_impact);
+                    }
+                    self.bank_deposits(
+                        action,
+                        &s.build,
+                        &s.phase,
+                        Some(&mask_hits),
+                        d.hits,
+                        impact_id,
+                    )?;
                 }
             }
         }
@@ -4418,6 +4461,7 @@ impl<'a> Sim<'a, '_> {
                         hits: d.hits,
                         measured_at: d.measured_at,
                         cast_id: self.traced_cast_id(),
+                        deposits: impact_id.expect("a damaging MC landing with travel took an id"),
                     };
                     self.schedule(self.time + travel, impact)?;
                 } else {
@@ -4775,6 +4819,10 @@ impl<'a> Sim<'a, '_> {
     /// fired mask `m` (a sampled landing); `None` is a free cast, whose
     /// damage is the expected value and whose deposit is too (`hits ×`
     /// the expected objective). See [`crate::simdef::BankDef`].
+    ///
+    /// `impact` is a travelling landing's impact id: a bank with an
+    /// `impact_scale` then holds its deposit (with the scale's landing
+    /// value) for [`Sim::impact_deposit`] instead of making it now.
     fn bank_deposits(
         &mut self,
         action: usize,
@@ -4782,6 +4830,7 @@ impl<'a> Sim<'a, '_> {
         phase: &Phase,
         mask_hits: Option<&[f64; 1 << crate::plan::MAX_EVENTS]>,
         hits: f64,
+        impact: Option<u64>,
     ) -> Result<(), PlanError> {
         for bi in 0..self.sim_plan.buffs.len() {
             let Some(bank) = self.sim_plan.buffs[bi].bank else {
@@ -4810,7 +4859,77 @@ impl<'a> Sim<'a, '_> {
                     objs[bank.objective] * hits
                 }
             };
-            self.bank_deposit(bi, amount, action)?;
+            match (impact, bank.impact_scale) {
+                (Some(id), Some(si)) => {
+                    let scale = self.eval_impact_scale(si)?;
+                    if !(scale.is_finite() && scale > 0.0) {
+                        return Err(self.impact_scale_error(bi, action, scale, "landing", "> 0"));
+                    }
+                    self.impact_deposits.push(ImpactDeposit {
+                        id,
+                        buff: bi,
+                        amount,
+                        scale,
+                    });
+                }
+                _ => self.bank_deposit(bi, amount, action)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Bank `impact_scale` program `si`, against the live world now.
+    fn eval_impact_scale(&mut self, si: usize) -> Result<f64, PlanError> {
+        self.refresh_time_varying_slots();
+        let prog = &self.sim_plan.impact_scales[si];
+        if prog.reads_objectives {
+            self.fill_objective_slots(ObjectiveWorld::Plain, "at a bank impact_scale")?;
+        }
+        Ok(prog.eval(&self.scratch.slots))
+    }
+
+    /// A bank `impact_scale` value that failed its check: names the
+    /// buff, the action, the instant (`at`: landing / impact) and what
+    /// was wanted besides finiteness (`want`, may be empty).
+    fn impact_scale_error(
+        &self,
+        bi: usize,
+        action: usize,
+        value: f64,
+        at: &str,
+        want: &str,
+    ) -> PlanError {
+        PlanError {
+            what: format!(
+                "buff `{}`: bank impact_scale evaluated to {value} at the {at} of action `{}` \
+                 (t={}); it must be finite{}",
+                self.sim_plan.buffs[bi].name,
+                self.sim_plan.actions[action].name,
+                self.time,
+                if want.is_empty() {
+                    String::new()
+                } else {
+                    format!(" and {want}")
+                }
+            ),
+        }
+    }
+
+    /// At impact `id` of `action`: make every bank deposit its landing
+    /// held, `amount × impact_scale(now) / impact_scale(landing)`, in
+    /// buff order — see [`crate::simdef::BankDef::impact_scale`].
+    fn impact_deposit(&mut self, id: u64, action: usize) -> Result<(), PlanError> {
+        while let Some(pos) = self.impact_deposits.iter().position(|d| d.id == id) {
+            let d = self.impact_deposits.remove(pos);
+            let si = self.sim_plan.buffs[d.buff]
+                .bank
+                .and_then(|b| b.impact_scale)
+                .expect("only an impact_scale bank holds a deposit");
+            let scale = self.eval_impact_scale(si)?;
+            if !scale.is_finite() {
+                return Err(self.impact_scale_error(d.buff, action, scale, "impact", ""));
+            }
+            self.bank_deposit(d.buff, d.amount * scale / d.scale, action)?;
         }
         Ok(())
     }
@@ -5417,6 +5536,22 @@ impl<'a> Sim<'a, '_> {
         Ok(())
     }
 
+    /// A rotation cast's [`Trigger::OnStart`] rolls, at its start (see
+    /// [`Sim::begin_cast`]): cast-shaped like `on_cast` — every cast
+    /// qualifies (MC `Shared(true)`, EV weight `1`), one roll whatever
+    /// the hits (no measure). EV closes the roll block here, with no crit
+    /// model, exactly as a utility landing does. With no `on_start` proc
+    /// both loops skip every proc: no draw, no accumulation, no log
+    /// entry.
+    fn roll_start_procs(&mut self, action: usize) -> Result<(), PlanError> {
+        if self.rng.is_some() {
+            self.roll_procs_mc(Trigger::OnStart, CritOutcome::Shared(true), action, None)
+        } else {
+            self.roll_procs_ev(Trigger::OnStart, CritWeight::Shared(1.0), action, None)?;
+            self.log_expected_rolls(CritModel::None)
+        }
+    }
+
     /// Monte Carlo's hit-trigger rolls for one landing (or its impact):
     /// `on_hit`, then `on_crit` against `crit`, then `on_non_crit`
     /// against its complement.
@@ -5436,8 +5571,9 @@ impl<'a> Sim<'a, '_> {
         self.roll_procs_mc(Trigger::OnNonCrit, non_crit, action, Some(d))
     }
 
-    /// [`Event::Impact`]: a travelling cast's hit procs roll now, traced
-    /// under the landing cast's id.
+    /// [`Event::Impact`]: a travelling cast's held bank deposits are
+    /// made (`impact_scale`), then its hit procs roll, all traced under
+    /// the landing cast's id.
     fn impact(
         &mut self,
         action: usize,
@@ -5445,10 +5581,14 @@ impl<'a> Sim<'a, '_> {
         hits: f64,
         measured_at: f64,
         cast_id: Option<u64>,
+        deposits: u64,
     ) -> Result<(), PlanError> {
         let outer = self.traced_cast_id();
         if let Some(trace) = &mut self.trace {
             trace.cast_id = cast_id;
+        }
+        if !self.impact_deposits.is_empty() {
+            self.impact_deposit(deposits, action)?;
         }
         let d = DamageMeasure {
             hits,
@@ -5510,7 +5650,7 @@ impl<'a> Sim<'a, '_> {
                 self.actions[action].damage += dmg;
                 damage = Some(dmg);
                 if self.rng.is_some() {
-                    self.bank_deposits(action, &s.build, &s.phase, None, d.hits)?;
+                    self.bank_deposits(action, &s.build, &s.phase, None, d.hits, None)?;
                 }
             }
         }
@@ -5579,6 +5719,9 @@ impl<'a> Sim<'a, '_> {
         self.attempt_decision()?;
         self.schedule_poll()?;
         let mut horizon_events: u32 = 0;
+        // `defaults.settle`: a decision an event asked for, deferred to
+        // the last event of its instant.
+        let mut deferred = false;
         while let Some(top) = self.heap.peek() {
             if top.time.0 > self.duration {
                 break;
@@ -5633,8 +5776,22 @@ impl<'a> Sim<'a, '_> {
                     hits,
                     measured_at,
                     cast_id,
-                } => self.impact(action, crit, hits, measured_at, cast_id)?,
+                    deposits,
+                } => self.impact(action, crit, hits, measured_at, cast_id, deposits)?,
                 Event::BankTick { buff, generation } => self.bank_tick(buff, generation)?,
+            }
+            let decide = decide || deferred;
+            deferred = false;
+            if decide && self.sim_plan.settle {
+                let now = self.time;
+                if self
+                    .heap
+                    .peek()
+                    .is_some_and(|next| next.time.0 == now && next.time.0 <= self.duration)
+                {
+                    deferred = true;
+                    continue;
+                }
             }
             // No cast BEGINS at or after the horizon — only already
             // committed ones complete.

@@ -8,6 +8,37 @@ until then, per semver's "anything goes" pre-1.0 clause).
 ## [Unreleased]
 
 ### Added
+- `SimDefaults::settle` (`"defaults": { "settle": true }`, default
+  `false`): decide once per instant, after every queue event at that
+  time has resolved, so the rotation never sees two coincident events
+  half-applied (two projectiles landing together, two buffs expiring
+  together), as SimulationCraft resolves both before its next action.
+  Events a decision schedules at the same instant resolve and decide in
+  turn; the horizon instant decides nothing. Pinned by
+  `tests/settle.rs` (two 2 s buffs expiring together: a probe wanting
+  only one of them gone fires at 2 for 100 without it, never with it;
+  one wanting both gone fires at 2 either way). Configs without it are
+  byte-identical.
+- `Trigger::OnStart` (`"trigger": "on_start"`): a proc that rolls once
+  per ROTATION cast at its start — after cost, cooldown and GCD are
+  committed (and `CastStarted` traced), before `cast_time`, segment 0,
+  the `cast_start` snapshot or an instant landing — so its fire is
+  visible to that cast's own damage (SimulationCraft's Fired Up).
+  Cast-shaped like `on_cast` (EV weight 1, damage-less actions qualify,
+  `rolls` ignored); free casts roll no procs. Pinned by
+  `tests/on_start.rs` (instant zap 200 vs `on_cast` 100; mark up
+  during the cast; `cast_start` snapshot 200 vs 100; chance
+  `casts.bolt == 0` read at the start; ICD 800 vs 700; free casts
+  silent). Configs without it are byte-identical.
+- `BankDef::impact_scale` (`"impact_scale": "<expr>"`, default absent):
+  a travelling cast's deposit into that bank moves from its landing to
+  its impact, as `amount × scale(impact) / scale(landing)`, made before
+  the impact's hit procs roll; non-travelling and free casts are
+  unchanged. Fails closed on a bad expression (compile) or a landing
+  value not finite and > 0 / a non-finite impact value (run). An impact
+  past the horizon deposits nothing. Pinned by `tests/bank.rs` (5 × 2/1
+  = 10 at the impact, ticks 4/5/6, vs 5 at the landing, ticks 2/3/4).
+  `BankDef`, `CompiledBank` and `SimPlan` gain public fields.
 - `SimDefaults::reaction` (`"defaults": { "reaction": { "mean": 0.42,
   "stddev": 0.06, "tail": 0.1 } }`, default absent) and the rule symbol
   `react.<buff>`: a buff's stack count as the player perceives it —

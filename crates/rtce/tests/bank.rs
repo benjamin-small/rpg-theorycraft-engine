@@ -386,3 +386,147 @@ fn a_free_cast_deposits_its_expected_value() {
         );
     }
 }
+
+/// `lob` (1s cast, `travel` as given, 100s cooldown) deposits into
+/// `ignite` (duration 3, period 1, `impact` the bank's extra keys); `zap`
+/// (instant, damage-less, 100s cooldown) adds a stack of `m` (10s).
+fn lob(travel: &str, impact: &str) -> String {
+    format!(
+        r#"{{ "actions": {{
+                "lob": {{ "cast_time": "1", "cooldown": 100, {travel} "damage": {{ "stats": {{}} }} }},
+                "zap": {{ "cast_time": "0", "cooldown": 100,
+                          "effects": [ {{ "apply_buff": "m" }} ] }} }},
+             "buffs": {{ "ignite": {{ "duration": 3,
+                                     "bank": {{ "objective": "dep", "period": 1 {impact} }} }},
+                         "m": {{ "duration": 10 }} }},
+             "damage_objective": "hit" }}"#
+    )
+}
+
+const TRAVEL: &str = r#""travel": 2,"#;
+const SCALE: &str = r#", "impact_scale": "1 + stacks.m""#;
+/// zap once lob has landed, else lob.
+const LOB_ZAP: &str = r#"{ "rules": [ { "action": "zap", "when": "casts.lob >= 1" },
+                                       { "action": "lob" } ] }"#;
+const LOB: &str = r#"{ "rules": [ { "action": "lob" } ] }"#;
+
+/// The report and every `ignite` tick as `(time, amount)`, 20s fight.
+fn bank_ticks(simdef: &str, rotation: &str) -> (sim::SimReport, Vec<(f64, f64)>) {
+    let (plan, sp) = try_compile(simdef, rotation).unwrap();
+    let mut ticks = Vec::new();
+    let r = sim::run_with_events(
+        &plan,
+        &sp,
+        &build(0.5, 0.0),
+        &scenario(20.0),
+        mc(1, 1),
+        0,
+        |e| {
+            if let SimEventKind::BuffDamage { buff, damage, .. } = e.kind {
+                assert_eq!(buff, "ignite");
+                ticks.push((e.time, damage));
+            }
+        },
+    )
+    .unwrap();
+    (r, ticks)
+}
+
+fn assert_ticks(got: &[(f64, f64)], want: &[(f64, f64)]) {
+    assert_eq!(got.len(), want.len(), "ticks {got:?}");
+    for ((t, d), (wt, wd)) in got.iter().zip(want) {
+        assert!(
+            close(*t, *wt) && close(*d, *wd),
+            "got ({t}, {d}), want ({wt}, {wd}) in {got:?}"
+        );
+    }
+}
+
+/// lob 0→1 (hit 10, deposit 5 measured at the landing, where `stacks.m`
+/// is 0: scale 1); zap at 1 adds `m`; the impact at 3 reads scale 2 and
+/// deposits 5 × 2 / 1 = 10 THEN: the window opens at 3, ticks at 4, 5, 6
+/// of 10/3. Contrast, no `impact_scale`: the unscaled 5 lands at 1,
+/// ticks at 2, 3, 4 of 5/3. Contrast, `impact_scale` but no zap: the
+/// deposit still waits for the impact (5 at 3, ticks at 4, 5, 6 of 5/3).
+#[test]
+fn impact_scale_deposits_at_the_impact_rescaled() {
+    let (r, ticks) = bank_ticks(&lob(TRAVEL, SCALE), LOB_ZAP);
+    assert_eq!(r.actions["zap"].casts, 1);
+    assert!(close(r.buffs["ignite"].damage, 10.0));
+    let t = 10.0 / 3.0;
+    assert_ticks(&ticks, &[(4.0, t), (5.0, t), (6.0, t)]);
+
+    let (r, ticks) = bank_ticks(&lob(TRAVEL, ""), LOB_ZAP);
+    assert!(close(r.buffs["ignite"].damage, 5.0));
+    let t = 5.0 / 3.0;
+    assert_ticks(&ticks, &[(2.0, t), (3.0, t), (4.0, t)]);
+
+    let (r, ticks) = bank_ticks(&lob(TRAVEL, SCALE), LOB);
+    assert!(close(r.buffs["ignite"].damage, 5.0));
+    assert_ticks(&ticks, &[(4.0, t), (5.0, t), (6.0, t)]);
+}
+
+/// Without travel there is no impact: `impact_scale` changes nothing —
+/// the unscaled 5 at the landing (1), ticks at 2, 3, 4, exactly as with
+/// no `impact_scale`.
+#[test]
+fn impact_scale_leaves_a_non_travelling_cast_alone() {
+    let t = 5.0 / 3.0;
+    for travel in ["", r#""travel": 0,"#] {
+        for scale in [SCALE, ""] {
+            let (r, ticks) = bank_ticks(&lob(travel, scale), LOB_ZAP);
+            assert!(close(r.buffs["ignite"].damage, 5.0));
+            assert_ticks(&ticks, &[(2.0, t), (3.0, t), (4.0, t)]);
+        }
+    }
+}
+
+/// An impact past the horizon never happens, nor does its deposit: a 2s
+/// fight (impact at 3) leaves `ignite` never up. Contrast, no
+/// `impact_scale`: deposited at 1, ticks at 2 (the horizon) — 5/3.
+#[test]
+fn an_impact_past_the_horizon_deposits_nothing() {
+    let go = |simdef: &str| {
+        let (plan, sp) = try_compile(simdef, LOB_ZAP).unwrap();
+        sim::run(&plan, &sp, &build(0.5, 0.0), &scenario(2.0), mc(1, 1)).unwrap()
+    };
+    let r = go(&lob(TRAVEL, SCALE));
+    assert_eq!(r.buffs["ignite"].applications, 0);
+    assert_eq!(r.buffs["ignite"].damage, 0.0);
+    let r = go(&lob(TRAVEL, ""));
+    assert!(close(r.buffs["ignite"].damage, 5.0 / 3.0));
+}
+
+/// `impact_scale` fails closed: an expression that does not compile
+/// (naming the buff), a landing value that is not finite and > 0, and
+/// a non-finite impact value (run errors naming the buff and action).
+/// Contrast: `1 + stacks.m` runs (above).
+#[test]
+fn impact_scale_fails_closed() {
+    let e = try_compile(&lob(TRAVEL, r#", "impact_scale": "1 + nope""#), LOB_ZAP).unwrap_err();
+    assert!(
+        e.contains("ignite") && e.contains("impact_scale"),
+        "got: {e}"
+    );
+    for (scale, at) in [
+        ("0 * stacks.m", "at the landing"),
+        ("stacks.m - 1", "at the landing"),
+        ("1 / (1 - stacks.m)", "at the impact"),
+    ] {
+        let (plan, sp) = try_compile(
+            &lob(TRAVEL, &format!(r#", "impact_scale": "{scale}""#)),
+            LOB_ZAP,
+        )
+        .unwrap();
+        let e = sim::run(&plan, &sp, &build(0.5, 0.0), &scenario(20.0), mc(1, 1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("ignite")
+                && e.contains("lob")
+                && e.contains("impact_scale")
+                && e.contains(at),
+            "{scale}: {e}"
+        );
+    }
+}

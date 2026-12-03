@@ -195,7 +195,11 @@
 //!   [`crate::simdef::Measure`]).
 //! - The cast does NOT benefit from anything it applies — neither a buff
 //!   in its own `effects` list nor one a proc it triggers applies. A hit
-//!   cannot be changed by what it causes.
+//!   cannot be changed by what it causes. The one exception is BEFORE
+//!   this transaction: an `on_start` proc ([`crate::simdef::Trigger::OnStart`])
+//!   rolls when the rotation cast starts, right after its cost, cooldown
+//!   and GCD are committed, so its fire is already in the world this
+//!   landing measures (and in a `cast_start` snapshot).
 //! - A proc rolled by this cast DOES see the buffs the cast's `effects`
 //!   applied (`buff.<applied>` reads `1` in its `chance`). Intrinsic
 //!   effects of the action resolve before effects merely TRIGGERED by

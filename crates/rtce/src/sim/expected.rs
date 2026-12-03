@@ -19,7 +19,7 @@ use crate::simdef::{ProcRolls, Trigger};
 /// buff in one cast event, split by how they are gated.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct NoFire {
-    /// `on_cast` / `on_hit` procs: not crit-gated, fully folded (a
+    /// `on_cast` / `on_start` / `on_hit` procs: not crit-gated, fully folded (a
     /// `per_hit` one already raised to the hit count).
     indep: f64,
     /// `on_crit` `per_hit` procs, per roll.
@@ -48,7 +48,7 @@ impl NoFire {
         let miss = 1.0 - chance.clamp(0.0, 1.0);
         let per_hit = rolls == ProcRolls::PerHit;
         match trigger {
-            Trigger::OnCast | Trigger::OnHit => {
+            Trigger::OnCast | Trigger::OnStart | Trigger::OnHit => {
                 self.indep *= if per_hit { miss.powi(n as i32) } else { miss };
             }
             Trigger::OnCrit => {

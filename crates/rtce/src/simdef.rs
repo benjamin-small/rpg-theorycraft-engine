@@ -260,6 +260,36 @@ pub struct SimDefaults {
     ///   rule in the lock, a [`Rule::while_casting`] rule mid-cast).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaction: Option<ReactionDef>,
+    /// Decide once per INSTANT: when several queue events share a
+    /// time, the rotation decides after the last of them has resolved,
+    /// not after each. Without it a decision between two coincident
+    /// events (two projectiles landing together, two buffs expiring
+    /// together) sees the instant half-resolved: a state no actor could
+    /// observe, where SimulationCraft resolves both before its next
+    /// action.
+    ///
+    /// # Default
+    ///
+    /// `false`: every event re-runs the decision, the pre-`settle`
+    /// behavior, byte-identical for every config that does not set it.
+    ///
+    /// # Evaluation instant
+    ///
+    /// A plain bool, read at compile time. At run time, after each
+    /// event the next queued one is peeked: if it is at the same time
+    /// (and within the horizon) the decision is deferred to it; a
+    /// deferred decision is never dropped, only moved to the instant's
+    /// last event. Events a decision itself schedules at the current
+    /// instant (a zero-delay effect) are resolved, and decided after,
+    /// in turn.
+    ///
+    /// # Interactions
+    ///
+    /// - A stale reaction wake, which decides nothing alone, still
+    ///   decides when an earlier event of its instant asked to.
+    /// - The horizon instant decides nothing either way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settle: bool,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this block.
@@ -279,6 +309,7 @@ impl SimDefaults {
         "poll",
         "queue_window",
         "reaction",
+        "settle",
     ];
 
     /// `true` when serializing this block would write nothing a reader
@@ -598,8 +629,9 @@ pub enum EventOrder {
 /// The knob governs the HIT-driven triggers ([`Trigger::OnHit`],
 /// [`Trigger::OnCrit`], [`Trigger::OnNonCrit`]) — the ones whose event
 /// today approximates "the cast's hits" as a single roll. An
-/// [`Trigger::OnCast`] proc's event is the CAST itself, so it rolls once
-/// per cast (at its first landing) under either setting, whatever
+/// [`Trigger::OnCast`] (or [`Trigger::OnStart`]) proc's event is the
+/// CAST itself, so it rolls once per cast (at its first landing, or its
+/// start) under either setting, whatever
 /// `rolls` says (the [`Measure`]-on-instant-casts precedent: documented behavior, not an
 /// error — a utility cast has no hits at all, so there is nothing for
 /// `per_hit` to count there). Unchanged rules: a utility cast (no damage)
@@ -1038,7 +1070,10 @@ pub struct ActionDef {
     /// # Interactions
     ///
     /// - Moves only the HIT procs. The damage, `gain`, the action's own
-    ///   `effects` and its `on_cast` procs stay at the landing.
+    ///   `effects` and its `on_cast` procs stay at the landing, and so do
+    ///   its bank deposits, except into a bank with
+    ///   [`BankDef::impact_scale`], whose deposit is made at the impact
+    ///   (before the hit procs roll).
     /// - The impact is its own event, in the rest class under
     ///   [`EventOrder::CompletionsFirst`] (like a delayed free cast). An
     ///   impact past the horizon never happens; one exactly at it does.
@@ -2305,7 +2340,8 @@ impl Default for BuffDef {
 /// own draws. The deposit lands at that instant, after the landing's
 /// damage is credited and before its effects and proc rolls; a
 /// travelling cast ([`ActionDef::travel`]) deposits at its landing, like
-/// its damage, not at its impact.
+/// its damage, not at its impact — unless the bank sets
+/// [`BankDef::impact_scale`], which moves that deposit to the impact.
 ///
 /// A FREE cast (a proc's `cast_action` or `delayed_cast`) deals its
 /// EXPECTED damage, not a sample, and deposits the same way: `hits ×` the
@@ -2360,6 +2396,52 @@ pub struct BankDef {
     pub objective: String,
     /// Seconds between ticks. Required; a finite literal `> 0`.
     pub period: f64,
+    /// Moves a TRAVELLING cast's deposit into this bank from its landing
+    /// to its IMPACT, rescaled by how this expression changed in
+    /// between: SimulationCraft's Ignite, whose deposit is the hit's
+    /// damage as computed at the cast but whose mastery is read as the
+    /// projectile hits (`"1 + stacks.mastery_buff"`-style).
+    ///
+    /// # Default
+    ///
+    /// Absent: every deposit is made at its landing, unscaled — the
+    /// behavior before this field existed, byte-identical.
+    ///
+    /// # Evaluation instant
+    ///
+    /// An expression with a proc `chance`'s symbols and legality (buffs,
+    /// stacks, resources, `casts.*`, objectives…), compiled at
+    /// `sim::compile` (a parse or name error is a compile error naming
+    /// the buff). For a cast with `travel > 0` it is evaluated TWICE:
+    ///
+    /// 1. at the landing, in the deposit's own step (after the landing's
+    ///    damage is credited, before its effects): the deposit amount
+    ///    is computed there exactly as without this field, and the
+    ///    value `s_land` must be finite and `> 0`;
+    /// 2. at the impact ([`ActionDef::travel`] seconds later), against
+    ///    the live world: the value `s_impact` must be finite. The bank
+    ///    then receives `amount × s_impact / s_land` — at the START of
+    ///    the impact's handling, before its hit procs roll (the Ignite
+    ///    is triggered as the projectile hits, then procs). A negative
+    ///    result fails closed like any negative deposit; `0` deposits
+    ///    nothing. The window and tick rules then apply from the impact
+    ///    instant, as for any deposit made then.
+    ///
+    /// Either failed check is a run error naming the buff and action.
+    ///
+    /// # Interactions
+    ///
+    /// - Only a travelling rotation cast is affected. A cast with no
+    ///   `travel` (or `travel: 0`) and a proc-fired free cast (which
+    ///   never travels) deposit at their landing, unscaled, and the
+    ///   expression is never evaluated for them.
+    /// - An impact past the horizon never happens, so neither does its
+    ///   deposit (the amount is simply not banked); one exactly AT the
+    ///   horizon deposits.
+    /// - Per bank: other banks without it still deposit at the landing.
+    ///   Several deposits waiting for one impact are made in buff order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_scale: Option<String>,
     /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
     /// "Unknown keys").
     #[serde(flatten)]
@@ -2368,7 +2450,7 @@ pub struct BankDef {
 
 impl BankDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["objective", "period"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["objective", "period", "impact_scale"];
 }
 
 /// What event a [`ProcDef`] rolls its chance against.
@@ -2377,8 +2459,9 @@ impl BankDef {
 pub enum Trigger {
     /// Rolls once per cast, at the cast's FIRST landing (its completion,
     /// for an unsegmented action; segment 0's landing for a segmented
-    /// one, [`ActionDef::segments`]) — not at cast start, and a cast
-    /// cut off before its first landing never rolls it. Always
+    /// one, [`ActionDef::segments`]) — not at cast start (that is
+    /// [`Trigger::OnStart`]), and a cast cut off before its first
+    /// landing never rolls it. Always
     /// cast-shaped: a cast is one event whatever its hit count or
     /// segment count, so [`ProcRolls`] does not change this trigger's
     /// roll count (see [`ProcRolls`]'s scope section).
@@ -2446,6 +2529,37 @@ pub enum Trigger {
     ///   cast present no roll.
     /// - **Default:** none; the trigger must be named explicitly.
     OnNonCrit,
+    /// Rolls once per ROTATION cast, when it STARTS — before anything
+    /// else of that cast happens, so what it applies is visible to the
+    /// cast's own damage. SimulationCraft's Fired Up: granted as a Hot
+    /// Streak Pyroblast consumes Hot Streak, and already raising that
+    /// same Pyroblast's damage (an [`Trigger::OnCast`] proc applies it
+    /// only after the landing's damage).
+    ///
+    /// - **Default:** none; the trigger must be named explicitly.
+    /// - **Evaluation instant:** the cast's start, right AFTER it is
+    ///   committed — `cost` and `cooldown` (and `gcd`) evaluated in the
+    ///   pre-payment world, the cost paid, the cooldown and GCD armed,
+    ///   `CastStarted` traced — and BEFORE the cast's `cast_time` is
+    ///   evaluated, its segment 0 starts, its `cast_start` snapshot
+    ///   ([`Measure::CastStart`]) is captured, or (an instant cast) its
+    ///   landing is measured. So a fire's buffs are seen by the cast's
+    ///   `cast_time`, its `cast_start` snapshot, its instant landing's
+    ///   damage, and — for a cast with a cast time — every decision and
+    ///   expression read during the cast. `chance`, `seen` and the ICD
+    ///   gate read the live world of that instant: `casts.<action>` has
+    ///   not yet counted this cast (it counts at the first landing).
+    /// - **Interactions:** cast-shaped like `OnCast`: one roll per cast
+    ///   whatever its hits or segments ([`ProcRolls`] does not change
+    ///   it), damage-less actions qualify, EV weight `1` per cast. The
+    ///   `actions` filter and `icd` behave as for every trigger. An
+    ///   in-cast action ([`Rule::while_casting`]) and a player-cancel
+    ///   replacement are rotation casts and roll it; a proc-fired FREE
+    ///   cast (`cast_action`, `delayed_cast`) rolls no procs, so never
+    ///   this one. A cast cut off before it lands has still rolled it.
+    ///   Trace: its `ProcFired` follows the cast's `CastStarted`, under
+    ///   that cast's id.
+    OnStart,
 }
 
 /// One effect of an action completing or a proc firing. Externally tagged:

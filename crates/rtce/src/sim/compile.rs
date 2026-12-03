@@ -475,8 +475,8 @@ pub struct CompiledBuff {
 }
 
 /// One compiled [`crate::simdef::BankDef`]: the deposit objective
-/// RESOLVED to its index in the `Plan`'s objective slice, and the tick
-/// period.
+/// RESOLVED to its index in the `Plan`'s objective slice, the tick
+/// period, and where its `impact_scale` program lives.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CompiledBank {
@@ -484,6 +484,9 @@ pub struct CompiledBank {
     pub objective: usize,
     /// Seconds between ticks; finite and `> 0`.
     pub period: f64,
+    /// Index into [`SimPlan::impact_scales`] of the compiled
+    /// [`crate::simdef::BankDef::impact_scale`], if set.
+    pub impact_scale: Option<usize>,
 }
 
 /// One compiled [`crate::simdef::TickObjective`]: the objective RESOLVED
@@ -674,6 +677,8 @@ pub struct SimPlan {
     /// [`crate::simdef::SimDefaults::queue_window`], validated (finite,
     /// `> 0`).
     pub queue_window: Option<f64>,
+    /// [`crate::simdef::SimDefaults::settle`].
+    pub settle: bool,
     /// Whether any rule is [`CompiledRule::while_casting`].
     pub any_while_casting: bool,
     /// [`crate::simdef::SimDefaults::reaction`], validated, with the
@@ -702,6 +707,9 @@ pub struct SimPlan {
     /// Every [`crate::simdef::EffectDef::DelayedCast`] entry of every
     /// proc, compiled, in proc then list order.
     pub delayed_casts: Vec<CompiledDelayedCast>,
+    /// Every bank's compiled [`crate::simdef::BankDef::impact_scale`], in
+    /// buff order. Indexed by [`CompiledBank::impact_scale`].
+    pub impact_scales: Vec<SimProgram>,
     /// Condition name → index into [`SimPlan::buffs`] of the
     /// [`EvUptime::Expected`] buff that drives it. [`compile`] guarantees
     /// at most one driver per such condition.
@@ -1939,6 +1947,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
     }
 
     let mut buffs = Vec::new();
+    let mut impact_scales = Vec::new();
     for (name, b) in &simdef.buffs {
         let tick_objective = b.tick_objective.as_ref().map(|t| CompiledTick {
             objective: objective_names
@@ -1978,6 +1987,18 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             }),
         };
         let duration = compile_value(&b.duration, &syms, || format!("buff `{name}` duration"))?;
+        let impact_scale = match b.bank.as_ref().and_then(|k| k.impact_scale.as_ref()) {
+            None => None,
+            Some(src) => {
+                impact_scales.push(compile_sim(
+                    src,
+                    &syms,
+                    || format!("buff `{name}` bank impact_scale"),
+                    ObjectiveReads::Legal,
+                )?);
+                Some(impact_scales.len() - 1)
+            }
+        };
         buffs.push(CompiledBuff {
             name: name.clone(),
             duration,
@@ -1994,6 +2015,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     .position(|o| *o == k.objective)
                     .expect("bank objective validated above"),
                 period: k.period,
+                impact_scale,
             }),
         });
     }
@@ -2149,6 +2171,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         gcd_remaining_slot: syms.gcd_remaining_slot,
         poll: simdef.defaults.poll,
         queue_window: simdef.defaults.queue_window,
+        settle: simdef.defaults.settle,
         any_while_casting: rotation.rules.iter().any(|r| r.while_casting),
         objective_base: syms.objective_base,
         slot_width: syms.slot_width(),
@@ -2157,6 +2180,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         buffs,
         procs,
         delayed_casts,
+        impact_scales,
         rules,
         damage_objective,
         event_order: simdef.defaults.event_order,
