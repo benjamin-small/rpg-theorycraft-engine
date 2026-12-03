@@ -487,10 +487,10 @@ impl ReactionDef {
 ///   documented behavior, not an accident, and it is pinned
 ///   (`an_instant_cast_is_measured_at_the_completion_position_even_under_cast_start`).
 ///
-/// `#[non_exhaustive]` for [`EffectDef`]'s reason: further measurement
-/// instants are plausible (the third, [`Measure::Impact`], landed this
-/// way), so an exhaustive `match` downstream would make each a breaking
-/// change for no gain. (Contrast [`NumOrExpr`], deliberately
+/// `#[non_exhaustive]` for [`EffectDef`]'s reason: a third measurement
+/// instant (a projectile-impact delay, say) is plausible and would have
+/// to land here, so an exhaustive `match` downstream would make that a
+/// breaking change for no gain. (Contrast [`NumOrExpr`], deliberately
 /// exhaustive: "number or expression" is a closed set by construction; a
 /// measurement-instant vocabulary is not.) Variants stay freely
 /// constructible; only an exhaustive `match` needs a wildcard arm.
@@ -508,25 +508,6 @@ pub enum Measure {
     /// it starts. The snapshot then rides the in-flight cast to its
     /// completion transaction, where every `Plan` evaluation reads it.
     CastStart,
-    /// Measure at the IMPACT of a travelling cast ([`ActionDef::travel`]),
-    /// SimulationCraft's model of a projectile: its damage, its crit and
-    /// its bank deposits are all taken against the world the impact lands
-    /// in, so a buff gained or lost during the flight counts. The
-    /// landing keeps everything else: `gain`, the `casts` count, the
-    /// action's own `effects` (against a landing-time capture) and its
-    /// `on_cast` procs. At the impact, in order: measure, credit the
-    /// damage (to the phase it lands in), make the bank deposits, trace
-    /// [`crate::sim::SimEventKind::ImpactLanded`], roll the hit procs
-    /// against the crit just sampled. The landing is traced without
-    /// damage. An impact past the horizon never happens, so neither does
-    /// its damage.
-    ///
-    /// With no travel (or on a segment, which cannot travel) the impact
-    /// IS the landing, and this is exactly [`Measure::CastComplete`].
-    /// A bank's [`BankDef::impact_scale`] is not evaluated for an
-    /// impact-measured cast: its deposit is already made at the impact.
-    /// `Mode::MonteCarlo` only, like `travel` itself.
-    Impact,
 }
 
 /// The order COINCIDENT events resolve in — when two entries of the
@@ -1092,8 +1073,7 @@ pub struct ActionDef {
     ///   `effects` and its `on_cast` procs stay at the landing, and so do
     ///   its bank deposits, except into a bank with
     ///   [`BankDef::impact_scale`], whose deposit is made at the impact
-    ///   (before the hit procs roll). [`Measure::Impact`] moves the
-    ///   damage, its crit and every bank deposit to the impact as well.
+    ///   (before the hit procs roll).
     /// - The impact is its own event, in the rest class under
     ///   [`EventOrder::CompletionsFirst`] (like a delayed free cast). An
     ///   impact past the horizon never happens; one exactly at it does.
@@ -3856,7 +3836,7 @@ mod tests {
     // `trigger` already speak (an unknown KEY inside the block is the
     // sim::compile walk's job instead — see `tests/unknown_keys.rs`).
     #[test]
-    fn a_malformed_measure_value_names_the_variants() {
+    fn a_malformed_measure_value_names_the_two_variants() {
         let e = serde_json::from_str::<SimDef>(
             r#"{ "defaults": { "measure": "cast_startt" },
                  "damage_objective": "hit" }"#,
@@ -3864,7 +3844,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string()
-                .contains("expected one of `cast_complete`, `cast_start`, `impact`"),
+                .contains("expected `cast_complete` or `cast_start`"),
             "got: {e}"
         );
     }

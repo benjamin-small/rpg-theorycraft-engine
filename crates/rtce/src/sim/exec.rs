@@ -863,11 +863,6 @@ enum Event {
         cast_id: Option<u64>,
         deposits: u64,
     },
-    /// A travelling cast of `action` measured at its impact
-    /// ([`Measure::Impact`]) hits: it is measured, credited and rolls its
-    /// hit procs now ([`Sim::measured_impact`]). `cast_id` is the landing
-    /// cast's trace id.
-    MeasuredImpact { action: usize, cast_id: Option<u64> },
     /// Bank buff `buff` ([`crate::simdef::BuffDef::bank`]) pays its next
     /// tick now, IF it is still at `generation` (its window ending bumps
     /// it; a deposit does not — the tick clock never moves).
@@ -924,7 +919,6 @@ fn class_rank(event: &Event, order: EventOrder) -> u8 {
             // travelling cast's impact.
             | Event::DelayedCast { .. }
             | Event::Impact { .. }
-            | Event::MeasuredImpact { .. }
             // A bank tick pays damage like a DoT: the rest class.
             | Event::BankTick { .. }
             // A reaction's end is a wake: the rest class.
@@ -4338,18 +4332,60 @@ impl<'a> Sim<'a, '_> {
         // A travelling landing's impact id: its `impact_scale` deposits
         // wait for it (MC only, like the impact itself).
         let travels = self.sim_plan.actions[action].travel > 0.0;
-        // `measure: "impact"` on a travelling cast (Monte Carlo only, like
-        // travel): the damage half waits for the impact
-        // (`Sim::measured_impact`); with no travel it is cast_complete.
-        let at_impact =
-            travels && self.rng.is_some() && self.part_measure(action, part) == Measure::Impact;
         let mut impact_id = None;
         if let Some(s) = &snap {
-            if let Some(d) = s.damage.as_ref().filter(|_| !at_impact) {
+            if let Some(d) = &s.damage {
                 let dmg = if self.rng.is_some() {
-                    let (dmg, c) = self.sample_damage(action, s, d, &mut mask_hits)?;
-                    crit = c;
-                    dmg
+                    // The whole-count rule runs FIRST whenever per_hit
+                    // resolves (see `per_hit_sample_count`), so a
+                    // fractional count fails closed even when the
+                    // shortcut then skips the sampling.
+                    let n = self.per_hit_sample_count(action, d)?;
+                    match n {
+                        // Per-hit sampling matters only with events to
+                        // sample and 2+ hits (n = 0 with events: zero
+                        // damage, `Counted { 0, 0 }`). No events or
+                        // exactly one hit IS the per_cast path, by
+                        // construction: `obj * h` and `obj` summed n
+                        // times differ by an ulp for inexact `obj`, and
+                        // `h` may sit within HITS_WHOLE_EPSILON of 1.
+                        Some(n) => {
+                            // Each hit is its OWN sampled draw (hits = 1)
+                            // and the damage credited is the SUM. Only
+                            // counts are kept — never per-hit masks. The
+                            // draws share one world, so the plan reuses a
+                            // mask's value once evaluated (bit for bit and
+                            // draw for draw the n separate evaluations:
+                            // `Plan::evaluate_phase_sampled_repeat`).
+                            let mut sum = 0.0;
+                            let mut crit_hits = 0u64;
+                            let plan = self.plan;
+                            let objective = self.sim_plan.damage_objective;
+                            let rng = self.rng.as_mut().expect("checked rng.is_some()");
+                            plan.evaluate_phase_sampled_repeat(
+                                &s.build,
+                                &s.phase,
+                                rng,
+                                n,
+                                objective,
+                                &mut self.scratch.eval,
+                                |hit, mask| {
+                                    sum += hit * 1.0;
+                                    crit_hits += u64::from(plan.is_crit_bit_set(mask));
+                                    mask_hits[mask as usize] += 1.0;
+                                },
+                            )?;
+                            crit = CritOutcome::Counted { crit_hits, hits: n };
+                            sum
+                        }
+                        _ => {
+                            let (dmg, c, mask) =
+                                self.eval_action_damage_sampled(&s.build, &s.phase, d.hits)?;
+                            crit = CritOutcome::Shared(c);
+                            mask_hits[mask as usize] += d.hits;
+                            dmg
+                        }
+                    }
                 } else {
                     self.eval_action_damage(&s.build, &s.phase, d.hits)?
                 };
@@ -4378,8 +4414,7 @@ impl<'a> Sim<'a, '_> {
             self.mid_cast = false;
             self.in_flight = None;
         }
-        let measured = snap.as_ref().and_then(|s| s.damage.as_ref());
-        let damage_measure = measured.filter(|_| !at_impact);
+        let damage_measure = snap.as_ref().and_then(|s| s.damage.as_ref());
         if let Some(cast_id) = self.traced_cast_id() {
             let crit = damage_measure.map(|d| match d.crit_chance {
                 Some(probability) => SimCrit::Expected { probability },
@@ -4424,14 +4459,6 @@ impl<'a> Sim<'a, '_> {
             let always = CritOutcome::Shared(true);
             if first {
                 self.roll_procs_mc(Trigger::OnCast, always, action, None)?;
-            }
-            if at_impact && measured.is_some() {
-                let travel = self.sim_plan.actions[action].travel;
-                let impact = Event::MeasuredImpact {
-                    action,
-                    cast_id: self.traced_cast_id(),
-                };
-                self.schedule(self.time + travel, impact)?;
             }
             if let Some(d) = damage_measure {
                 let travel = self.sim_plan.actions[action].travel;
@@ -4515,73 +4542,6 @@ impl<'a> Sim<'a, '_> {
             }
         }
         Ok(())
-    }
-
-    /// Sample a damaging measurement's damage (Monte Carlo): one draw
-    /// for the cast, or one per hit under `crit_rolls: per_hit`. Returns
-    /// the damage and the crit outcome; `mask_hits` counts the hits each
-    /// fired mask drew, for the bank deposits.
-    fn sample_damage(
-        &mut self,
-        action: usize,
-        s: &WorldSnapshot,
-        d: &DamageMeasure,
-        mask_hits: &mut [f64; 1 << crate::plan::MAX_EVENTS],
-    ) -> Result<(f64, CritOutcome), PlanError> {
-        let crit;
-        // The whole-count rule runs FIRST whenever per_hit
-        // resolves (see `per_hit_sample_count`), so a
-        // fractional count fails closed even when the
-        // shortcut then skips the sampling.
-        let n = self.per_hit_sample_count(action, d)?;
-        let dmg = match n {
-            // Per-hit sampling matters only with events to
-            // sample and 2+ hits (n = 0 with events: zero
-            // damage, `Counted { 0, 0 }`). No events or
-            // exactly one hit IS the per_cast path, by
-            // construction: `obj * h` and `obj` summed n
-            // times differ by an ulp for inexact `obj`, and
-            // `h` may sit within HITS_WHOLE_EPSILON of 1.
-            Some(n) => {
-                // Each hit is its OWN sampled draw (hits = 1)
-                // and the damage credited is the SUM. Only
-                // counts are kept — never per-hit masks. The
-                // draws share one world, so the plan reuses a
-                // mask's value once evaluated (bit for bit and
-                // draw for draw the n separate evaluations:
-                // `Plan::evaluate_phase_sampled_repeat`).
-                let mut sum = 0.0;
-                let mut crit_hits = 0u64;
-                let plan = self.plan;
-                let objective = self.sim_plan.damage_objective;
-                let rng = self
-                    .rng
-                    .as_mut()
-                    .expect("sample_damage runs in Monte Carlo only");
-                plan.evaluate_phase_sampled_repeat(
-                    &s.build,
-                    &s.phase,
-                    rng,
-                    n,
-                    objective,
-                    &mut self.scratch.eval,
-                    |hit, mask| {
-                        sum += hit * 1.0;
-                        crit_hits += u64::from(plan.is_crit_bit_set(mask));
-                        mask_hits[mask as usize] += 1.0;
-                    },
-                )?;
-                crit = CritOutcome::Counted { crit_hits, hits: n };
-                sum
-            }
-            _ => {
-                let (dmg, c, mask) = self.eval_action_damage_sampled(&s.build, &s.phase, d.hits)?;
-                crit = CritOutcome::Shared(c);
-                mask_hits[mask as usize] += d.hits;
-                dmg
-            }
-        };
-        Ok((dmg, crit))
     }
 
     /// `part`'s compiled `damage.stats` map — the action's own for
@@ -5652,49 +5612,6 @@ impl<'a> Sim<'a, '_> {
         Ok(())
     }
 
-    /// [`Event::MeasuredImpact`]: a travelling cast measured at its
-    /// impact ([`Measure::Impact`]). It is measured against the live
-    /// world now, its damage sampled and credited, its bank deposits made
-    /// from the same measurement, and its hit procs rolled against the
-    /// crit just sampled, all traced under the landing cast's id.
-    fn measured_impact(&mut self, action: usize, cast_id: Option<u64>) -> Result<(), PlanError> {
-        let outer = self.traced_cast_id();
-        if let Some(trace) = &mut self.trace {
-            trace.cast_id = cast_id;
-        }
-        let snap = self.capture_world(action, Part::Whole, false, "at impact")?;
-        if let Some(s) = &snap {
-            if let Some(d) = &s.damage {
-                let mut mask_hits = [0.0f64; 1 << crate::plan::MAX_EVENTS];
-                let (dmg, crit) = self.sample_damage(action, s, d, &mut mask_hits)?;
-                self.total_damage += dmg;
-                self.phase_damage[self.current_phase] += dmg;
-                self.actions[action].damage += dmg;
-                self.bank_deposits(action, &s.build, &s.phase, Some(&mask_hits), d.hits, None)?;
-                if let Some(cast_id) = self.traced_cast_id() {
-                    let crit = match crit {
-                        CritOutcome::Shared(critical) => SimCrit::Shared { critical },
-                        CritOutcome::Counted { crit_hits, hits } => SimCrit::Counted {
-                            critical_hits: crit_hits,
-                            sampled_hits: hits,
-                        },
-                    };
-                    self.emit(SimEventKind::ImpactLanded {
-                        cast_id,
-                        damage: dmg,
-                        hits: d.hits,
-                        crit,
-                    });
-                }
-                self.roll_hit_procs_mc(crit, action, d)?;
-            }
-        }
-        if let Some(trace) = &mut self.trace {
-            trace.cast_id = outer;
-        }
-        Ok(())
-    }
-
     /// A proc-triggered free cast: gains + damage + the action's own
     /// [`crate::simdef::ActionDef::effects`] (P7d), and NOT cost,
     /// cooldown, or any further proc roll (which avoids reentrancy). That
@@ -5903,9 +5820,6 @@ impl<'a> Sim<'a, '_> {
                     cast_id,
                     deposits,
                 } => self.impact(action, crit, hits, measured_at, cast_id, deposits)?,
-                Event::MeasuredImpact { action, cast_id } => {
-                    self.measured_impact(action, cast_id)?
-                }
                 Event::BankTick { buff, generation } => self.bank_tick(buff, generation)?,
             }
             let decide = decide || deferred;
@@ -6001,7 +5915,7 @@ impl<'a> Sim<'a, '_> {
                 "delayed free cast of `{}` from proc `{}`",
                 self.sim_plan.actions[action].name, self.sim_plan.procs[proc].name
             ),
-            Event::Impact { action, .. } | Event::MeasuredImpact { action, .. } => {
+            Event::Impact { action, .. } => {
                 format!("impact of `{}`", self.sim_plan.actions[action].name)
             }
             Event::BankTick { buff, .. } => {
