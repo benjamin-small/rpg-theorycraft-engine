@@ -144,6 +144,7 @@ fn compile_sim(
         unknown: RefCell::new(None),
         forbidden: RefCell::new(None),
         watched: RefCell::new(None),
+        react: RefCell::new(Vec::new()),
     };
     match compile_expr(src, &probe) {
         Ok(program) => {
@@ -158,6 +159,22 @@ fn compile_sim(
                         what()
                     ),
                 });
+            }
+            let reacts = probe.react.borrow();
+            if let Some((read, _)) = reacts.first() {
+                if !syms.react_legal.get() {
+                    return Err(PlanError {
+                        what: format!(
+                            "{} reads `{read}`: `react.<buff>` is legal only in a rotation \
+                             rule's `when` or `interrupt_if` (see `defaults.reaction`)",
+                            what()
+                        ),
+                    });
+                }
+                let mut reads = syms.react_reads.borrow_mut();
+                for s in reacts.iter().filter_map(|(_, s)| *s) {
+                    reads.insert(s as usize - syms.react_base);
+                }
             }
             let reads_objectives = probe.read.get();
             let reason = match objectives {
@@ -202,6 +219,15 @@ fn compile_sim(
             })
         }
         Err(e) => {
+            if let (false, Some((read, _))) = (syms.reaction, probe.react.borrow().first()) {
+                return Err(PlanError {
+                    what: format!(
+                        "{} reads `{read}`, but `defaults.reaction` is not set: \
+                         `react.<buff>` needs a reaction-time model to perceive through",
+                        what()
+                    ),
+                });
+            }
             if let Some(name) = probe.unknown.borrow().as_deref() {
                 return Err(PlanError {
                     what: format!(
@@ -231,6 +257,8 @@ struct ObjectiveProbe<'a, 'b> {
     /// The first read of a name in [`SimSymbols::ev_removal_watch`]:
     /// (name read, the buff, how a proc removes it).
     watched: RefCell<Option<(String, String, String)>>,
+    /// Every `react.<buff>` read, in order: (name read, resolved slot).
+    react: RefCell<Vec<(String, Option<u16>)>>,
 }
 
 impl Symbols for ObjectiveProbe<'_, '_> {
@@ -247,6 +275,9 @@ impl Symbols for ObjectiveProbe<'_, '_> {
             if f.is_none() {
                 *f = Some((name.to_string(), buff.clone()));
             }
+        }
+        if name.starts_with("react.") {
+            self.react.borrow_mut().push((name.to_string(), slot));
         }
         match slot {
             Some(s) if self.inner.is_objective_slot(s as usize) => self.read.set(true),
@@ -367,6 +398,8 @@ pub struct CompiledAction {
     pub crit_rolls: ProcRolls,
     /// [`crate::simdef::ActionDef::travel`], `0.0` when absent.
     pub travel: f64,
+    /// [`crate::simdef::ActionDef::free_cast_procs`].
+    pub free_cast_procs: bool,
     /// The compiled segments, in order; empty for an unsegmented action.
     /// See [`crate::simdef::ActionDef::segments`].
     pub segments: Vec<CompiledSegment>,
@@ -444,8 +477,8 @@ pub struct CompiledBuff {
 }
 
 /// One compiled [`crate::simdef::BankDef`]: the deposit objective
-/// RESOLVED to its index in the `Plan`'s objective slice, and the tick
-/// period.
+/// RESOLVED to its index in the `Plan`'s objective slice, the tick
+/// period, and where its `impact_scale` program lives.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CompiledBank {
@@ -453,6 +486,9 @@ pub struct CompiledBank {
     pub objective: usize,
     /// Seconds between ticks; finite and `> 0`.
     pub period: f64,
+    /// Index into [`SimPlan::impact_scales`] of the compiled
+    /// [`crate::simdef::BankDef::impact_scale`], if set.
+    pub impact_scale: Option<usize>,
 }
 
 /// One compiled [`crate::simdef::TickObjective`]: the objective RESOLVED
@@ -569,6 +605,9 @@ pub struct CompiledProc {
     /// buffs this proc's `effects` apply: deduped (a buff named twice is
     /// one event), in index order. Empty for a proc applying none.
     pub expected_buffs: Vec<usize>,
+    /// [`crate::simdef::ProcDef::seen`], compiled; `None` when absent
+    /// (every gain this proc makes takes the reaction delay).
+    pub seen: Option<SimProgram>,
 }
 
 /// One compiled [`crate::simdef::Rule`]: the action index it casts and its
@@ -640,8 +679,13 @@ pub struct SimPlan {
     /// [`crate::simdef::SimDefaults::queue_window`], validated (finite,
     /// `> 0`).
     pub queue_window: Option<f64>,
+    /// [`crate::simdef::SimDefaults::settle`].
+    pub settle: bool,
     /// Whether any rule is [`CompiledRule::while_casting`].
     pub any_while_casting: bool,
+    /// [`crate::simdef::SimDefaults::reaction`], validated, with the
+    /// buffs some `react.<buff>` reads; `None` when the block is absent.
+    pub reaction: Option<CompiledReaction>,
     /// First slot of the `objective.<name>` region: one slot per Plan
     /// objective in `Plan::objective_names()` order, appended after the
     /// segment words. The executor writes the WHOLE region (one
@@ -665,6 +709,9 @@ pub struct SimPlan {
     /// Every [`crate::simdef::EffectDef::DelayedCast`] entry of every
     /// proc, compiled, in proc then list order.
     pub delayed_casts: Vec<CompiledDelayedCast>,
+    /// Every bank's compiled [`crate::simdef::BankDef::impact_scale`], in
+    /// buff order. Indexed by [`CompiledBank::impact_scale`].
+    pub impact_scales: Vec<SimProgram>,
     /// Condition name → index into [`SimPlan::buffs`] of the
     /// [`EvUptime::Expected`] buff that drives it. [`compile`] guarantees
     /// at most one driver per such condition.
@@ -683,6 +730,29 @@ pub struct SimPlan {
     pub event_order: EventOrder,
 }
 
+/// [`crate::simdef::ReactionDef`], validated (each number finite and
+/// `>= 0`, not all zero), plus where its symbols live.
+///
+/// `#[non_exhaustive]` for the same reason as [`CompiledAction`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct CompiledReaction {
+    /// The normal part's mean, seconds.
+    pub mean: f64,
+    /// The normal part's standard deviation, seconds.
+    pub stddev: f64,
+    /// The exponential part's mean, seconds.
+    pub tail: f64,
+    /// First slot of the `react.<buff>` range: buff `bi`'s perceived
+    /// count is slot `base + bi`. The range sits right after the
+    /// `prev_gcd.<action>` range and before [`SimPlan::objective_base`].
+    pub base: usize,
+    /// Indices into [`SimPlan::buffs`] of every buff some `react.<buff>`
+    /// reads, ascending — the only buffs the executor tracks (and draws
+    /// delays for).
+    pub buffs: Vec<usize>,
+}
+
 /// Compile-time symbol table over the extended sim space: the `Plan`'s own
 /// flat namespace (stats + conditions ONLY — buckets/stages stay
 /// invisible), plus `time`/`duration`/resources/`cooldown.*`/`buff.*`/
@@ -698,6 +768,18 @@ struct SimSymbols<'a> {
     cast_remaining_slot: usize,
     casting_base: usize,
     prev_gcd_base: usize,
+    /// Whether `defaults.reaction` is set: only then does `react.<buff>`
+    /// resolve (its range is empty otherwise).
+    reaction: bool,
+    /// First slot of the `react.<buff>` range (one per buff when
+    /// [`SimSymbols::reaction`], none otherwise), right before the
+    /// objective region.
+    react_base: usize,
+    /// Set by [`compile`] only while it compiles a rotation rule's `when`
+    /// or `interrupt_if`, the one place `react.<buff>` is legal.
+    react_legal: Cell<bool>,
+    /// Every buff index a legal `react.<buff>` read resolved to.
+    react_reads: RefCell<std::collections::BTreeSet<usize>>,
     objective_names: Vec<&'a str>,
     objective_base: usize,
     resource_names: Vec<&'a str>,
@@ -743,11 +825,15 @@ impl<'a> SimSymbols<'a> {
         let gcd_remaining_slot = segments_done_slot + 2;
         let casting_base = gcd_remaining_slot + 2;
         let prev_gcd_base = casting_base + action_names.len();
-        let objective_base = prev_gcd_base + action_names.len();
+        // The `react.<buff>` range exists only under `defaults.reaction`,
+        // so every config without one keeps its layout exactly.
+        let reaction = simdef.defaults.reaction.is_some();
+        let react_base = prev_gcd_base + action_names.len();
+        let objective_base = react_base + if reaction { buff_names.len() } else { 0 };
         let mut forbidden = BTreeMap::new();
         for (name, b) in &simdef.buffs {
             if b.ev_uptime == EvUptime::Expected {
-                for prefix in ["buff.", "buff_remaining.", "stacks."] {
+                for prefix in ["buff.", "buff_remaining.", "stacks.", "react."] {
                     forbidden.insert(format!("{prefix}{name}"), name.clone());
                 }
                 for c in b.conditions.keys() {
@@ -778,7 +864,7 @@ impl<'a> SimSymbols<'a> {
                         .map(|a| format!("proc `{pname}`'s free cast `{a}`"));
                 }
                 if let Some(via) = via {
-                    for prefix in ["buff.", "buff_remaining.", "stacks."] {
+                    for prefix in ["buff.", "buff_remaining.", "stacks.", "react."] {
                         ev_removal_watch
                             .entry(format!("{prefix}{bname}"))
                             .or_insert_with(|| (bname.clone(), via.clone()));
@@ -804,6 +890,10 @@ impl<'a> SimSymbols<'a> {
             cast_remaining_slot: gcd_remaining_slot + 1,
             casting_base,
             prev_gcd_base,
+            reaction,
+            react_base,
+            react_legal: Cell::new(false),
+            react_reads: RefCell::new(std::collections::BTreeSet::new()),
             objective_base,
             objective_names: plan.objective_names(),
             resource_names,
@@ -929,6 +1019,16 @@ impl Symbols for SimSymbols<'_> {
                 .position(|b| *b == rest)
                 .map(|i| (self.stacks_base + i) as u16);
         }
+        if let Some(rest) = name.strip_prefix("react.") {
+            if !self.reaction {
+                return None;
+            }
+            return self
+                .buff_names
+                .iter()
+                .position(|b| *b == rest)
+                .map(|i| (self.react_base + i) as u16);
+        }
         // Fall back to the plan's OWN flat namespace: stats + conditions
         // only. Buckets and pipeline stages are never registered here, so
         // a sim expression naming one falls through to `None` below —
@@ -961,6 +1061,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         crate::simdef::SimDefaults::KNOWN_KEYS,
         &simdef.defaults.extra,
     )?;
+    if let Some(r) = &simdef.defaults.reaction {
+        crate::config_keys::reject_unknown(
+            "`defaults.reaction`",
+            crate::simdef::ReactionDef::KNOWN_KEYS,
+            &r.extra,
+        )?;
+    }
     for (name, r) in &simdef.resources {
         crate::config_keys::reject_unknown(
             &format!("resource `{name}`"),
@@ -1093,6 +1200,25 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         if !(q.is_finite() && q > 0.0) {
             return Err(PlanError {
                 what: format!("`defaults.queue_window` must be a finite number > 0, got {q}"),
+            });
+        }
+    }
+    // `defaults.reaction`: three finite numbers >= 0, not all zero.
+    if let Some(r) = &simdef.defaults.reaction {
+        for (field, v) in [("mean", r.mean), ("stddev", r.stddev), ("tail", r.tail)] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(PlanError {
+                    what: format!(
+                        "`defaults.reaction.{field}` must be a finite number >= 0, got {v}"
+                    ),
+                });
+            }
+        }
+        if r.mean == 0.0 && r.stddev == 0.0 && r.tail == 0.0 {
+            return Err(PlanError {
+                what: "`defaults.reaction` is identically zero (`mean`, `stddev` and `tail` \
+                       all 0): that is no reaction at all — read `stacks.<buff>` instead"
+                    .into(),
             });
         }
     }
@@ -1818,11 +1944,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             measure: action_measure,
             crit_rolls: a.crit_rolls.unwrap_or(simdef.defaults.proc_rolls),
             travel: a.travel.unwrap_or(0.0),
+            free_cast_procs: a.free_cast_procs,
             segments,
         });
     }
 
     let mut buffs = Vec::new();
+    let mut impact_scales = Vec::new();
     for (name, b) in &simdef.buffs {
         let tick_objective = b.tick_objective.as_ref().map(|t| CompiledTick {
             objective: objective_names
@@ -1862,6 +1990,18 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             }),
         };
         let duration = compile_value(&b.duration, &syms, || format!("buff `{name}` duration"))?;
+        let impact_scale = match b.bank.as_ref().and_then(|k| k.impact_scale.as_ref()) {
+            None => None,
+            Some(src) => {
+                impact_scales.push(compile_sim(
+                    src,
+                    &syms,
+                    || format!("buff `{name}` bank impact_scale"),
+                    ObjectiveReads::Legal,
+                )?);
+                Some(impact_scales.len() - 1)
+            }
+        };
         buffs.push(CompiledBuff {
             name: name.clone(),
             duration,
@@ -1878,6 +2018,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     .position(|o| *o == k.objective)
                     .expect("bank objective validated above"),
                 period: k.period,
+                impact_scale,
             }),
         });
     }
@@ -1891,6 +2032,23 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             || format!("proc `{name}` chance"),
             ObjectiveReads::Legal,
         )?;
+        let seen = match &p.seen {
+            None => None,
+            Some(_) if simdef.defaults.reaction.is_none() => {
+                return Err(PlanError {
+                    what: format!(
+                        "proc `{name}` sets `seen`, but `defaults.reaction` is not set: \
+                         `seen` bypasses a reaction time, and there is none to bypass"
+                    ),
+                });
+            }
+            Some(src) => Some(compile_sim(
+                src,
+                &syms,
+                || format!("proc `{name}` seen"),
+                ObjectiveReads::Legal,
+            )?),
+        };
         // `icd` is a bare literal, not a `NumOrExpr`, so its fail-closed
         // check lands here rather than at an evaluation instant. Both
         // rejected values used to fail SILENTLY, in the worst direction:
@@ -1954,11 +2112,14 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 .map(|list| list.iter().map(|a| action_index(a)).collect()),
             rolls: p.rolls.unwrap_or(simdef.defaults.proc_rolls),
             expected_buffs,
+            seen,
         });
     }
 
     let mut rules = Vec::new();
     for rule in &rotation.rules {
+        // A rule condition is the one place `react.<buff>` is legal.
+        syms.react_legal.set(true);
         let when = match &rule.when {
             Some(w) => Some(compile_sim(
                 w,
@@ -1977,6 +2138,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             )?),
             None => None,
         };
+        syms.react_legal.set(false);
         rules.push(CompiledRule {
             action: action_index(&rule.action),
             when,
@@ -1984,6 +2146,38 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             interrupt_if,
             while_casting: rule.while_casting,
         });
+    }
+
+    // `free_cast_procs`: a free cast never chains into another.
+    for a in actions
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.free_cast_procs)
+    {
+        let (ai, action) = a;
+        for p in &procs {
+            let hit = matches!(
+                p.trigger,
+                Trigger::OnHit | Trigger::OnCrit | Trigger::OnNonCrit
+            );
+            let considers = p.actions.as_ref().is_none_or(|l| l.contains(&ai));
+            let casts = p.effects.iter().any(|e| {
+                matches!(
+                    e,
+                    CompiledEffect::CastAction(_) | CompiledEffect::DelayedCast(_)
+                )
+            });
+            if hit && considers && casts {
+                return Err(PlanError {
+                    what: format!(
+                        "proc `{}` casts from a hit of `{}`, whose `free_cast_procs` \
+                         rolls hit procs on its free casts: a free cast never chains \
+                         into another",
+                        p.name, action.name
+                    ),
+                });
+            }
+        }
     }
 
     let mut condition_expected = BTreeMap::new();
@@ -1996,7 +2190,15 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
     }
 
     let ev_inexact_removal = syms.ev_removal_hit.borrow().clone();
+    let reaction = simdef.defaults.reaction.as_ref().map(|r| CompiledReaction {
+        mean: r.mean,
+        stddev: r.stddev,
+        tail: r.tail,
+        base: syms.react_base,
+        buffs: syms.react_reads.borrow().iter().copied().collect(),
+    });
     Ok(SimPlan {
+        reaction,
         ev_inexact_removal,
         condition_expected,
         sim_base: syms.sim_base(),
@@ -2004,6 +2206,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         gcd_remaining_slot: syms.gcd_remaining_slot,
         poll: simdef.defaults.poll,
         queue_window: simdef.defaults.queue_window,
+        settle: simdef.defaults.settle,
         any_while_casting: rotation.rules.iter().any(|r| r.while_casting),
         objective_base: syms.objective_base,
         slot_width: syms.slot_width(),
@@ -2012,6 +2215,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         buffs,
         procs,
         delayed_casts,
+        impact_scales,
         rules,
         damage_objective,
         event_order: simdef.defaults.event_order,
@@ -2176,6 +2380,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1.0 / base_aps".into()),
@@ -2197,6 +2402,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -2267,6 +2473,7 @@ mod tests {
             ProcDef {
                 extra: Default::default(),
                 rolls: None,
+                seen: None,
                 trigger: Trigger::OnCrit,
                 chance: "lucky_hit_chance / 100 * 0.3".into(),
                 icd: 2.0,
@@ -3160,6 +3367,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),

@@ -38,7 +38,22 @@
 //! CONDITION prefix only on an effective-build change (via
 //! [`Plan::write_stat_condition_slots`]), the time-varying tail (`time`,
 //! resource amounts, `cooldown.*`, `buff.*`, `buff_remaining.*`,
-//! `casts.*`) right before every expression evaluation.
+//! `casts.*`, `stacks.*`, the in-cast words, and `react.*` for the
+//! buffs a rule reads it of) right before every expression evaluation.
+//!
+//! # Reaction time (`react.<buff>`)
+//!
+//! A buff some `react.<buff>` reads carries a [`ReactRt`]: every stack
+//! GAIN ([`Sim::apply_buff_for`] is the only place a count rises) starts
+//! or restarts a reaction ([`Sim::react_gain`]) and pushes an
+//! [`Event::ReactWake`] at its end; the slot reads
+//! [`Sim::perceived_stacks`]. Monte Carlo draws the delay from the buff's
+//! own split stream, EV uses `mean + tail` — the semantics are on
+//! [`crate::simdef::ReactionDef`]. A proc firing whose
+//! [`crate::simdef::ProcDef::seen`] holds ([`Sim::proc_seen`]) passes
+//! `seen` down ([`Sim::run_proc_effects`] → [`Sim::apply_buff`] →
+//! [`Sim::react_gain`]): its gains are perceived at once, drawing
+//! nothing.
 //!
 //! # Expression-valued fields and their evaluation instants (P7b)
 //!
@@ -572,6 +587,15 @@ fn run_internal<'a>(
                     ),
                 });
             }
+            if let Some(a) = sim_plan.actions.iter().find(|a| a.free_cast_procs) {
+                return Err(PlanError {
+                    what: format!(
+                        "action `{}` has `free_cast_procs`, which Mode::Expected does not \
+                         model: run it in Mode::MonteCarlo",
+                        a.name
+                    ),
+                });
+            }
             if let Some(a) = sim_plan.actions.iter().find(|a| a.travel > 0.0) {
                 return Err(PlanError {
                     what: format!(
@@ -829,18 +853,25 @@ enum Event {
     /// A travelling cast of `action` ([`crate::simdef::ActionDef::travel`])
     /// hits: its hit procs roll now against `crit`, the outcome sampled at
     /// its landing, with `hits` measured at `measured_at`. `cast_id` is
-    /// the landing cast's trace id.
+    /// the landing cast's trace id. `deposits` keys the landing's bank
+    /// deposits held for this impact (`Sim::impact_deposits`).
     Impact {
         action: usize,
         crit: CritOutcome,
         hits: f64,
         measured_at: f64,
         cast_id: Option<u64>,
+        deposits: u64,
     },
     /// Bank buff `buff` ([`crate::simdef::BuffDef::bank`]) pays its next
     /// tick now, IF it is still at `generation` (its window ending bumps
     /// it; a deposit does not — the tick clock never moves).
     BankTick { buff: usize, generation: u64 },
+    /// A reaction to a gain of `buff` ends now
+    /// ([`crate::simdef::ReactionDef`]): like [`Event::Wake`], a fresh
+    /// decision — IF the buff's reaction is still at `generation` (a
+    /// later gain restarts it and bumps it). A stale one decides nothing.
+    ReactWake { buff: usize, generation: u64 },
 }
 
 /// The ordering CLASS of `event` under `order` — the middle key of
@@ -889,7 +920,9 @@ fn class_rank(event: &Event, order: EventOrder) -> u8 {
             | Event::DelayedCast { .. }
             | Event::Impact { .. }
             // A bank tick pays damage like a DoT: the rest class.
-            | Event::BankTick { .. } => 1,
+            | Event::BankTick { .. }
+            // A reaction's end is a wake: the rest class.
+            | Event::ReactWake { .. } => 1,
         },
     }
 }
@@ -1047,6 +1080,29 @@ struct BuffInstance {
 /// Salt naming the sampled-tick side streams ([`Pcg32::split`]); buff
 /// `bi`'s stream is `split(TICK_STREAM_SALT ^ bi)`.
 const TICK_STREAM_SALT: u64 = 0x7469_636B_5F68_6974; // "tick_hit"
+
+/// Salt naming the reaction-time side streams ([`Pcg32::split`]); buff
+/// `bi`'s stream is `split(REACT_STREAM_SALT ^ bi)`.
+const REACT_STREAM_SALT: u64 = 0x7265_6163_745F_746D; // "react_tm"
+
+/// One `react.<buff>`-tracked buff's perception state
+/// ([`crate::simdef::ReactionDef`]): what the player last perceived and
+/// when the pending reaction (if any) ends.
+struct ReactRt {
+    /// When the latest reaction ends; pending iff `now < at`. `0.0`
+    /// before any gain, so nothing is pending at t0.
+    at: f64,
+    /// The perceived count while a reaction is pending: `react.<buff>`
+    /// reads `min(seen, live count)` until `at`, the live count after.
+    seen: usize,
+    /// Bumped by every gain, so the [`Event::ReactWake`] a restart
+    /// superseded recognizes itself as stale.
+    generation: u64,
+    /// Monte Carlo: this buff's own delay stream, split off the
+    /// iteration's generator before anything draws. `None` in EV, which
+    /// uses `mean + tail` and draws nothing.
+    rng: Option<Pcg32>,
+}
 
 /// A sampled tick's hit clock ([`crate::simdef::TickSample`]): how far the
 /// current interval has run, its uniforms, and the weight the live tick's
@@ -1256,6 +1312,19 @@ struct ProcRt {
     acc: f64,
     icd_ready_at: f64,
     fire_count: u64,
+}
+
+/// A travelling landing's bank deposit, held for its impact
+/// ([`crate::simdef::BankDef::impact_scale`]).
+struct ImpactDeposit {
+    /// The landing's [`Event::Impact`] `deposits` id.
+    id: u64,
+    /// The bank buff.
+    buff: usize,
+    /// The deposit as computed at the landing.
+    amount: f64,
+    /// `impact_scale` at the landing: finite, `> 0`.
+    scale: f64,
 }
 
 /// ONE cast's world, captured whole at the action's resolved
@@ -1484,6 +1553,13 @@ struct Sim<'a, 'sink> {
     /// storage story — the queue's `CastComplete` entry stays `Copy` and
     /// never carries the snapshot.
     pending_snapshot: Option<WorldSnapshot>,
+    /// Bank deposits waiting for their travelling cast's impact
+    /// ([`crate::simdef::BankDef::impact_scale`]), in landing then buff
+    /// order. Empty (never allocated) unless a bank sets it.
+    impact_deposits: Vec<ImpactDeposit>,
+    /// The last id handed to a travelling landing's [`Event::Impact`]
+    /// (its `deposits` key into `impact_deposits`).
+    last_impact: u64,
 
     actions: Vec<ActionRt>,
     resources: Vec<ResourceRt>,
@@ -1527,6 +1603,10 @@ struct Sim<'a, 'sink> {
     expected_list: Vec<usize>,
     /// Per-buff scratch for the EV roll block — see [`ExpectedRoll`].
     expected_rolls: Vec<ExpectedRoll>,
+    /// Per buff: `Some` exactly for the buffs some `react.<buff>` reads
+    /// ([`super::CompiledReaction::buffs`]); `None` for every other buff,
+    /// and for all of them without `defaults.reaction`.
+    reacts: Vec<Option<ReactRt>>,
 
     /// Test-only bookkeeping: live age-outs pushed / handled.
     #[cfg(test)]
@@ -1573,6 +1653,23 @@ impl<'a> Sim<'a, '_> {
             .collect();
         let expected_list: Vec<usize> = (0..n_buffs).filter(|&bi| ev_expected[bi]).collect();
 
+        // Split BEFORE the run draws anything, and without advancing
+        // the iteration's generator — so a SimDef without `reaction`
+        // (or with nothing reading it) draws exactly as before.
+        let reacts: Vec<Option<ReactRt>> = (0..n_buffs)
+            .map(|bi| {
+                let tracked = sim_plan
+                    .reaction
+                    .as_ref()
+                    .is_some_and(|r| r.buffs.contains(&bi));
+                tracked.then(|| ReactRt {
+                    at: 0.0,
+                    seen: 0,
+                    generation: 0,
+                    rng: rng.as_ref().map(|r| r.split(REACT_STREAM_SALT ^ bi as u64)),
+                })
+            })
+            .collect();
         let mut sim = Sim {
             plan,
             sim_plan,
@@ -1593,6 +1690,8 @@ impl<'a> Sim<'a, '_> {
             segments_done: 0,
             cast_rule: None,
             pending_snapshot: None,
+            impact_deposits: Vec::new(),
+            last_impact: 0,
             actions: (0..n_actions)
                 .map(|_| ActionRt {
                     cooldown_ready_at: 0.0,
@@ -1667,6 +1766,7 @@ impl<'a> Sim<'a, '_> {
             ev_expected,
             expected_list,
             expected_rolls: vec![ExpectedRoll::IDLE; n_buffs],
+            reacts,
             #[cfg(test)]
             age_outs_scheduled: 0,
             #[cfg(test)]
@@ -2369,9 +2469,18 @@ impl<'a> Sim<'a, '_> {
     /// deliberately does NOT reach `duration`, which reads sim STATE
     /// through the slot array rather than a build, and is therefore live
     /// and sequential on both paths — the P8c scope boundary.
-    fn apply_buff(&mut self, bi: usize, world: Option<&WorldSnapshot>) -> Result<(), PlanError> {
+    ///
+    /// `seen`: a proc firing whose [`crate::simdef::ProcDef::seen`]
+    /// held applies it ([`Sim::run_proc_effects`]); read only by
+    /// [`Sim::react_gain`].
+    fn apply_buff(
+        &mut self,
+        bi: usize,
+        world: Option<&WorldSnapshot>,
+        seen: bool,
+    ) -> Result<(), PlanError> {
         let duration = self.eval_buff_duration(bi)?;
-        self.apply_buff_for(bi, world, duration)
+        self.apply_buff_for(bi, world, duration, seen)
     }
 
     /// [`Sim::apply_buff`] with the window's `duration` already
@@ -2383,6 +2492,7 @@ impl<'a> Sim<'a, '_> {
         bi: usize,
         world: Option<&WorldSnapshot>,
         duration: f64,
+        seen: bool,
     ) -> Result<(), PlanError> {
         let now = self.time;
         if self.ev_expected[bi] {
@@ -2575,6 +2685,9 @@ impl<'a> Sim<'a, '_> {
             transaction || !snapshot || self.snapshot_total(bi) == self.buffs[bi].tick_rate,
             "a snapshot buff's total tick rate moved without a refold"
         );
+        if self.buffs[bi].instances.len() > before {
+            self.react_gain(bi, before, seen)?;
+        }
 
         if before == 0 {
             self.buffs[bi].activated_at = now;
@@ -2652,7 +2765,7 @@ impl<'a> Sim<'a, '_> {
             b.bank_anchor = now;
             b.bank_next = 1;
             b.bank_last = last;
-            self.apply_buff_for(bi, None, last as f64 * period)?;
+            self.apply_buff_for(bi, None, last as f64 * period, false)?;
             let generation = self.buffs[bi].generation;
             self.schedule(
                 now + period,
@@ -2961,7 +3074,7 @@ impl<'a> Sim<'a, '_> {
         );
         for effect in effects {
             match *effect {
-                CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, Some(world))?,
+                CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, Some(world), false)?,
                 CompiledEffect::RemoveBuff(bi) => self.remove_buff(bi)?,
                 CompiledEffect::RemoveStack(bi) => self.remove_stack(bi)?,
                 // `sim::compile` rejects a `cast_action` effect on an
@@ -3488,6 +3601,89 @@ impl<'a> Sim<'a, '_> {
                 f64::from(self.in_flight.is_some_and(|(a, _)| a == ai));
             self.scratch.slots[g + 2 + n + ai] = f64::from(self.prev_gcd == Some(ai));
         }
+        // `react.<buff>`, for the tracked buffs only (no other slot of
+        // the range is ever read).
+        if let Some(re) = &sim_plan.reaction {
+            for &bi in &re.buffs {
+                self.scratch.slots[re.base + bi] = self.perceived_stacks(bi, now) as f64;
+            }
+        }
+    }
+
+    /// `react.<bi>` at `now`: the live count once no reaction is
+    /// pending, else `min(seen, live count)` — a loss is seen at once
+    /// (see [`crate::simdef::ReactionDef`]).
+    fn perceived_stacks(&self, bi: usize, now: f64) -> usize {
+        let live = self.buffs[bi].instances.len();
+        match &self.reacts[bi] {
+            Some(r) if now < r.at => r.seen.min(live),
+            _ => live,
+        }
+    }
+
+    /// A gain of tracked buff `bi` from `before` stacks: start (or
+    /// restart) its reaction and schedule the wake at its end — see
+    /// [`crate::simdef::ReactionDef`] for the rule. A no-op for an
+    /// untracked buff (no draw, no event). A `seen` gain (a proc's
+    /// [`crate::simdef::ProcDef::seen`] held) is perceived at once: any
+    /// pending reaction ends (its wake goes stale), and nothing is drawn
+    /// or scheduled.
+    fn react_gain(&mut self, bi: usize, before: usize, seen: bool) -> Result<(), PlanError> {
+        let now = self.time;
+        let Some(cfg) = &self.sim_plan.reaction else {
+            return Ok(());
+        };
+        let Some(r) = self.reacts[bi].as_mut() else {
+            return Ok(());
+        };
+        if seen {
+            r.at = now;
+            r.generation += 1;
+            return Ok(());
+        }
+        // Pending: keep the earlier perceived count, lowered by any loss
+        // since (`before` is the count this gain starts from). Not
+        // pending: the player saw exactly `before`.
+        r.seen = if now < r.at {
+            r.seen.min(before)
+        } else {
+            before
+        };
+        let delay = match r.rng.as_mut() {
+            None => cfg.mean + cfg.tail,
+            Some(rng) => {
+                let normal = if cfg.stddev > 0.0 {
+                    // Box–Muller: `1 - u` keeps the log's argument in (0, 1].
+                    let u1 = 1.0 - rng.next_f64();
+                    let u2 = rng.next_f64();
+                    let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+                    cfg.mean + cfg.stddev * z
+                } else {
+                    cfg.mean
+                };
+                let tail = if cfg.tail > 0.0 {
+                    -cfg.tail * (1.0 - rng.next_f64()).ln()
+                } else {
+                    0.0
+                };
+                normal.max(0.0) + tail
+            }
+        };
+        r.at = now + delay;
+        r.generation += 1;
+        let (at, generation) = (r.at, r.generation);
+        // A zero delay is no reaction at all: the decision every event
+        // already runs sees the gain.
+        if at > now {
+            self.schedule(
+                at,
+                Event::ReactWake {
+                    buff: bi,
+                    generation,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// Write every `objective.<name>` slot for the current instant: ONE
@@ -3922,6 +4118,10 @@ impl<'a> Sim<'a, '_> {
             self.gcd_ready_at = now + gcd;
             self.prev_gcd = Some(action);
         }
+        // `Trigger::OnStart`: the cast is committed; nothing else of it
+        // has happened yet, so the refresh below (and everything after
+        // it: `cast_time`, the snapshot, an instant landing) sees a fire.
+        self.roll_start_procs(action)?;
 
         self.refresh_time_varying_slots();
         // A segmented action (no `cast_time`): the cast is in flight from
@@ -4129,6 +4329,10 @@ impl<'a> Sim<'a, '_> {
         // The landing's sampled fired masks, for its bank deposits: how
         // many hits drew each mask (per_hit), or the one mask × `hits`.
         let mut mask_hits = [0.0f64; 1 << crate::plan::MAX_EVENTS];
+        // A travelling landing's impact id: its `impact_scale` deposits
+        // wait for it (MC only, like the impact itself).
+        let travels = self.sim_plan.actions[action].travel > 0.0;
+        let mut impact_id = None;
         if let Some(s) = &snap {
             if let Some(d) = &s.damage {
                 let dmg = if self.rng.is_some() {
@@ -4190,7 +4394,18 @@ impl<'a> Sim<'a, '_> {
                 self.actions[action].damage += dmg;
                 damage = Some(dmg);
                 if self.rng.is_some() {
-                    self.bank_deposits(action, &s.build, &s.phase, Some(&mask_hits), d.hits)?;
+                    if travels {
+                        self.last_impact += 1;
+                        impact_id = Some(self.last_impact);
+                    }
+                    self.bank_deposits(
+                        action,
+                        &s.build,
+                        &s.phase,
+                        Some(&mask_hits),
+                        d.hits,
+                        impact_id,
+                    )?;
                 }
             }
         }
@@ -4255,6 +4470,7 @@ impl<'a> Sim<'a, '_> {
                         hits: d.hits,
                         measured_at: d.measured_at,
                         cast_id: self.traced_cast_id(),
+                        deposits: impact_id.expect("a damaging MC landing with travel took an id"),
                     };
                     self.schedule(self.time + travel, impact)?;
                 } else {
@@ -4612,6 +4828,10 @@ impl<'a> Sim<'a, '_> {
     /// fired mask `m` (a sampled landing); `None` is a free cast, whose
     /// damage is the expected value and whose deposit is too (`hits ×`
     /// the expected objective). See [`crate::simdef::BankDef`].
+    ///
+    /// `impact` is a travelling landing's impact id: a bank with an
+    /// `impact_scale` then holds its deposit (with the scale's landing
+    /// value) for [`Sim::impact_deposit`] instead of making it now.
     fn bank_deposits(
         &mut self,
         action: usize,
@@ -4619,6 +4839,7 @@ impl<'a> Sim<'a, '_> {
         phase: &Phase,
         mask_hits: Option<&[f64; 1 << crate::plan::MAX_EVENTS]>,
         hits: f64,
+        impact: Option<u64>,
     ) -> Result<(), PlanError> {
         for bi in 0..self.sim_plan.buffs.len() {
             let Some(bank) = self.sim_plan.buffs[bi].bank else {
@@ -4647,7 +4868,77 @@ impl<'a> Sim<'a, '_> {
                     objs[bank.objective] * hits
                 }
             };
-            self.bank_deposit(bi, amount, action)?;
+            match (impact, bank.impact_scale) {
+                (Some(id), Some(si)) => {
+                    let scale = self.eval_impact_scale(si)?;
+                    if !(scale.is_finite() && scale > 0.0) {
+                        return Err(self.impact_scale_error(bi, action, scale, "landing", "> 0"));
+                    }
+                    self.impact_deposits.push(ImpactDeposit {
+                        id,
+                        buff: bi,
+                        amount,
+                        scale,
+                    });
+                }
+                _ => self.bank_deposit(bi, amount, action)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Bank `impact_scale` program `si`, against the live world now.
+    fn eval_impact_scale(&mut self, si: usize) -> Result<f64, PlanError> {
+        self.refresh_time_varying_slots();
+        let prog = &self.sim_plan.impact_scales[si];
+        if prog.reads_objectives {
+            self.fill_objective_slots(ObjectiveWorld::Plain, "at a bank impact_scale")?;
+        }
+        Ok(prog.eval(&self.scratch.slots))
+    }
+
+    /// A bank `impact_scale` value that failed its check: names the
+    /// buff, the action, the instant (`at`: landing / impact) and what
+    /// was wanted besides finiteness (`want`, may be empty).
+    fn impact_scale_error(
+        &self,
+        bi: usize,
+        action: usize,
+        value: f64,
+        at: &str,
+        want: &str,
+    ) -> PlanError {
+        PlanError {
+            what: format!(
+                "buff `{}`: bank impact_scale evaluated to {value} at the {at} of action `{}` \
+                 (t={}); it must be finite{}",
+                self.sim_plan.buffs[bi].name,
+                self.sim_plan.actions[action].name,
+                self.time,
+                if want.is_empty() {
+                    String::new()
+                } else {
+                    format!(" and {want}")
+                }
+            ),
+        }
+    }
+
+    /// At impact `id` of `action`: make every bank deposit its landing
+    /// held, `amount × impact_scale(now) / impact_scale(landing)`, in
+    /// buff order — see [`crate::simdef::BankDef::impact_scale`].
+    fn impact_deposit(&mut self, id: u64, action: usize) -> Result<(), PlanError> {
+        while let Some(pos) = self.impact_deposits.iter().position(|d| d.id == id) {
+            let d = self.impact_deposits.remove(pos);
+            let si = self.sim_plan.buffs[d.buff]
+                .bank
+                .and_then(|b| b.impact_scale)
+                .expect("only an impact_scale bank holds a deposit");
+            let scale = self.eval_impact_scale(si)?;
+            if !scale.is_finite() {
+                return Err(self.impact_scale_error(d.buff, action, scale, "impact", ""));
+            }
+            self.bank_deposit(d.buff, d.amount * scale / d.scale, action)?;
         }
         Ok(())
     }
@@ -5140,7 +5431,8 @@ impl<'a> Sim<'a, '_> {
                 if roll < chance {
                     self.procs[pi].fire_count += 1;
                     self.procs[pi].icd_ready_at = now + self.sim_plan.procs[pi].icd;
-                    self.run_proc_effects(pi)?;
+                    let seen = self.proc_seen(pi)?;
+                    self.run_proc_effects(pi, seen)?;
                 }
             }
         }
@@ -5174,7 +5466,25 @@ impl<'a> Sim<'a, '_> {
         self.procs[pi].acc -= 1.0;
         self.procs[pi].fire_count += 1;
         self.procs[pi].icd_ready_at = now + self.sim_plan.procs[pi].icd;
-        self.run_proc_effects(pi)
+        let seen = self.proc_seen(pi)?;
+        self.run_proc_effects(pi, seen)
+    }
+
+    /// Proc `pi`'s [`crate::simdef::ProcDef::seen`] at this firing:
+    /// `false` when absent, else the expression against the live state
+    /// of the firing instant (the time-varying tail refreshed first,
+    /// like the `chance` before it; a travelling cast's impact is that
+    /// instant), truthy when nonzero — a rule `when`'s convention.
+    /// Evaluated BEFORE the firing's effects run, so it never sees them.
+    fn proc_seen(&mut self, pi: usize) -> Result<bool, PlanError> {
+        let Some(seen) = &self.sim_plan.procs[pi].seen else {
+            return Ok(false);
+        };
+        self.refresh_time_varying_slots();
+        if seen.reads_objectives {
+            self.fill_objective_slots(ObjectiveWorld::Plain, "at a proc's `seen`")?;
+        }
+        Ok(seen.eval(&self.scratch.slots) != 0.0)
     }
 
     /// Execute proc `pi`'s compiled effects, in LIST order — the shared
@@ -5188,7 +5498,12 @@ impl<'a> Sim<'a, '_> {
     /// next entry runs — so a later entry's `duration` expression reads
     /// all of it (the 0.2/0.1 order pin in `mod effects_list`). A repeated
     /// entry applies that many times (the P7d list precedent).
-    fn run_proc_effects(&mut self, pi: usize) -> Result<(), PlanError> {
+    ///
+    /// `seen`: this firing's [`crate::simdef::ProcDef::seen`] held
+    /// ([`Sim::proc_seen`]); it reaches only this list's OWN
+    /// `apply_buff` entries — a `cast_action` free cast's effects are an
+    /// action's, out of its scope.
+    fn run_proc_effects(&mut self, pi: usize, seen: bool) -> Result<(), PlanError> {
         // `sim_plan` is a `&'a` field — reading it out decouples the
         // iteration from `self`'s own borrow (see `Sim`'s docs).
         let sim_plan = self.sim_plan;
@@ -5211,7 +5526,7 @@ impl<'a> Sim<'a, '_> {
                 // cast event (see `Sim::land`). The proc's OTHER effects
                 // still fire here, discretely.
                 CompiledEffect::ApplyBuff(bi) if self.ev_expected[bi] => {}
-                CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, None)?,
+                CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, None, seen)?,
                 CompiledEffect::CastAction(ai) => self.free_cast(ai, pi)?,
                 CompiledEffect::RemoveBuff(bi) => self.remove_buff(bi)?,
                 CompiledEffect::RemoveStack(bi) => self.remove_stack(bi)?,
@@ -5228,6 +5543,22 @@ impl<'a> Sim<'a, '_> {
             }
         }
         Ok(())
+    }
+
+    /// A rotation cast's [`Trigger::OnStart`] rolls, at its start (see
+    /// [`Sim::begin_cast`]): cast-shaped like `on_cast` — every cast
+    /// qualifies (MC `Shared(true)`, EV weight `1`), one roll whatever
+    /// the hits (no measure). EV closes the roll block here, with no crit
+    /// model, exactly as a utility landing does. With no `on_start` proc
+    /// both loops skip every proc: no draw, no accumulation, no log
+    /// entry.
+    fn roll_start_procs(&mut self, action: usize) -> Result<(), PlanError> {
+        if self.rng.is_some() {
+            self.roll_procs_mc(Trigger::OnStart, CritOutcome::Shared(true), action, None)
+        } else {
+            self.roll_procs_ev(Trigger::OnStart, CritWeight::Shared(1.0), action, None)?;
+            self.log_expected_rolls(CritModel::None)
+        }
     }
 
     /// Monte Carlo's hit-trigger rolls for one landing (or its impact):
@@ -5249,8 +5580,9 @@ impl<'a> Sim<'a, '_> {
         self.roll_procs_mc(Trigger::OnNonCrit, non_crit, action, Some(d))
     }
 
-    /// [`Event::Impact`]: a travelling cast's hit procs roll now, traced
-    /// under the landing cast's id.
+    /// [`Event::Impact`]: a travelling cast's held bank deposits are
+    /// made (`impact_scale`), then its hit procs roll, all traced under
+    /// the landing cast's id.
     fn impact(
         &mut self,
         action: usize,
@@ -5258,10 +5590,14 @@ impl<'a> Sim<'a, '_> {
         hits: f64,
         measured_at: f64,
         cast_id: Option<u64>,
+        deposits: u64,
     ) -> Result<(), PlanError> {
         let outer = self.traced_cast_id();
         if let Some(trace) = &mut self.trace {
             trace.cast_id = cast_id;
+        }
+        if !self.impact_deposits.is_empty() {
+            self.impact_deposit(deposits, action)?;
         }
         let d = DamageMeasure {
             hits,
@@ -5286,14 +5622,13 @@ impl<'a> Sim<'a, '_> {
     /// (only a cast rolls procs), so it costs the reentrancy guard
     /// nothing.
     ///
-    /// Same scope in EV and MC mode alike: damage is ALWAYS
-    /// `eval_action_damage` (EV/branch-blended),
-    /// even when the firing proc itself came from a MC roll. This is a
-    /// DELIBERATE v1 scope limit, not an oversight: no fixture in this
-    /// crate yet drives a proc-triggered free cast under `Mode::MonteCarlo`,
-    /// so sampling its damage (and feeding ITS crit back into further
-    /// `on_crit` procs) is future work once a config actually needs it —
-    /// tightening this later is additive, not a breaking change.
+    /// By default the same in EV and MC mode alike: damage is
+    /// `eval_action_damage` (EV/branch-blended), even when the firing
+    /// proc itself came from a MC roll, and no proc rolls. An action with
+    /// [`crate::simdef::ActionDef::free_cast_procs`] opts in (MC only):
+    /// its damage is sampled like a landing's and, after its effects, its
+    /// hit procs roll against that outcome. Those procs never cast
+    /// (`sim::compile` refuses it), so the reentrancy guard still holds.
     fn free_cast(&mut self, action: usize, proc: usize) -> Result<(), PlanError> {
         let now = self.time;
         let parent_cast_id = self.traced_cast_id();
@@ -5309,22 +5644,47 @@ impl<'a> Sim<'a, '_> {
         // firing proc's list (an `apply_buff`, say) IS visible here, per
         // the P8b sequential rule. Pinned by
         // `a_free_cast_measures_live_ambient_not_the_outer_casts_snapshot`.
-        // No crit chance: this path rolls no procs (see this method's doc
-        // comment). A free cast begins AND completes here, measured at
+        // No crit chance: EV never rolls procs here, and MC samples
+        // instead (see this method's doc comment). A free cast begins AND completes here, measured at
         // the completion position — "at cast complete" is its instant
         // whatever either action's `measure` says.
         let snap = self.capture_world(action, Part::Whole, false, "at cast complete")?;
         let mut damage = None;
+        // `free_cast_procs` (Monte Carlo only: Expected mode refuses
+        // it): the damage is sampled like a landing's, and its outcome
+        // feeds the hit procs below.
+        let sampled = self.sim_plan.actions[action].free_cast_procs && self.rng.is_some();
+        let mut rolled: Option<(bool, f64)> = None;
         if let Some(s) = &snap {
             if let Some(d) = &s.damage {
-                let dmg = self.eval_action_damage(&s.build, &s.phase, d.hits)?;
+                let dmg = if sampled {
+                    if self.per_hit_sample_count(action, d)?.is_some() {
+                        return Err(PlanError {
+                            what: format!(
+                                "action `{}`: `free_cast_procs` draws one crit per free \
+                                 cast, but its `crit_rolls` is per_hit over {} hits at t={now}",
+                                self.sim_plan.actions[action].name, d.hits
+                            ),
+                        });
+                    }
+                    let (dmg, c, mask) =
+                        self.eval_action_damage_sampled(&s.build, &s.phase, d.hits)?;
+                    let mut mask_hits = [0.0f64; 1 << crate::plan::MAX_EVENTS];
+                    mask_hits[mask as usize] += d.hits;
+                    self.bank_deposits(action, &s.build, &s.phase, Some(&mask_hits), d.hits, None)?;
+                    rolled = Some((c, d.hits));
+                    dmg
+                } else {
+                    let dmg = self.eval_action_damage(&s.build, &s.phase, d.hits)?;
+                    if self.rng.is_some() {
+                        self.bank_deposits(action, &s.build, &s.phase, None, d.hits, None)?;
+                    }
+                    dmg
+                };
                 self.total_damage += dmg;
                 self.phase_damage[self.current_phase] += dmg;
                 self.actions[action].damage += dmg;
                 damage = Some(dmg);
-                if self.rng.is_some() {
-                    self.bank_deposits(action, &s.build, &s.phase, None, d.hits)?;
-                }
             }
         }
         if let Some(cast_id) = self.traced_cast_id() {
@@ -5337,11 +5697,20 @@ impl<'a> Sim<'a, '_> {
                     .as_ref()
                     .and_then(|s| s.damage.as_ref())
                     .map(|d| d.hits),
-                crit: None,
+                crit: rolled.map(|(critical, _)| SimCrit::Shared { critical }),
             });
         }
         // Under THIS free cast's own world — see the doc comment.
         self.apply_action_buffs(action, Part::Whole, snap.as_ref())?;
+        if let Some((critical, hits)) = rolled {
+            let d = DamageMeasure {
+                hits,
+                crit_chance: None,
+                measured_at: now,
+                part: Part::Whole,
+            };
+            self.roll_hit_procs_mc(CritOutcome::Shared(critical), action, &d)?;
+        }
         if let Some(trace) = &mut self.trace {
             trace.cast_id = parent_cast_id;
         }
@@ -5392,6 +5761,9 @@ impl<'a> Sim<'a, '_> {
         self.attempt_decision()?;
         self.schedule_poll()?;
         let mut horizon_events: u32 = 0;
+        // `defaults.settle`: a decision an event asked for, deferred to
+        // the last event of its instant.
+        let mut deferred = false;
         while let Some(top) = self.heap.peek() {
             if top.time.0 > self.duration {
                 break;
@@ -5414,6 +5786,9 @@ impl<'a> Sim<'a, '_> {
                     return Err(self.horizon_drain_error(&item));
                 }
             }
+            // Every event re-runs the decision, except a stale reaction
+            // wake (a restart superseded it: nothing changed here).
+            let mut decide = true;
             match item.event {
                 Event::CastComplete { action } => self.complete_cast(action)?,
                 Event::SegmentLand { action, segment } => self.land_segment(action, segment)?,
@@ -5430,6 +5805,11 @@ impl<'a> Sim<'a, '_> {
                     self.refresh_after_change()?;
                 }
                 Event::Wake => {}
+                Event::ReactWake { buff, generation } => {
+                    decide = self.reacts[buff]
+                        .as_ref()
+                        .is_some_and(|r| r.generation == generation);
+                }
                 Event::Poll => self.poll_pending = false,
                 Event::DelayedCast { action, proc } => self.free_cast(action, proc)?,
                 Event::Impact {
@@ -5438,12 +5818,26 @@ impl<'a> Sim<'a, '_> {
                     hits,
                     measured_at,
                     cast_id,
-                } => self.impact(action, crit, hits, measured_at, cast_id)?,
+                    deposits,
+                } => self.impact(action, crit, hits, measured_at, cast_id, deposits)?,
                 Event::BankTick { buff, generation } => self.bank_tick(buff, generation)?,
+            }
+            let decide = decide || deferred;
+            deferred = false;
+            if decide && self.sim_plan.settle {
+                let now = self.time;
+                if self
+                    .heap
+                    .peek()
+                    .is_some_and(|next| next.time.0 == now && next.time.0 <= self.duration)
+                {
+                    deferred = true;
+                    continue;
+                }
             }
             // No cast BEGINS at or after the horizon — only already
             // committed ones complete.
-            if !at_horizon {
+            if !at_horizon && decide {
                 self.attempt_decision()?;
                 self.schedule_poll()?;
             }
@@ -5526,6 +5920,9 @@ impl<'a> Sim<'a, '_> {
             }
             Event::BankTick { buff, .. } => {
                 format!("bank tick of buff `{}`", self.sim_plan.buffs[buff].name)
+            }
+            Event::ReactWake { buff, .. } => {
+                format!("reaction to buff `{}`", self.sim_plan.buffs[buff].name)
             }
         };
         PlanError {
@@ -5778,6 +6175,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -5888,6 +6286,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -5924,6 +6323,7 @@ mod tests {
             ProcDef {
                 extra: Default::default(),
                 rolls: None,
+                seen: None,
                 trigger: Trigger::OnCast,
                 chance: "1".into(),
                 icd,
@@ -5998,6 +6398,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -6054,6 +6455,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -6125,6 +6527,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -6146,6 +6549,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -6214,6 +6618,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -6330,6 +6735,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -6348,6 +6754,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -6389,6 +6796,7 @@ mod tests {
             ProcDef {
                 extra: Default::default(),
                 rolls: None,
+                seen: None,
                 trigger: Trigger::OnCast,
                 chance: pulse_chance.into(),
                 icd: pulse_icd,
@@ -6474,6 +6882,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -6581,6 +6990,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -6675,6 +7085,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -6693,6 +7104,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -6734,6 +7146,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 10.0,
@@ -6835,6 +7248,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -6915,6 +7329,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -7016,6 +7431,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -7034,6 +7450,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7072,6 +7489,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 10.0,
@@ -7160,6 +7578,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7236,6 +7655,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7401,6 +7821,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7527,6 +7948,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7628,6 +8050,7 @@ mod tests {
             let simdef = filler_simdef(ProcDef {
                 extra: Default::default(),
                 rolls: None,
+                seen: None,
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
                 icd: 0.0,
@@ -7694,6 +8117,7 @@ mod tests {
             let simdef = filler_simdef(ProcDef {
                 extra: Default::default(),
                 rolls: None,
+                seen: None,
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
                 icd: 4.0,
@@ -7763,6 +8187,7 @@ mod tests {
             let simdef = filler_simdef(ProcDef {
                 extra: Default::default(),
                 rolls: None,
+                seen: None,
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
                 icd: 5.0,
@@ -7826,6 +8251,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -7862,6 +8288,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCrit,
                     chance: "1".into(),
                     icd: 0.0,
@@ -7937,6 +8364,7 @@ mod tests {
                         gcd: None,
                         crit_rolls: None,
                         travel: None,
+                        free_cast_procs: false,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("1".into()),
@@ -7973,6 +8401,7 @@ mod tests {
                     ProcDef {
                         extra: Default::default(),
                         rolls: None,
+                        seen: None,
                         trigger: Trigger::OnCrit,
                         chance: "1".into(),
                         icd: 0.0,
@@ -8033,6 +8462,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8051,6 +8481,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -8072,6 +8503,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 0.0,
@@ -8137,6 +8569,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8209,6 +8642,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8287,6 +8721,7 @@ mod tests {
             let simdef = filler_simdef(ProcDef {
                 extra: Default::default(),
                 rolls: None,
+                seen: None,
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
                 icd: 0.0,
@@ -8363,6 +8798,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8384,6 +8820,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -8417,6 +8854,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 0.0,
@@ -8431,6 +8869,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCast,
                     // Reads sim state `a_cast` moves in this same batch.
                     chance: "casts.ping".into(),
@@ -8521,6 +8960,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8573,6 +9013,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnHit,
                     chance: "1".into(),
                     icd: 100.0, // fires on the first hit only
@@ -8587,6 +9028,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCrit,
                     chance: "1".into(),
                     icd: 0.0,
@@ -9191,6 +9633,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9224,6 +9667,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 100.0,
@@ -9303,6 +9747,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9336,6 +9781,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 0.0,
@@ -9684,6 +10130,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -9839,6 +10286,7 @@ mod tests {
                         gcd: None,
                         crit_rolls: None,
                         travel: None,
+                        free_cast_procs: false,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("0".into()),
@@ -10099,6 +10547,7 @@ mod tests {
             let simdef = filler_simdef(ProcDef {
                 extra: Default::default(),
                 rolls: None,
+                seen: None,
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
                 icd: 4.0,
@@ -10202,6 +10651,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -10222,6 +10672,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10258,6 +10709,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCast,
                     chance: chance.into(),
                     icd: 0.0,
@@ -10332,6 +10784,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCast,
                     chance: "time >= 10".into(),
                     icd: 0.0,
@@ -11250,6 +11703,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some(cast_time.into()),
@@ -11276,6 +11730,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                free_cast_procs: false,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some(cast_time.into()),
@@ -11490,6 +11945,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCast,
                     chance: "buff.window".into(),
                     icd: 0.0,
@@ -11677,6 +12133,7 @@ mod tests {
                         ProcDef {
                             extra: Default::default(),
                             rolls: None,
+                            seen: None,
                             trigger: Trigger::OnCast,
                             chance: "1".into(),
                             icd: 0.0,
@@ -11990,6 +12447,7 @@ mod tests {
                     ProcDef {
                         extra: Default::default(),
                         rolls: None,
+                        seen: None,
                         trigger: Trigger::OnCast,
                         chance: "1".into(),
                         icd,
@@ -12077,6 +12535,7 @@ mod tests {
                     ProcDef {
                         extra: Default::default(),
                         rolls: None,
+                        seen: None,
                         trigger: Trigger::OnHit,
                         chance: chance.into(),
                         icd: 0.0,
@@ -12315,6 +12774,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 1000.0,
@@ -12389,6 +12849,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger,
                     chance: chance.into(),
                     icd: 0.0,
@@ -12916,6 +13377,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -12937,6 +13399,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -12970,6 +13433,7 @@ mod tests {
                 ProcDef {
                     extra: Default::default(),
                     rolls: None,
+                    seen: None,
                     trigger: Trigger::OnCast,
                     chance: "time == 1".into(),
                     icd: 0.0,
@@ -15866,6 +16330,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -16081,6 +16546,7 @@ mod tests {
                         gcd: None,
                         crit_rolls: None,
                         travel: None,
+                        free_cast_procs: false,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("1".into()),
@@ -16116,6 +16582,7 @@ mod tests {
                     ProcDef {
                         extra: Default::default(),
                         rolls: None,
+                        seen: None,
                         trigger: Trigger::OnCast,
                         chance: "time == 2".into(),
                         icd: 0.0,
@@ -16221,6 +16688,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    free_cast_procs: false,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),

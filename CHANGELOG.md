@@ -8,6 +8,89 @@ until then, per semver's "anything goes" pre-1.0 clause).
 ## [Unreleased]
 
 ### Added
+- `ActionDef::free_cast_procs` (`"free_cast_procs": true`, default
+  `false`): a free cast of the action (`cast_action` or
+  `delayed_cast`) samples its crit in Monte Carlo like a landing (its
+  damage and bank deposits by the drawn outcome) and, after its
+  effects, rolls the `on_hit`, `on_crit` and `on_non_crit` procs that
+  consider it. Such procs may not cast (compile error: no chaining); a
+  per_hit action measuring 2+ hits and `Mode::Expected` are run errors.
+  Pinned by `tests/free_cast_procs.rs` (crit 100: 2000 vs 1200 off,
+  marks at 1, 2, 3; crit 0: on_non_crit and on_hit 1000 vs 600; a
+  delayed cast rolls at its landing, 1600 vs 1000). Configs without it
+  are byte-identical (no RNG draw).
+- `SimDefaults::settle` (`"defaults": { "settle": true }`, default
+  `false`): decide once per instant, after every queue event at that
+  time has resolved, so the rotation never sees two coincident events
+  half-applied (two projectiles landing together, two buffs expiring
+  together), as SimulationCraft resolves both before its next action.
+  Events a decision schedules at the same instant resolve and decide in
+  turn; the horizon instant decides nothing. Pinned by
+  `tests/settle.rs` (two 2 s buffs expiring together: a probe wanting
+  only one of them gone fires at 2 for 100 without it, never with it;
+  one wanting both gone fires at 2 either way). Configs without it are
+  byte-identical.
+- `Trigger::OnStart` (`"trigger": "on_start"`): a proc that rolls once
+  per ROTATION cast at its start — after cost, cooldown and GCD are
+  committed (and `CastStarted` traced), before `cast_time`, segment 0,
+  the `cast_start` snapshot or an instant landing — so its fire is
+  visible to that cast's own damage (SimulationCraft's Fired Up).
+  Cast-shaped like `on_cast` (EV weight 1, damage-less actions qualify,
+  `rolls` ignored); free casts roll no procs. Pinned by
+  `tests/on_start.rs` (instant zap 200 vs `on_cast` 100; mark up
+  during the cast; `cast_start` snapshot 200 vs 100; chance
+  `casts.bolt == 0` read at the start; ICD 800 vs 700; free casts
+  silent). Configs without it are byte-identical.
+- `BankDef::impact_scale` (`"impact_scale": "<expr>"`, default absent):
+  a travelling cast's deposit into that bank moves from its landing to
+  its impact, as `amount × scale(impact) / scale(landing)`, made before
+  the impact's hit procs roll; non-travelling and free casts are
+  unchanged. Fails closed on a bad expression (compile) or a landing
+  value not finite and > 0 / a non-finite impact value (run). An impact
+  past the horizon deposits nothing. Pinned by `tests/bank.rs` (5 × 2/1
+  = 10 at the impact, ticks 4/5/6, vs 5 at the landing, ticks 2/3/4).
+  `BankDef`, `CompiledBank` and `SimPlan` gain public fields.
+- `SimDefaults::reaction` (`"defaults": { "reaction": { "mean": 0.42,
+  "stddev": 0.06, "tail": 0.1 } }`, default absent) and the rule symbol
+  `react.<buff>`: a buff's stack count as the player perceives it —
+  SimulationCraft's `buff.X.react`. Each stack GAIN of a buff some
+  `react.<buff>` reads draws a delay `max(0, Normal(mean, stddev)) +
+  Exponential(mean = tail)` (Monte Carlo, from a per-buff split stream;
+  `Mode::Expected` uses `mean + tail` and draws nothing); until it
+  passes, `react.<buff>` reads the count from before the gain. A gain
+  while a reaction is pending restarts it (fresh draw) and keeps the
+  earlier perceived count; a loss is seen at once (the perceived count
+  never exceeds the live one, and lowers the count a pending reaction
+  falls back to); a refresh that leaves the count alone does nothing.
+  The rotation is re-decided exactly when a reaction ends (a new
+  rest-class queue event; one superseded by a restart decides nothing),
+  idle, in the GCD lock, or mid-cast for a `while_casting` rule. Legal
+  only in a rule's `when`/`interrupt_if`; reading it elsewhere, without
+  the block, or of an `ev_uptime: expected` buff fails closed, as do
+  non-finite or negative numbers, an identically-zero delay and unknown
+  keys (`stddev`/`tail` default 0). Pinned by `tests/react.rs` (a 0.5s
+  delay starts the gated rule at exactly 0.5 while idle and mid-cast;
+  restart 0.5 → 0.9 → 1.3; EV 0.375 + 0.125 = 0.5; the MC mean delay
+  0.52, and 0.3197 where half the normal draws clamp), each pin
+  mutation-checked. A SimDef without the block has the same slot
+  layout, events and draws (`diablo4_rotation` byte-identical).
+  `SimDefaults` and `SimPlan` gain public fields (`reaction: None` in a
+  Rust `SimDefaults` literal).
+- `ProcDef::seen` (`"seen": "<expr>"`, default absent): when it holds
+  (nonzero) at a firing, every stack gain that firing's own
+  `apply_buff` effects make on a `react.<buff>`-tracked buff is
+  perceived at once — no reaction delay drawn (the buff's reaction
+  stream is untouched), no wake, and a pending reaction ends. Evaluated
+  per firing, before its effects, against the live state (a travelling
+  cast's impact when the proc rolls there), with `chance`'s symbols and
+  legality; no RNG in either mode. For a spell-level guaranteed crit
+  (`"1"`) or a crit-forcing window (`"buff.firestarter"`). Without
+  `defaults.reaction` it is a compile error; action-effect gains keep
+  the delay. Pinned by `tests/react.rs` (seen 0 vs 0.5; per-firing
+  `casts.zap >= 2` 1 vs 1.5; pending reaction ended 0.2 vs 0.7; impact
+  `time >= 0.3` 0.3 vs 0.8; same-batch fire 0 vs 0.5; no stream draw),
+  mutation-checked. `ProcDef` and `CompiledProc` gain public fields
+  (`seen: None` in a Rust `ProcDef` literal).
 - `BuffDef::bank` (`"bank": { "objective": …, "period": … }`, default
   absent): a rolling damage BANK — WoW's Ignite. Every damaging landing
   deposits `hits ×` the named `Plan` objective, from the same evaluation
