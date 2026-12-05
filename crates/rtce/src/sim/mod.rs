@@ -39,6 +39,16 @@
 //! - `prev_gcd.<action>` — `1.0` when `<action>` is the most recent
 //!   GCD-BOUND cast to begin (free casts and off-GCD actions never
 //!   change it), else `0.0`; all `0` before the first.
+//! - `since_roll.<proc>` — seconds since `<proc>`'s `chance` was last
+//!   evaluated for a roll (one that passed its `actions` filter and its
+//!   ICD; per cast, not per hit), or since the fight's start before the
+//!   first. A roll stamps it right after its own `chance` is read, so the
+//!   chance reads the previous roll; later procs of the same cast read
+//!   `0`. Both modes.
+//! - `since_fire.<proc>` — seconds since `<proc>` last fired (since the
+//!   start before the first), stamped at the fire, before its effects.
+//!   With `since_roll`, what a real-procs-per-minute chance with
+//!   bad-luck protection reads.
 //! - each resource, by its bare name — the resource's current amount.
 //! - `cooldown.<action>` — seconds remaining before `<action>` is off
 //!   cooldown (`0` = ready).
@@ -377,7 +387,7 @@
 //!   buff_remaining.<buff>…, casts.<action>…, stacks.<buff>…,
 //!   segments_done, segments_remain, gcd_remaining, cast_remaining,
 //!   casting.<action>…, prev_gcd.<action>…, react.<buff>…,
-//!   objective.<name>… ]
+//!   since_roll.<proc>…, since_fire.<proc>…, objective.<name>… ]
 //! ```
 //!
 //! The `react.<buff>…` range exists only when
