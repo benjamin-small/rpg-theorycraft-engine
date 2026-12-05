@@ -570,6 +570,25 @@ pub struct CompiledDelayedCast {
     pub after: f64,
 }
 
+/// One compiled [`crate::simdef::SwingDef`]: a swing timer's action,
+/// period and first landing.
+///
+/// `#[non_exhaustive]` for the same reason as [`CompiledAction`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct CompiledSwing {
+    /// This swing's name (what its free casts are traced as triggered
+    /// by).
+    pub name: String,
+    /// Index into [`SimPlan::actions`] of the action each swing
+    /// free-casts.
+    pub action: usize,
+    /// Seconds from one swing to the next, evaluated live.
+    pub period: CompiledValue,
+    /// Seconds from the fight's start to the first swing: finite, `>= 0`.
+    pub start: f64,
+}
+
 /// One compiled [`crate::simdef::ProcDef`].
 ///
 /// `#[non_exhaustive]` for the same reason as [`CompiledAction`].
@@ -709,6 +728,9 @@ pub struct SimPlan {
     /// Every [`crate::simdef::EffectDef::DelayedCast`] entry of every
     /// proc, compiled, in proc then list order.
     pub delayed_casts: Vec<CompiledDelayedCast>,
+    /// Swing timers ([`crate::simdef::SimDef::swings`]), compiled, in
+    /// name-sorted order.
+    pub swings: Vec<CompiledSwing>,
     /// Every bank's compiled [`crate::simdef::BankDef::impact_scale`], in
     /// buff order. Indexed by [`CompiledBank::impact_scale`].
     pub impact_scales: Vec<SimProgram>,
@@ -1122,6 +1144,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             &format!("proc `{name}`"),
             crate::simdef::ProcDef::KNOWN_KEYS,
             &p.extra,
+        )?;
+    }
+    for (name, w) in &simdef.swings {
+        crate::config_keys::reject_unknown(
+            &format!("swing `{name}`"),
+            crate::simdef::SwingDef::KNOWN_KEYS,
+            &w.extra,
         )?;
     }
     crate::config_keys::reject_unknown(
@@ -2116,6 +2145,41 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         });
     }
 
+    let mut swings = Vec::new();
+    for (name, w) in &simdef.swings {
+        let fail = |what: String| PlanError {
+            what: format!("swing `{name}`: {what}"),
+        };
+        let Some(action) = simdef.actions.keys().position(|a| *a == w.action) else {
+            return Err(fail(format!("unknown action `{}`", w.action)));
+        };
+        if !simdef.actions[&w.action].segments.is_empty() {
+            return Err(fail(format!(
+                "action `{}` is segmented, and a swing free-casts it (free casts of \
+                 segmented actions are out of scope)",
+                w.action
+            )));
+        }
+        if !(w.start.is_finite() && w.start >= 0.0) {
+            return Err(fail(format!(
+                "`start` must be finite and >= 0, got {}",
+                w.start
+            )));
+        }
+        if simdef.procs.contains_key(name) {
+            return Err(fail(format!(
+                "a proc is named `{name}` too, and both would name a free cast's trigger"
+            )));
+        }
+        let period = compile_value(&w.period, &syms, || format!("swing `{name}` period"))?;
+        swings.push(CompiledSwing {
+            name: name.clone(),
+            action,
+            period,
+            start: w.start + 0.0,
+        });
+    }
+
     let mut rules = Vec::new();
     for rule in &rotation.rules {
         // A rule condition is the one place `react.<buff>` is legal.
@@ -2215,6 +2279,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         buffs,
         procs,
         delayed_casts,
+        swings,
         impact_scales,
         rules,
         damage_objective,
@@ -2485,6 +2550,7 @@ mod tests {
         );
 
         SimDef {
+            swings: Default::default(),
             extra: Default::default(),
             defaults: Default::default(),
             resources,

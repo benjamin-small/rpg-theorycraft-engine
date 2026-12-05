@@ -872,6 +872,11 @@ enum Event {
     /// decision — IF the buff's reaction is still at `generation` (a
     /// later gain restarts it and bumps it). A stale one decides nothing.
     ReactWake { buff: usize, generation: u64 },
+    /// Swing `swing` ([`crate::simdef::SimDef::swings`]) lands now: its
+    /// action is free-cast and the next swing scheduled — IF the swing is
+    /// still at `generation` (a rescale since bumps it and pushes the
+    /// rescaled landing). A stale one does nothing.
+    Swing { swing: usize, generation: u64 },
 }
 
 /// The ordering CLASS of `event` under `order` — the middle key of
@@ -922,7 +927,9 @@ fn class_rank(event: &Event, order: EventOrder) -> u8 {
             // A bank tick pays damage like a DoT: the rest class.
             | Event::BankTick { .. }
             // A reaction's end is a wake: the rest class.
-            | Event::ReactWake { .. } => 1,
+            | Event::ReactWake { .. }
+            // A swing is a free cast, like a delayed one: the rest class.
+            | Event::Swing { .. } => 1,
         },
     }
 }
@@ -1485,6 +1492,26 @@ impl<'config, 'sink> Trace<'config, 'sink> {
 
 /// Executor state for one timeline. Read a shared input reference out
 /// of `self` before iterating it alongside mutable executor operations.
+/// One swing timer's run-time state.
+#[derive(Debug, Clone, Copy)]
+struct SwingRt {
+    /// When the pending swing lands.
+    next_at: f64,
+    /// The period the pending swing was scheduled with (or last rescaled
+    /// to); `None` before the first swing, whose `start` never rescales.
+    period: Option<f64>,
+    /// Bumped by each rescale, staling the [`Event::Swing`] it replaces.
+    generation: u64,
+}
+
+/// Who free-cast an action: a proc's effect or a swing timer (named as
+/// the cast's `triggered_by` in the trace).
+#[derive(Debug, Clone, Copy)]
+enum FreeBy {
+    Proc(usize),
+    Swing(usize),
+}
+
 struct Sim<'a, 'sink> {
     plan: &'a Plan,
     sim_plan: &'a SimPlan,
@@ -1568,6 +1595,7 @@ struct Sim<'a, 'sink> {
     buffs: Vec<BuffRt>,
     active_buff_set: Vec<usize>,
     procs: Vec<ProcRt>,
+    swings: Vec<SwingRt>,
 
     current_phase: usize,
     phase_damage: Vec<f64>,
@@ -1754,6 +1782,15 @@ impl<'a> Sim<'a, '_> {
                     fire_count: 0,
                 })
                 .collect(),
+            swings: sim_plan
+                .swings
+                .iter()
+                .map(|w| SwingRt {
+                    next_at: w.start,
+                    period: None,
+                    generation: 0,
+                })
+                .collect(),
             current_phase: 0,
             phase_damage: vec![0.0; scenario.phases.len()],
             effective_phase: scenario.phases[0].clone(),
@@ -1813,6 +1850,15 @@ impl<'a> Sim<'a, '_> {
                 sim.schedule(acc, Event::PhaseBoundary { phase: i + 1 })?;
             }
         }
+        for (si, w) in sim_plan.swings.iter().enumerate() {
+            sim.schedule(
+                w.start,
+                Event::Swing {
+                    swing: si,
+                    generation: 0,
+                },
+            )?;
+        }
 
         Ok(sim)
     }
@@ -1832,7 +1878,7 @@ impl<'a> Sim<'a, '_> {
         action: usize,
         cooldown_ready_at: Option<f64>,
         gcd_ready_at: Option<f64>,
-        proc: Option<usize>,
+        by: Option<FreeBy>,
     ) {
         if let Some(trace) = &mut self.trace {
             trace.last_cast_id += 1;
@@ -1841,8 +1887,11 @@ impl<'a> Sim<'a, '_> {
             self.emit(SimEventKind::CastStarted {
                 action: &self.sim_plan.actions[action].name,
                 cast_id,
-                rule: if proc.is_none() { self.cast_rule } else { None },
-                triggered_by: proc.map(|pi| self.sim_plan.procs[pi].name.as_str()),
+                rule: if by.is_none() { self.cast_rule } else { None },
+                triggered_by: by.map(|b| match b {
+                    FreeBy::Proc(pi) => self.sim_plan.procs[pi].name.as_str(),
+                    FreeBy::Swing(si) => self.sim_plan.swings[si].name.as_str(),
+                }),
                 cooldown_ready_at,
                 gcd_ready_at,
             });
@@ -5527,7 +5576,7 @@ impl<'a> Sim<'a, '_> {
                 // still fire here, discretely.
                 CompiledEffect::ApplyBuff(bi) if self.ev_expected[bi] => {}
                 CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, None, seen)?,
-                CompiledEffect::CastAction(ai) => self.free_cast(ai, pi)?,
+                CompiledEffect::CastAction(ai) => self.free_cast(ai, FreeBy::Proc(pi))?,
                 CompiledEffect::RemoveBuff(bi) => self.remove_buff(bi)?,
                 CompiledEffect::RemoveStack(bi) => self.remove_stack(bi)?,
                 CompiledEffect::DelayedCast(di) => {
@@ -5629,10 +5678,10 @@ impl<'a> Sim<'a, '_> {
     /// its damage is sampled like a landing's and, after its effects, its
     /// hit procs roll against that outcome. Those procs never cast
     /// (`sim::compile` refuses it), so the reentrancy guard still holds.
-    fn free_cast(&mut self, action: usize, proc: usize) -> Result<(), PlanError> {
+    fn free_cast(&mut self, action: usize, by: FreeBy) -> Result<(), PlanError> {
         let now = self.time;
         let parent_cast_id = self.traced_cast_id();
-        self.trace_cast_start(action, None, None, Some(proc));
+        self.trace_cast_start(action, None, None, Some(by));
         self.apply_gain(action, now)?;
         self.actions[action].casts += 1;
         // Same instants as a normal completion — a free cast BEGINS and
@@ -5713,6 +5762,81 @@ impl<'a> Sim<'a, '_> {
         }
         if let Some(trace) = &mut self.trace {
             trace.cast_id = parent_cast_id;
+        }
+        Ok(())
+    }
+
+    /// The period of swing `si`, evaluated now; finite and `> 0`, else a
+    /// run error naming the swing and the instant.
+    fn swing_period(&mut self, si: usize) -> Result<f64, PlanError> {
+        let now = self.time;
+        let sim_plan = self.sim_plan;
+        let w = &sim_plan.swings[si];
+        self.refresh_time_varying_slots();
+        self.fill_for_action_values(w.action, [&w.period], "at a swing")?;
+        let p = w.period.eval(&self.scratch.slots);
+        if !(p.is_finite() && p > 0.0) {
+            return Err(PlanError {
+                what: format!(
+                    "swing `{}`: period evaluated to {p} at t={now} (must be finite and > 0)",
+                    w.name
+                ),
+            });
+        }
+        Ok(p)
+    }
+
+    /// Swing `si` lands, if still at `generation`: free-cast its action,
+    /// then schedule the next swing one period (evaluated after the cast)
+    /// from now. Returns whether anything happened (a stale swing decides
+    /// nothing).
+    fn swing(&mut self, si: usize, generation: u64) -> Result<bool, PlanError> {
+        if self.swings[si].generation != generation {
+            return Ok(false);
+        }
+        self.free_cast(self.sim_plan.swings[si].action, FreeBy::Swing(si))?;
+        let period = self.swing_period(si)?;
+        let next = self.time + period;
+        let rt = &mut self.swings[si];
+        rt.next_at = next;
+        rt.period = Some(period);
+        self.schedule(
+            next,
+            Event::Swing {
+                swing: si,
+                generation,
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Rescale every pending swing whose period has changed since it was
+    /// scheduled: the time left × `new / old`
+    /// ([`crate::simdef::SwingDef`]'s evaluation instants). A swing not
+    /// yet past its `start` is left alone.
+    fn rescale_swings(&mut self) -> Result<(), PlanError> {
+        for si in 0..self.swings.len() {
+            let Some(old) = self.swings[si].period else {
+                continue;
+            };
+            let new = self.swing_period(si)?;
+            if new == old {
+                continue;
+            }
+            let now = self.time;
+            let rt = &mut self.swings[si];
+            let next = now + (rt.next_at - now).max(0.0) * new / old;
+            rt.next_at = next;
+            rt.period = Some(new);
+            rt.generation += 1;
+            let generation = rt.generation;
+            self.schedule(
+                next,
+                Event::Swing {
+                    swing: si,
+                    generation,
+                },
+            )?;
         }
         Ok(())
     }
@@ -5811,7 +5935,12 @@ impl<'a> Sim<'a, '_> {
                         .is_some_and(|r| r.generation == generation);
                 }
                 Event::Poll => self.poll_pending = false,
-                Event::DelayedCast { action, proc } => self.free_cast(action, proc)?,
+                Event::DelayedCast { action, proc } => {
+                    self.free_cast(action, FreeBy::Proc(proc))?
+                }
+                Event::Swing { swing, generation } => {
+                    decide = self.swing(swing, generation)?;
+                }
                 Event::Impact {
                     action,
                     crit,
@@ -5822,6 +5951,7 @@ impl<'a> Sim<'a, '_> {
                 } => self.impact(action, crit, hits, measured_at, cast_id, deposits)?,
                 Event::BankTick { buff, generation } => self.bank_tick(buff, generation)?,
             }
+            self.rescale_swings()?;
             let decide = decide || deferred;
             deferred = false;
             if decide && self.sim_plan.settle {
@@ -5840,6 +5970,7 @@ impl<'a> Sim<'a, '_> {
             if !at_horizon && decide {
                 self.attempt_decision()?;
                 self.schedule_poll()?;
+                self.rescale_swings()?;
             }
         }
         self.finalize();
@@ -5923,6 +6054,9 @@ impl<'a> Sim<'a, '_> {
             }
             Event::ReactWake { buff, .. } => {
                 format!("reaction to buff `{}`", self.sim_plan.buffs[buff].name)
+            }
+            Event::Swing { swing, .. } => {
+                format!("swing `{}`", self.sim_plan.swings[swing].name)
             }
         };
         PlanError {
@@ -6209,6 +6343,7 @@ mod tests {
         let mut procs = BTreeMap::new();
         procs.insert("spark".to_string(), proc);
         SimDef {
+            swings: Default::default(),
             extra: Default::default(),
             defaults: Default::default(),
             resources: BTreeMap::new(),
@@ -6335,6 +6470,7 @@ mod tests {
         );
         (
             SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -6416,6 +6552,7 @@ mod tests {
         );
         (
             SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources,
@@ -6473,6 +6610,7 @@ mod tests {
         );
         (
             SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -6564,6 +6702,7 @@ mod tests {
         );
         (
             SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources,
@@ -6636,6 +6775,7 @@ mod tests {
         );
         (
             SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -6807,6 +6947,7 @@ mod tests {
             },
         );
         SimDef {
+            swings: Default::default(),
             extra: Default::default(),
             defaults: Default::default(),
             resources: BTreeMap::new(),
@@ -6899,6 +7040,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -7007,6 +7149,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources,
@@ -7157,6 +7300,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -7265,6 +7409,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -7343,6 +7488,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -7500,6 +7646,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -7595,6 +7742,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -7688,6 +7836,7 @@ mod tests {
             );
             (
                 SimDef {
+                    swings: Default::default(),
                     extra: Default::default(),
                     defaults: Default::default(),
                     resources: BTreeMap::new(),
@@ -7838,6 +7987,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -7965,6 +8115,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -8299,6 +8450,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -8412,6 +8564,7 @@ mod tests {
                     },
                 );
                 let simdef = SimDef {
+                    swings: Default::default(),
                     extra: Default::default(),
                     defaults: Default::default(),
                     resources: BTreeMap::new(),
@@ -8514,6 +8667,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -8586,6 +8740,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -8659,6 +8814,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -8881,6 +9037,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -9039,6 +9196,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -9678,6 +9836,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources,
@@ -9792,6 +9951,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources,
@@ -10720,6 +10880,7 @@ mod tests {
                 },
             );
             SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -11830,6 +11991,7 @@ mod tests {
             let mut buffs = BTreeMap::new();
             buffs.insert("window".to_string(), window);
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -11890,6 +12052,7 @@ mod tests {
             let mut buffs = BTreeMap::new();
             buffs.insert("empower".to_string(), empower_buff(100.0));
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -11956,6 +12119,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -12046,6 +12210,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -12145,6 +12310,7 @@ mod tests {
                     );
                 }
                 SimDef {
+                    swings: Default::default(),
                     extra: Default::default(),
                     defaults: Default::default(),
                     resources: BTreeMap::new(),
@@ -12233,6 +12399,7 @@ mod tests {
                 buffs.insert("empower".to_string(), empower_buff(100.0));
                 buffs.insert("ail".to_string(), snapshot_buff(100.0));
                 SimDef {
+                    swings: Default::default(),
                     extra: Default::default(),
                     defaults: Default::default(),
                     resources: BTreeMap::new(),
@@ -12340,6 +12507,7 @@ mod tests {
                 buffs.insert("mark".to_string(), mark_buff(100.0));
                 buffs.insert("poison".to_string(), snapshot_buff(100.0));
                 SimDef {
+                    swings: Default::default(),
                     extra: Default::default(),
                     defaults: Default::default(),
                     resources: BTreeMap::new(),
@@ -12458,6 +12626,7 @@ mod tests {
                     },
                 );
                 let simdef = SimDef {
+                    swings: Default::default(),
                     extra: Default::default(),
                     defaults: Default::default(),
                     resources: BTreeMap::new(),
@@ -12546,6 +12715,7 @@ mod tests {
                     },
                 );
                 let simdef = SimDef {
+                    swings: Default::default(),
                     extra: Default::default(),
                     defaults: Default::default(),
                     resources: BTreeMap::new(),
@@ -12637,6 +12807,7 @@ mod tests {
                 buffs.insert(weak.to_string(), cond(0.25));
                 buffs.insert(strong.to_string(), cond(1.0));
                 let simdef = SimDef {
+                    swings: Default::default(),
                     extra: Default::default(),
                     defaults: Default::default(),
                     resources: BTreeMap::new(),
@@ -12707,6 +12878,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -12785,6 +12957,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -12860,6 +13033,7 @@ mod tests {
                 },
             );
             SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -13444,6 +13618,7 @@ mod tests {
                 },
             );
             SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -16359,6 +16534,7 @@ mod tests {
                 },
             );
             SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),
@@ -16702,6 +16878,7 @@ mod tests {
                 },
             );
             let simdef = SimDef {
+                swings: Default::default(),
                 extra: Default::default(),
                 defaults: Default::default(),
                 resources: BTreeMap::new(),

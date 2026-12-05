@@ -62,8 +62,9 @@ pub enum SimEventKind<'a> {
     /// The active scenario phase changed, including the initial phase.
     PhaseEntered { phase: &'a str, phase_index: usize },
     /// A cast began. Cast IDs start at one and are local to this timeline.
-    /// A rotation rule index is zero-based. Free casts name their proc and
-    /// have no rotation rule or cooldown. GCD time is present when armed.
+    /// A rotation rule index is zero-based. Free casts name their proc (or
+    /// swing timer, [`crate::simdef::SimDef::swings`]) and have no
+    /// rotation rule or cooldown. GCD time is present when armed.
     CastStarted {
         action: &'a str,
         cast_id: u64,

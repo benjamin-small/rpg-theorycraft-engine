@@ -41,7 +41,10 @@ A timeline simulation adds two documents:
    `remove_stack`), such as a spender that consumes its proc.
    `travel` on an action (seconds) makes its hit procs roll at its
    impact rather than its landing, as a projectile's would (Monte Carlo
-   only).
+   only). `swings` add melee auto-attack timers: each free-casts its
+   action every `period` seconds (an expression, so haste counts) on its
+   own clock, and a change of the period mid-swing rescales the time
+   left.
 
 Run an expected-value timeline with `rtce simulate` and add
 `--mode monte-carlo --iterations N --seed S` for reproducible sampled fights.
