@@ -156,18 +156,18 @@ fn a_flagged_delayed_cast_rolls_at_its_landing() {
     assert_eq!(off, 1000.0);
 }
 
-/// Fail closed: a hit proc that considers a flagged action may not cast
-/// (a free cast never chains into another), whether it names the action
-/// or considers every one; and Mode::Expected refuses the flag.
+/// Fail closed on a free-cast CYCLE: a hit proc that considers a flagged
+/// action and casts it again (now or delayed), whether it names the
+/// action or considers every one; and Mode::Expected refuses the flag.
 #[test]
-fn a_flagged_free_cast_never_chains_and_expected_mode_refuses_it() {
+fn a_free_cast_cycle_fails_and_expected_mode_refuses_the_flag() {
     for effect in [
         CAST,
         r#"{ "delayed_cast": { "action": "comet", "after": 1 } }"#,
     ] {
         let e = try_compile(&simdef(CAST, true, "on_crit", effect)).unwrap_err();
         assert!(
-            e.contains("proc `mark_proc` casts from a hit of `comet`, whose `free_cast_procs`"),
+            e.contains("free-cast cycle: `comet` -> proc `mark_proc` -> `comet`"),
             "{e}"
         );
     }
@@ -175,7 +175,7 @@ fn a_flagged_free_cast_never_chains_and_expected_mode_refuses_it() {
     let every = every.replace(MARK, CAST);
     let e = try_compile(&every).unwrap_err();
     assert!(
-        e.contains("proc `mark_proc` casts from a hit of `comet`"),
+        e.contains("free-cast cycle: `comet` -> proc `mark_proc` -> `comet`"),
         "{e}"
     );
     // Not a hit trigger: an on_cast proc that casts is fine.
@@ -186,5 +186,74 @@ fn a_flagged_free_cast_never_chains_and_expected_mode_refuses_it() {
             .contains("action `comet` has `free_cast_procs`, which Mode::Expected does not model"),
         "{}",
         e.what
+    );
+}
+
+/// `bolt` (1 s) casts `comet` (flagged) at each landing; `shatter`
+/// (on_crit, considers `comet`) casts `shard` with `shard_effect`;
+/// `shard` has `free_cast_procs` = `shard_flag`, and `splinter` (on_hit,
+/// considers `shard`) has `splinter_effects`.
+fn chain(shatter: &str, shard_flag: bool, splinter: &str) -> String {
+    format!(
+        r#"{{ "actions": {{
+            "bolt": {{ "cast_time": "1", "damage": {{}} }},
+            "comet": {{ "cast_time": "0", "damage": {{}}, "free_cast_procs": true }},
+            "shard": {{ "cast_time": "0", "damage": {{}}, "free_cast_procs": {shard_flag} }},
+            "dust": {{ "cast_time": "0", "damage": {{}} }} }},
+          "buffs": {{ "mark": {{ "duration": 10.0, "conditions": {{ "marked": 1.0 }} }} }},
+          "procs": {{
+            "fall": {{ "trigger": "on_cast", "chance": "1", "actions": ["bolt"],
+                       "effects": [ {CAST} ] }},
+            "shatter": {{ "trigger": "on_crit", "chance": "1", "actions": ["comet"],
+                          "effects": [ {shatter} ] }},
+            "splinter": {{ "trigger": "on_hit", "chance": "1", "actions": ["shard"],
+                           "effects": [ {splinter} ] }} }},
+          "damage_objective": "hit" }}"#
+    )
+}
+
+const SHARD: &str = r#"{ "cast_action": "shard" }"#;
+
+/// An acyclic chain runs: a free cast's hit proc free-casts another. Crit
+/// 100, 2 s: bolts land at 1 and 2 (200 each), each comet crits (200) and
+/// its `shatter` casts a shard (200; unflagged, EV-blended at crit 100):
+/// 6 × 200 = 1200, shatter fired at 1 and 2. Contrast crit 0: no shatter,
+/// bolt + comet at 100 each = 400. A delayed shard (0.5 s) lands at 1.5
+/// only (2.5 is past the horizon): 5 × 200 = 1000.
+#[test]
+fn an_acyclic_chain_of_free_casts_runs() {
+    let (total, fired) = run(&chain(SHARD, false, MARK), 100.0, 2.0);
+    assert_eq!(total, 1200.0);
+    let shatters: Vec<f64> = fired
+        .iter()
+        .filter(|(_, p)| p == "shatter")
+        .map(|(t, _)| *t)
+        .collect();
+    assert_eq!(shatters, [1.0, 2.0]);
+    let (total, _) = run(&chain(SHARD, false, MARK), 0.0, 2.0);
+    assert_eq!(total, 400.0);
+    let delayed = r#"{ "delayed_cast": { "action": "shard", "after": 0.5 } }"#;
+    let (total, _) = run(&chain(delayed, false, MARK), 100.0, 2.0);
+    assert_eq!(total, 1000.0);
+}
+
+/// Three deep: a flagged shard's `splinter` casts `dust` (200 at crit
+/// 100): 1200 + 2 × 200 = 1600. Making `splinter` cast `comet` instead
+/// closes the cycle comet -> shatter -> shard -> splinter -> comet: a
+/// compile error naming it.
+#[test]
+fn a_longer_chain_runs_and_its_cycle_fails() {
+    let (total, _) = run(
+        &chain(SHARD, true, r#"{ "cast_action": "dust" }"#),
+        100.0,
+        2.0,
+    );
+    assert_eq!(total, 1600.0);
+    let e = try_compile(&chain(SHARD, true, CAST)).unwrap_err();
+    assert!(
+        e.contains(
+            "free-cast cycle: `comet` -> proc `shatter` -> `shard` -> proc `splinter` -> `comet`"
+        ),
+        "{e}"
     );
 }

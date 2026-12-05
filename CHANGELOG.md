@@ -7,6 +7,16 @@ until then, per semver's "anything goes" pre-1.0 clause).
 
 ## [Unreleased]
 
+### Changed
+- `free_cast_procs` chains: a hit proc that considers a flagged action
+  may now `cast_action` or `delayed_cast` (it was a compile error), and
+  a flagged target rolls its own hit procs in turn. Only a CYCLE fails
+  closed, at compile, naming it (`free-cast cycle: `comet` -> proc
+  `shatter` -> `shard` -> ...`), so the recursion stays bounded. Pinned
+  by `tests/free_cast_procs.rs` (comet → shard at crit 100: 1200 vs 400
+  at crit 0, delayed 1000; three deep 1600; the cycles). Configs that
+  compiled before are unchanged.
+
 ### Added
 - `SimDef::swings` (`"swings": { "mh": { "action": "melee", "period":
   "3.6 / (1 + haste / 100)", "start": 0.0 } }`, default empty): swing
