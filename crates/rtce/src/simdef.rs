@@ -340,6 +340,36 @@ pub struct SimDefaults {
     ///   rule that decided the cut.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupt_before_landing: bool,
+    /// A pause after every CHANNEL — a segmented cast
+    /// ([`ActionDef::segments`]) that lands its last segment — before the
+    /// rotation may start anything: the time a player takes to notice the
+    /// channel ended. Written `"channel_lag": { "mean": 0.25, "stddev":
+    /// 0.06 }`; see [`ChannelLagDef`].
+    ///
+    /// # Default
+    ///
+    /// Absent: a channel's last landing frees the actor at once, the
+    /// pre-`channel_lag` behavior, byte-identical (nothing is drawn).
+    ///
+    /// # Evaluation instant
+    ///
+    /// The lag is drawn at the last landing, after that landing's whole
+    /// transaction (its effects and proc rolls): `max(0, Normal(mean,
+    /// stddev))` from a stream no other draw shares in
+    /// [`crate::sim::Mode::MonteCarlo`]; exactly `mean` in
+    /// [`crate::sim::Mode::Expected`]. Until `landing + lag` no rule may
+    /// start — on or off the GCD — and the rotation is re-decided at its
+    /// end (a wake of the rest class).
+    ///
+    /// # Interactions
+    ///
+    /// - Holds rules the way a cooldown does: a [`SimDefaults::queue_window`]
+    ///   rule queues for it like for any cooldown.
+    /// - A CANCELLED channel (a [`Rule::interrupt`]) and an unsegmented
+    ///   cast pause nothing; a channel's own free casts (instant) neither.
+    /// - The GCD runs on through the lag (it started at the cast start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_lag: Option<ChannelLagDef>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this block.
@@ -361,6 +391,7 @@ impl SimDefaults {
         "reaction",
         "settle",
         "interrupt_before_landing",
+        "channel_lag",
     ];
 
     /// `true` when serializing this block would write nothing a reader
@@ -464,6 +495,12 @@ pub struct ReactionDef {
     /// closed.
     #[serde(default)]
     pub tail: f64,
+    /// How a stack gained while an earlier gain's reaction is still
+    /// pending is perceived. Default [`ReactGains::Restart`] (the rule
+    /// above: the reaction restarts); [`ReactGains::Each`] gives every
+    /// gained stack its own delay instead.
+    #[serde(default)]
+    pub gains: ReactGains,
     /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
     /// "Unknown keys").
     #[serde(flatten)]
@@ -472,7 +509,65 @@ pub struct ReactionDef {
 
 impl ReactionDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["mean", "stddev", "tail"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["mean", "stddev", "tail", "gains"];
+}
+
+/// [`SimDefaults::channel_lag`]: the pause after a channel, `max(0,
+/// Normal(mean, stddev))` seconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelLagDef {
+    /// The mean, in seconds. Required; finite and `>= 0`.
+    pub mean: f64,
+    /// The standard deviation, in seconds. Default `0` (exactly `mean`);
+    /// finite and `>= 0`. Both `0` fails closed (no lag at all: leave the
+    /// block out).
+    #[serde(default)]
+    pub stddev: f64,
+    /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
+    /// "Unknown keys").
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl ChannelLagDef {
+    /// The declared field names, for `sim::compile`'s unknown-key walk.
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["mean", "stddev"];
+}
+
+/// [`ReactionDef::gains`]: how `react.<buff>` perceives a stack gained
+/// while an earlier gain's reaction is still pending. Written
+/// `"gains": "restart"` (the default) or `"gains": "each"`.
+///
+/// - **`restart`** (default): the rule in [`ReactionDef`] — the pending
+///   reaction restarts with a fresh draw and none of the gains is seen
+///   until it ends, so a steady stream of gains (each sooner than the
+///   delay after the last) keeps every one of them hidden.
+/// - **`each`**: every gained stack draws its OWN delay and is perceived
+///   that long after its own gain, whatever else is pending — the
+///   perceived count is `min(live count, seen + gains whose delay has
+///   ended)`. A gain of `n` stacks at once draws `n` delays, in stack
+///   order, from the buff's stream. Each pending gain's end is a wake
+///   (the rest class, like `restart`'s one). A loss is seen at once:
+///   the perceived count is capped by the live one, and at the buff's
+///   next gain the pending stacks a loss took are dropped (the
+///   latest-ending first) and `seen` falls to the count before that
+///   gain if a loss took it lower. A [`ProcDef::seen`] gain perceives
+///   the live count at once and drops every pending gain, as under
+///   `restart`. Expected-value mode draws nothing: every delay is
+///   `mean + tail`.
+///
+/// The two agree whenever a buff never gains while a reaction is
+/// pending (a one-stack proc buff the rotation spends before it can
+/// proc again).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ReactGains {
+    /// A gain while a reaction is pending restarts it.
+    #[default]
+    Restart,
+    /// Every gained stack is perceived its own delay after its gain.
+    Each,
 }
 
 /// The instant ONE cast's world is measured at — the moment the

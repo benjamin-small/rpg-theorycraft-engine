@@ -263,7 +263,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use super::compile::{CompiledEffect, CompiledValue, SimPlan};
+use super::compile::{CompiledEffect, CompiledReaction, CompiledValue, SimPlan};
 use super::events::{BuffChange, ResourceChange, SimCrit, SimEvent, SimEventKind};
 use super::expected::{q_of, CritModel, NoFire, RollLog};
 use super::report::{
@@ -273,7 +273,7 @@ use crate::build::BuildState;
 use crate::plan::{EvalScratch, Plan, PlanError};
 use crate::rng::{mix_seed, Pcg32};
 use crate::scenario::{Phase, Scenario};
-use crate::simdef::{EvUptime, EventOrder, Measure, ProcRolls, ReapplyPolicy, Trigger};
+use crate::simdef::{EvUptime, EventOrder, Measure, ProcRolls, ReactGains, ReapplyPolicy, Trigger};
 
 /// Execution fidelity for [`run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1102,6 +1102,35 @@ const TICK_STREAM_SALT: u64 = 0x7469_636B_5F68_6974; // "tick_hit"
 /// `bi`'s stream is `split(REACT_STREAM_SALT ^ bi)`.
 const REACT_STREAM_SALT: u64 = 0x7265_6163_745F_746D; // "react_tm"
 
+/// Salt naming the channel-lag side stream ([`Pcg32::split`]).
+const LAG_STREAM_SALT: u64 = 0x6368_616E_5F6C_6167; // "chan_lag"
+
+/// One reaction delay ([`crate::simdef::ReactionDef`]): `max(0,
+/// Normal(mean, stddev)) + Exponential(tail)` drawn from `rng` (Monte
+/// Carlo), or exactly `mean + tail` without one (EV).
+fn draw_reaction(cfg: &CompiledReaction, rng: Option<&mut Pcg32>) -> f64 {
+    match rng {
+        None => cfg.mean + cfg.tail,
+        Some(rng) => {
+            let normal = if cfg.stddev > 0.0 {
+                // Box–Muller: `1 - u` keeps the log's argument in (0, 1].
+                let u1 = 1.0 - rng.next_f64();
+                let u2 = rng.next_f64();
+                let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+                cfg.mean + cfg.stddev * z
+            } else {
+                cfg.mean
+            };
+            let tail = if cfg.tail > 0.0 {
+                -cfg.tail * (1.0 - rng.next_f64()).ln()
+            } else {
+                0.0
+            };
+            normal.max(0.0) + tail
+        }
+    }
+}
+
 /// One `react.<buff>`-tracked buff's perception state
 /// ([`crate::simdef::ReactionDef`]): what the player last perceived and
 /// when the pending reaction (if any) ends.
@@ -1113,8 +1142,13 @@ struct ReactRt {
     /// reads `min(seen, live count)` until `at`, the live count after.
     seen: usize,
     /// Bumped by every gain, so the [`Event::ReactWake`] a restart
-    /// superseded recognizes itself as stale.
+    /// superseded recognizes itself as stale. Under
+    /// [`ReactGains::Each`] it numbers the pending gains instead: each
+    /// wake carries its gain's number.
     generation: u64,
+    /// [`ReactGains::Each`] only: the gains not yet folded into `seen`,
+    /// as `(perceived at, number)`. Empty under `Restart`.
+    pending: Vec<(f64, u64)>,
     /// Monte Carlo: this buff's own delay stream, split off the
     /// iteration's generator before anything draws. `None` in EV, which
     /// uses `mean + tail` and draws nothing.
@@ -1577,6 +1611,14 @@ struct Sim<'a, 'sink> {
     /// being cast inside the in-flight cast: its landing must not end
     /// the outer cast ([`Sim::land`]).
     in_cast: bool,
+    /// No rule may start before this time: the end of the latest
+    /// [`crate::simdef::SimDefaults::channel_lag`]. `0.0` until a
+    /// channel ends (and always without the block).
+    lag_until: f64,
+    /// Monte Carlo with `channel_lag`: its own delay stream, split off
+    /// the iteration's generator before anything draws. `None` in EV and
+    /// without the block.
+    lag_rng: Option<Pcg32>,
     /// The [`WorldSnapshot`] captured at cast START for the single
     /// in-flight cast, when its resolved measure is
     /// [`Measure::CastStart`] — set by [`Sim::begin_cast`] when it
@@ -1709,6 +1751,7 @@ impl<'a> Sim<'a, '_> {
                     at: 0.0,
                     seen: 0,
                     generation: 0,
+                    pending: Vec::new(),
                     rng: rng.as_ref().map(|r| r.split(REACT_STREAM_SALT ^ bi as u64)),
                 })
             })
@@ -1728,6 +1771,11 @@ impl<'a> Sim<'a, '_> {
             prev_gcd: None,
             poll_pending: false,
             in_cast: false,
+            lag_until: 0.0,
+            lag_rng: sim_plan
+                .channel_lag
+                .and(rng.as_ref())
+                .map(|r| r.split(LAG_STREAM_SALT)),
             gcd_ready_at: 0.0,
             segments_total: 0,
             segments_done: 0,
@@ -3704,9 +3752,29 @@ impl<'a> Sim<'a, '_> {
     /// (see [`crate::simdef::ReactionDef`]).
     fn perceived_stacks(&self, bi: usize, now: f64) -> usize {
         let live = self.buffs[bi].instances.len();
+        let each = self
+            .sim_plan
+            .reaction
+            .as_ref()
+            .is_some_and(|c| c.gains == ReactGains::Each);
         match &self.reacts[bi] {
+            Some(r) if each => {
+                let ended = r.pending.iter().filter(|(at, _)| *at <= now).count();
+                (r.seen + ended).min(live)
+            }
             Some(r) if now < r.at => r.seen.min(live),
             _ => live,
+        }
+    }
+
+    /// [`ReactGains::Each`]: fold buff `bi`'s pending gains whose delay
+    /// has ended at `now` into `seen`, capped at `cap` (the live count:
+    /// a loss since is seen at once).
+    fn fold_ended_gains(&mut self, bi: usize, now: f64, cap: usize) {
+        if let Some(r) = self.reacts[bi].as_mut() {
+            let before = r.pending.len();
+            r.pending.retain(|(at, _)| *at > now);
+            r.seen = (r.seen + before - r.pending.len()).min(cap);
         }
     }
 
@@ -3722,6 +3790,13 @@ impl<'a> Sim<'a, '_> {
         let Some(cfg) = &self.sim_plan.reaction else {
             return Ok(());
         };
+        if self.reacts[bi].is_none() {
+            return Ok(());
+        }
+        if cfg.gains == ReactGains::Each {
+            return self.react_gain_each(bi, before, seen);
+        }
+        let cfg = self.sim_plan.reaction.as_ref().expect("checked above");
         let Some(r) = self.reacts[bi].as_mut() else {
             return Ok(());
         };
@@ -3738,32 +3813,84 @@ impl<'a> Sim<'a, '_> {
         } else {
             before
         };
-        let delay = match r.rng.as_mut() {
-            None => cfg.mean + cfg.tail,
-            Some(rng) => {
-                let normal = if cfg.stddev > 0.0 {
-                    // Box–Muller: `1 - u` keeps the log's argument in (0, 1].
-                    let u1 = 1.0 - rng.next_f64();
-                    let u2 = rng.next_f64();
-                    let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-                    cfg.mean + cfg.stddev * z
-                } else {
-                    cfg.mean
-                };
-                let tail = if cfg.tail > 0.0 {
-                    -cfg.tail * (1.0 - rng.next_f64()).ln()
-                } else {
-                    0.0
-                };
-                normal.max(0.0) + tail
-            }
-        };
+        let delay = draw_reaction(cfg, r.rng.as_mut());
         r.at = now + delay;
         r.generation += 1;
         let (at, generation) = (r.at, r.generation);
         // A zero delay is no reaction at all: the decision every event
         // already runs sees the gain.
         if at > now {
+            self.schedule(
+                at,
+                Event::ReactWake {
+                    buff: bi,
+                    generation,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// [`crate::simdef::SimDefaults::channel_lag`]: a channel just
+    /// landed its last segment — hold every rule until `now + lag` and
+    /// wake the rotation then. A no-op without the block.
+    fn start_channel_lag(&mut self) -> Result<(), PlanError> {
+        let Some((mean, stddev)) = self.sim_plan.channel_lag else {
+            return Ok(());
+        };
+        let lag = match self.lag_rng.as_mut() {
+            None => mean,
+            Some(rng) if stddev > 0.0 => {
+                // Box–Muller, as for reactions.
+                let u1 = 1.0 - rng.next_f64();
+                let u2 = rng.next_f64();
+                let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+                (mean + stddev * z).max(0.0)
+            }
+            Some(_) => mean,
+        };
+        if lag > 0.0 {
+            self.lag_until = self.time + lag;
+            self.schedule(self.lag_until, Event::Wake)?;
+        }
+        Ok(())
+    }
+
+    /// [`Sim::react_gain`] under [`ReactGains::Each`]: every stack this
+    /// gain adds (`before` → the live count) is perceived its own delay
+    /// after now; see [`ReactGains`] for the rule.
+    fn react_gain_each(&mut self, bi: usize, before: usize, seen: bool) -> Result<(), PlanError> {
+        let now = self.time;
+        let live = self.buffs[bi].instances.len();
+        // Gains already perceived first, then whatever a loss took: the
+        // seen count falls to `before`, and pending stacks beyond it
+        // (the latest-ending first) are gone.
+        self.fold_ended_gains(bi, now, before);
+        let cfg = self.sim_plan.reaction.as_ref().expect("tracked buff");
+        let r = self.reacts[bi].as_mut().expect("tracked buff");
+        let keep = before.saturating_sub(r.seen);
+        if r.pending.len() > keep {
+            r.pending.sort_by(|a, b| a.0.total_cmp(&b.0));
+            r.pending.truncate(keep);
+        }
+        if seen {
+            r.seen = live;
+            r.pending.clear();
+            return Ok(());
+        }
+        let mut wakes = Vec::new();
+        for _ in before..live {
+            let delay = draw_reaction(cfg, r.rng.as_mut());
+            if delay > 0.0 {
+                r.generation += 1;
+                r.pending.push((now + delay, r.generation));
+                wakes.push((now + delay, r.generation));
+            } else {
+                // A zero delay is no reaction at all.
+                r.seen += 1;
+            }
+        }
+        for (at, generation) in wakes {
             self.schedule(
                 at,
                 Event::ReactWake {
@@ -4031,7 +4158,9 @@ impl<'a> Sim<'a, '_> {
                 .cooldown_ready_at
                 .max(self.gcd_ready_at),
             _ => self.actions[action].cooldown_ready_at,
-        };
+        }
+        // A channel's lag holds every rule, on or off the GCD.
+        .max(self.lag_until);
         let words = sim_plan.segments_done_slot;
         let live_words = cancel_scan.then(|| {
             let live = [self.scratch.slots[words], self.scratch.slots[words + 1]];
@@ -4565,6 +4694,9 @@ impl<'a> Sim<'a, '_> {
         if last && !self.in_cast {
             self.mid_cast = false;
             self.in_flight = None;
+            if part != Part::Whole {
+                self.start_channel_lag()?;
+            }
         }
         let damage_measure = snap.as_ref().and_then(|s| s.damage.as_ref());
         if let Some(cast_id) = self.traced_cast_id() {
@@ -6037,9 +6169,22 @@ impl<'a> Sim<'a, '_> {
                 }
                 Event::Wake => {}
                 Event::ReactWake { buff, generation } => {
-                    decide = self.reacts[buff]
+                    let each = self
+                        .sim_plan
+                        .reaction
                         .as_ref()
-                        .is_some_and(|r| r.generation == generation);
+                        .is_some_and(|c| c.gains == ReactGains::Each);
+                    decide = self.reacts[buff].as_ref().is_some_and(|r| {
+                        if each {
+                            r.pending.iter().any(|&(_, g)| g == generation)
+                        } else {
+                            r.generation == generation
+                        }
+                    });
+                    if each && decide {
+                        let live = self.buffs[buff].instances.len();
+                        self.fold_ended_gains(buff, self.time, live);
+                    }
                 }
                 Event::Poll => self.poll_pending = false,
                 Event::DelayedCast { action, proc } => {

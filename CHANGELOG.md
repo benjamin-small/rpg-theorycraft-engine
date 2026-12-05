@@ -76,6 +76,23 @@ until then, per semver's "anything goes" pre-1.0 clause).
   1400 after) and `a_cut_before_landing_redecides_after_the_landing`
   (1400, jab 2 casts; beginning the pre-landing winner instead gives
   1250).
+- `ReactionDef::gains` (`"reaction": { ..., "gains": "each" }`, default
+  `"restart"`): under `each` every gained stack is perceived its own
+  delay after its gain, so a stream of gains no longer keeps restarting
+  the reaction (`react.<buff>` reads `min(live, seen + gains whose delay
+  ended)`); a loss drops the pending stacks it took at the next gain; a
+  `seen` gain perceives the live count. Pinned by `tests/react.rs`
+  (stacks at 0, 0.4, 0.8 seen at 0.5 / 0.9 / 1.3 vs 1.3 / 1.3 / 1.3
+  restarting; one draw per stack of a multi-stack gain). Configs without
+  it are byte-identical.
+- `SimDefaults::channel_lag` (`"channel_lag": { "mean": 0.25, "stddev":
+  0.06 }`): after a segmented cast lands its last segment no rule may
+  start for `max(0, Normal(mean, stddev))` seconds (exactly `mean` in
+  EV, its own RNG stream in Monte Carlo); a cancelled channel and an
+  unsegmented cast pause nothing; the GCD runs on through it. Pinned by
+  `tests/channel_lag.rs` (next at 1.25 vs 1.0; 1.5 vs 1.75 against a
+  1.5 GCD; 4000 draws: mean 0.25, sd 0.06). Configs without it are
+  byte-identical (no draw).
 - `ActionDef::free_cast_procs` (`"free_cast_procs": true`, default
   `false`): a free cast of the action (`cast_action` or
   `delayed_cast`) samples its crit in Monte Carlo like a landing (its
