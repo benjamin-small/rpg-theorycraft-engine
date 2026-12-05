@@ -891,6 +891,27 @@ pub struct ResourceDef {
     pub max: String,
     /// Expression (over stats/conditions) for the per-second regen rate.
     pub regen_per_sec: String,
+    /// Expression (over stats/conditions, like `max`) for the amount the
+    /// pool holds when the fight starts: Rage starts empty where mana
+    /// starts full.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`) = the pool starts full, at its initial `max`: the
+    /// pre-`initial` behavior, byte-identical for every config without it.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Once, at the start of the run, after the initial state fold (the
+    /// same world the initial `max` is read in). It must be finite and in
+    /// `[0, max]`, else a run error naming the resource.
+    ///
+    /// # Interactions
+    ///
+    /// Nothing after the start reads it: a later `max` change clamps the
+    /// amount as for any pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial: Option<String>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this resource.
@@ -902,7 +923,7 @@ impl ResourceDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
     /// Staleness here only degrades the did-you-mean, never
     /// correctness — see `config_keys`' module docs ("Staleness").
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["max", "regen_per_sec"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["max", "regen_per_sec", "initial"];
 }
 
 /// One action the rotation can cast: timing, resource cost/gain, and an
