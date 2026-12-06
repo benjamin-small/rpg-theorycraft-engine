@@ -1038,6 +1038,10 @@ struct ResourceRt {
     /// one the bare-name sim word reads (`min(amount + regen × dt, max)`).
     /// Kept only when [`ResourceRt::tracked`]; see [`amount_integral`].
     integral: f64,
+    /// What the most recently started rotation cast paid of this
+    /// resource (`spent.<resource>`): `0.0` when its cost names none of
+    /// it, and before the first cast.
+    spent: f64,
 }
 
 /// `∫₀^dt min(a + g·s, m) ds` — the amount a pool reads over a span it
@@ -1800,6 +1804,7 @@ impl<'a> Sim<'a, '_> {
                     starved_since: None,
                     tracked: false,
                     integral: 0.0,
+                    spent: 0.0,
                 })
                 .collect(),
             resource_max: vec![0.0; n_resources],
@@ -3738,6 +3743,10 @@ impl<'a> Sim<'a, '_> {
             self.scratch.slots[sim_plan.since_base + pi] = now - self.procs[pi].last_roll;
             self.scratch.slots[sim_plan.since_base + np + pi] = now - self.procs[pi].last_fire;
         }
+        // `spent.<resource>`.
+        for (ri, r) in self.resources.iter().enumerate() {
+            self.scratch.slots[sim_plan.spent_base + ri] = r.spent;
+        }
         // `react.<buff>`, for the tracked buffs only (no other slot of
         // the range is ever read).
         if let Some(re) = &sim_plan.reaction {
@@ -4371,6 +4380,13 @@ impl<'a> Sim<'a, '_> {
             gcd.map(|seconds| now + seconds),
             None,
         );
+        // `spent.<resource>`: every resource, 0 where this cast pays none.
+        for r in &mut self.resources {
+            r.spent = 0.0;
+        }
+        for &(ri, amt) in &costs {
+            self.resources[ri].spent = amt;
+        }
         self.pay_cost(&costs, now);
         self.actions[action].cooldown_ready_at = now + cooldown;
         if let Some(gcd) = gcd {

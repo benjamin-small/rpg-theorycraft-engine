@@ -45,6 +45,17 @@ until then, per semver's "anything goes" pre-1.0 clause).
   by `tests/resource_initial.rs` (initial 0: spends at 2, 4 vs full: 0,
   0, 2, 4; `start` = 40: 1, 2, 4). `ResourceDef` and `CompiledResource`
   gain public fields. Configs without it are byte-identical.
+- The sim word `spent.<resource>`: what the most recently started
+  rotation cast paid of the resource, stamped at cast start for every
+  resource (0 where the cast's cost names none of it, and before the
+  first cast; free casts never stamp it). A finisher spending every
+  combo point reads it for its damage, its buffs' durations and its
+  gains. Pinned by `tests/spent.rs` (spends of 2, 3, 4 deal 20, 30, 40
+  and set durations ending at 4, 8, 13; the pool itself reads 0 after
+  payment; a non-paying cast reads 0; Expected mode the same).
+  Mutation-checked (the zeroing and the stamp each fail a pin). The slot
+  layout gains a range before `objective.<name>`; `SimPlan` gains
+  `spent_base`. Results of configs that don't read it are unchanged.
 - Proc clocks, the sim words `since_roll.<proc>` and
   `since_fire.<proc>`: seconds since the proc's `chance` was last
   evaluated for a roll (past its filter and ICD) and since it last

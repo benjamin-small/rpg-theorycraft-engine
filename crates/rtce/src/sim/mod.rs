@@ -49,6 +49,12 @@
 //!   start before the first), stamped at the fire, before its effects.
 //!   With `since_roll`, what a real-procs-per-minute chance with
 //!   bad-luck protection reads.
+//! - `spent.<resource>` — what the most recently STARTED rotation cast
+//!   paid of `<resource>`, stamped at its cast start (`0` where its cost
+//!   names none of it, and before the first cast). Free casts pay nothing
+//!   and never stamp it. A finisher that spends every combo point reads
+//!   it at its landing for its damage, the durations of the buffs it
+//!   applies, its gains and its procs; the pool itself is already paid.
 //! - each resource, by its bare name — the resource's current amount.
 //! - `cooldown.<action>` — seconds remaining before `<action>` is off
 //!   cooldown (`0` = ready).
@@ -387,7 +393,8 @@
 //!   buff_remaining.<buff>…, casts.<action>…, stacks.<buff>…,
 //!   segments_done, segments_remain, gcd_remaining, cast_remaining,
 //!   casting.<action>…, prev_gcd.<action>…, react.<buff>…,
-//!   since_roll.<proc>…, since_fire.<proc>…, objective.<name>… ]
+//!   since_roll.<proc>…, since_fire.<proc>…, spent.<resource>…,
+//!   objective.<name>… ]
 //! ```
 //!
 //! The `react.<buff>…` range exists only when
