@@ -2255,32 +2255,85 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         });
     }
 
-    // `free_cast_procs`: a free cast never chains into another.
-    for a in actions
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| a.free_cast_procs)
+    // `free_cast_procs`: a free cast's hit procs may free-cast further
+    // actions, but the chain must end: no cycle in the graph whose edges
+    // run from a flagged action, through a hit proc that considers it,
+    // to each action that proc casts (now or delayed).
     {
-        let (ai, action) = a;
-        for p in &procs {
-            let hit = matches!(
-                p.trigger,
-                Trigger::OnHit | Trigger::OnCrit | Trigger::OnNonCrit
-            );
-            let considers = p.actions.as_ref().is_none_or(|l| l.contains(&ai));
-            let casts = p.effects.iter().any(|e| {
-                matches!(
-                    e,
-                    CompiledEffect::CastAction(_) | CompiledEffect::DelayedCast(_)
-                )
-            });
-            if hit && considers && casts {
+        let mut edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); actions.len()];
+        for (ai, _) in actions
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.free_cast_procs)
+        {
+            for (pi, p) in procs.iter().enumerate() {
+                let hit = matches!(
+                    p.trigger,
+                    Trigger::OnHit | Trigger::OnCrit | Trigger::OnNonCrit
+                );
+                if !hit || !p.actions.as_ref().is_none_or(|l| l.contains(&ai)) {
+                    continue;
+                }
+                for e in &p.effects {
+                    let target = match e {
+                        CompiledEffect::CastAction(b) => *b,
+                        CompiledEffect::DelayedCast(di) => delayed_casts[*di].action,
+                        _ => continue,
+                    };
+                    edges[ai].push((pi, target));
+                }
+            }
+        }
+        // Depth-first, colouring 0 unvisited, 1 on the path, 2 done.
+        fn visit(
+            a: usize,
+            edges: &[Vec<(usize, usize)>],
+            colour: &mut [u8],
+            path: &mut Vec<(usize, usize)>,
+        ) -> Option<Vec<(usize, usize)>> {
+            colour[a] = 1;
+            for &(p, b) in &edges[a] {
+                path.push((p, b));
+                if colour[b] == 1 {
+                    return Some(path.clone());
+                }
+                if colour[b] == 0 {
+                    if let Some(c) = visit(b, edges, colour, path) {
+                        return Some(c);
+                    }
+                }
+                path.pop();
+            }
+            colour[a] = 2;
+            None
+        }
+        let mut colour = vec![0u8; actions.len()];
+        for start in 0..actions.len() {
+            if colour[start] != 0 {
+                continue;
+            }
+            let mut path = Vec::new();
+            if let Some(cycle) = visit(start, &edges, &mut colour, &mut path) {
+                // The cycle closes on the action its last edge points
+                // back to: name the path from there.
+                let back = cycle.last().expect("a cycle has an edge").1;
+                let mut text = format!("`{}`", actions[back].name);
+                let mut node = start;
+                let mut on = false;
+                for &(p, b) in &cycle {
+                    on |= node == back;
+                    if on {
+                        text.push_str(&format!(
+                            " -> proc `{}` -> `{}`",
+                            procs[p].name, actions[b].name
+                        ));
+                    }
+                    node = b;
+                }
                 return Err(PlanError {
                     what: format!(
-                        "proc `{}` casts from a hit of `{}`, whose `free_cast_procs` \
-                         rolls hit procs on its free casts: a free cast never chains \
-                         into another",
-                        p.name, action.name
+                        "free-cast cycle: {text}. A free cast with `free_cast_procs` may \
+                         start others through its hit procs, but the chain must end"
                     ),
                 });
             }

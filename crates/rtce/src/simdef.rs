@@ -1142,10 +1142,14 @@ pub struct ActionDef {
     ///
     /// # Interactions
     ///
-    /// - No chaining: a hit-triggered proc that considers this action
-    ///   (names it, or has no `actions` filter) may not
-    ///   `cast_action` or `delayed_cast` — a compile error. A free cast
-    ///   never starts another.
+    /// - Chaining must end: a hit-triggered proc that considers this
+    ///   action (names it, or has no `actions` filter) may
+    ///   `cast_action` or `delayed_cast` another action, whose own free
+    ///   cast, if it has this flag, rolls its hit procs in turn (a
+    ///   Rampage strike that procs a Slayer's Strike). A cycle — an
+    ///   action reachable again from itself this way — is a compile
+    ///   error naming it, so the recursion is bounded by the number of
+    ///   actions.
     /// - One crit draw per free cast: a `crit_rolls: per_hit` action
     ///   whose free cast measures more than one hit is a run error (out
     ///   of scope).
@@ -1275,8 +1279,9 @@ pub struct ActionDef {
     /// effect OF the action, like `gain` and `damage`, not part of the
     /// cast pipeline (cost, cooldown, further proc rolls) that the
     /// free-cast path deliberately skips. And because `cast_action`
-    /// cannot appear in THIS list, a free cast never chains into
-    /// another.
+    /// cannot appear in THIS list, a free cast never starts another
+    /// through its own effects (only through the hit procs that
+    /// [`ActionDef::free_cast_procs`] rolls).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<EffectDef>,
     /// The ordered segments of a MULTI-LANDING cast (a channel, a combo
