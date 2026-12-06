@@ -994,6 +994,16 @@ enum Afford {
 /// A rule whose `when` passed is eligible NOW iff its action's cooldown
 /// is ready and its cost payable now — the half of [`Sim::rule_gates`]'s
 /// answer both the rotation decision and the cancel scan act on.
+/// Whether the GCD lock holds a GCD-bound action in a rule's gates.
+#[derive(Clone, Copy)]
+enum GcdLock {
+    /// The lock counts like a cooldown (every decision, and the default
+    /// cancel scan).
+    Holds,
+    /// The lock is ignored ([`crate::simdef::Rule::interrupt_immediate`]).
+    Ignored,
+}
+
 fn gates_pass_now(cooldown_ready_at: f64, afford: Afford, now: f64) -> bool {
     cooldown_ready_at <= now && afford == Afford::Now
 }
@@ -3989,6 +3999,20 @@ impl<'a> Sim<'a, '_> {
         instant: &'static str,
         cancel_scan: bool,
     ) -> Result<Option<(f64, Afford)>, PlanError> {
+        self.rule_gates_with(ridx, now, instant, cancel_scan, GcdLock::Holds)
+    }
+
+    /// [`Sim::rule_gates`] with the GCD lock's part chosen: under
+    /// [`GcdLock::Ignored`] a GCD-bound action's readiness is its
+    /// cooldown alone ([`crate::simdef::Rule::interrupt_immediate`]).
+    fn rule_gates_with(
+        &mut self,
+        ridx: usize,
+        now: f64,
+        instant: &'static str,
+        cancel_scan: bool,
+        gcd: GcdLock,
+    ) -> Result<Option<(f64, Afford)>, PlanError> {
         let sim_plan = self.sim_plan;
         let rule = &sim_plan.rules[ridx];
         if let Some(w) = &rule.when {
@@ -4002,11 +4026,11 @@ impl<'a> Sim<'a, '_> {
         let action = rule.action;
         // A GCD-bound action is held by the lock exactly like a cooldown,
         // so the eligibility answer and the wake time both see it.
-        let cd_ready = match sim_plan.actions[action].gcd {
-            Some(_) => self.actions[action]
+        let cd_ready = match (&sim_plan.actions[action].gcd, gcd) {
+            (Some(_), GcdLock::Holds) => self.actions[action]
                 .cooldown_ready_at
                 .max(self.gcd_ready_at),
-            None => self.actions[action].cooldown_ready_at,
+            _ => self.actions[action].cooldown_ready_at,
         };
         let words = sim_plan.segments_done_slot;
         let live_words = cancel_scan.then(|| {
@@ -4068,18 +4092,33 @@ impl<'a> Sim<'a, '_> {
     /// deterministic. Allocation-free beyond what the scanned rules'
     /// gates and the winner's cast start already do.
     fn try_cancel(&mut self, action: usize) -> Result<bool, PlanError> {
-        let Some(ridx) = self.cast_rule else {
+        let Some(wi) = self.cancel_winner(action)? else {
             return Ok(false);
+        };
+        self.end_cancelled(action, wi);
+        self.cast_rule = Some(wi);
+        self.begin_cast(self.sim_plan.rules[wi].action)?;
+        Ok(true)
+    }
+
+    /// The decision half of [`Sim::try_cancel`]: the index of the first
+    /// rule ranked above the in-flight cast's whose gates pass now, when
+    /// that rule may cut it (`interrupt` set, `interrupt_if` holding,
+    /// before the horizon); `None` otherwise. Changes no state beyond
+    /// the slot refreshes its reads need.
+    fn cancel_winner(&mut self, action: usize) -> Result<Option<usize>, PlanError> {
+        let Some(ridx) = self.cast_rule else {
+            return Ok(None);
         };
         let sim_plan = self.sim_plan;
         let rule = &sim_plan.rules[ridx];
         debug_assert_eq!(rule.action, action, "the in-flight cast is its rule's");
         if !rule.interrupt {
-            return Ok(false);
+            return Ok(None);
         }
         let now = self.time;
         if now >= self.duration {
-            return Ok(false);
+            return Ok(None);
         }
         self.refresh_time_varying_slots();
         if let Some(gate) = &rule.interrupt_if {
@@ -4087,34 +4126,46 @@ impl<'a> Sim<'a, '_> {
                 self.fill_objective_slots(ObjectiveWorld::Plain, "at a segment boundary")?;
             }
             if gate.eval(&self.scratch.slots) == 0.0 {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        for (wi, winner) in sim_plan.rules.iter().enumerate().take(ridx) {
+        // `interrupt_immediate`: the GCD lock does not hold the winner
+        // back (the decision after the cut waits for it instead).
+        let gcd = if rule.interrupt_immediate {
+            GcdLock::Ignored
+        } else {
+            GcdLock::Holds
+        };
+        for wi in 0..ridx {
             let Some((cd_ready, afford)) =
-                self.rule_gates(wi, now, "at a segment boundary", true)?
+                self.rule_gates_with(wi, now, "at a segment boundary", true, gcd)?
             else {
                 continue;
             };
             if gates_pass_now(cd_ready, afford, now) {
-                if let Some(cast_id) = self.traced_cast_id() {
-                    self.emit(SimEventKind::CastCancelled {
-                        cast_id,
-                        segments_landed: self.segments_done,
-                        replacement: &sim_plan.actions[winner.action].name,
-                    });
-                }
-                self.mid_cast = false;
-                self.in_flight = None;
-                self.segments_done = 0;
-                self.segments_total = 0;
-                self.actions[action].cancelled += 1;
-                self.cast_rule = Some(wi);
-                self.begin_cast(winner.action)?;
-                return Ok(true);
+                return Ok(Some(wi));
             }
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// End `action`'s in-flight cast as cancelled in favour of rule
+    /// `wi`: trace it, clear the in-flight state and count the cancel.
+    /// Starts nothing; the caller decides what follows.
+    fn end_cancelled(&mut self, action: usize, wi: usize) {
+        let sim_plan = self.sim_plan;
+        if let Some(cast_id) = self.traced_cast_id() {
+            self.emit(SimEventKind::CastCancelled {
+                cast_id,
+                segments_landed: self.segments_done,
+                replacement: &sim_plan.actions[sim_plan.rules[wi].action].name,
+            });
+        }
+        self.mid_cast = false;
+        self.in_flight = None;
+        self.segments_done = 0;
+        self.segments_total = 0;
+        self.actions[action].cancelled += 1;
     }
 
     /// Start `action`'s cast at `self.time`. Both expression-valued
@@ -4319,13 +4370,35 @@ impl<'a> Sim<'a, '_> {
     /// and before the next segment starts, the player-cancel check
     /// ([`Sim::try_cancel`]) runs; a cancel returns at once, since the
     /// replacement cast owns the timeline from there.
+    ///
+    /// Under [`SimDefaults::interrupt_before_landing`] the check moves
+    /// ahead of each non-last landing ([`Sim::cancel_winner`]); a cut it
+    /// decides lets the segment land, then ends the cast with no
+    /// replacement begun, so the run loop's decision after this event
+    /// picks the next cast afresh.
+    ///
+    /// [`SimDefaults::interrupt_before_landing`]: crate::simdef::SimDefaults::interrupt_before_landing
     fn land_segment(&mut self, action: usize, segment: usize) -> Result<(), PlanError> {
         let n = self.sim_plan.actions[action].segments.len();
+        let before = self.sim_plan.interrupt_before_landing;
         let mut segment = segment;
         loop {
-            self.land(action, Part::Segment(segment))?;
             let next = segment + 1;
-            if next == n || self.try_cancel(action)? || self.start_segment(action, next)? {
+            let cut = if before && next < n {
+                self.cancel_winner(action)?
+            } else {
+                None
+            };
+            self.land(action, Part::Segment(segment))?;
+            if next == n {
+                return Ok(());
+            }
+            if let Some(wi) = cut {
+                self.end_cancelled(action, wi);
+                self.cast_rule = None;
+                return Ok(());
+            }
+            if (!before && self.try_cancel(action)?) || self.start_segment(action, next)? {
                 return Ok(());
             }
             segment = next;
@@ -6394,6 +6467,7 @@ mod tests {
             rules: vec![Rule {
                 interrupt: None,
                 interrupt_if: None,
+                interrupt_immediate: false,
                 while_casting: false,
                 extra: Default::default(),
                 action: "filler".into(),
@@ -6518,6 +6592,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -6601,6 +6676,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "spender".into(),
@@ -6659,6 +6735,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "nova".into(),
@@ -6753,6 +6830,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "spender".into(),
@@ -6761,6 +6839,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "generator".into(),
@@ -6825,6 +6904,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "beam".into(),
@@ -7001,6 +7081,7 @@ mod tests {
                 Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "charge_gen".into(),
@@ -7009,6 +7090,7 @@ mod tests {
                 Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -7090,6 +7172,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "spam".into(),
@@ -7200,6 +7283,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "spender".into(),
@@ -7352,6 +7436,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "empower".into(),
@@ -7360,6 +7445,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "filler".into(),
@@ -7460,6 +7546,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "a".into(),
@@ -7539,6 +7626,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "instant_nop".into(),
@@ -7698,6 +7786,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "empower".into(),
@@ -7706,6 +7795,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "filler".into(),
@@ -7793,6 +7883,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "spam".into(),
@@ -7887,6 +7978,7 @@ mod tests {
                     rules: vec![Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "filler".into(),
@@ -8038,6 +8130,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -8166,6 +8259,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -8501,6 +8595,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "spam".into(),
@@ -8615,6 +8710,7 @@ mod tests {
                     rules: vec![Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "spam".into(),
@@ -8718,6 +8814,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "trigger".into(),
@@ -8791,6 +8888,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "spam".into(),
@@ -8865,6 +8963,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "spam".into(),
@@ -9088,6 +9187,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -9247,6 +9347,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "strike".into(),
@@ -9888,6 +9989,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -10004,6 +10106,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "spend".into(),
@@ -10351,6 +10454,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "charge_gen".into(),
@@ -10359,6 +10463,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "nuke".into(),
@@ -10367,6 +10472,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "filler".into(),
@@ -10505,6 +10611,7 @@ mod tests {
             let probe = |action: &str| Rule {
                 interrupt: None,
                 interrupt_if: None,
+                interrupt_immediate: false,
                 while_casting: false,
                 extra: Default::default(),
                 action: action.into(),
@@ -10516,6 +10623,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "charge_gen".into(),
@@ -10526,6 +10634,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "filler".into(),
@@ -10937,6 +11046,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "opener".into(),
@@ -10945,6 +11055,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "filler".into(),
@@ -11873,6 +11984,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: action.into(),
@@ -13090,6 +13202,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "a".into(),
@@ -13098,6 +13211,7 @@ mod tests {
                     Rule {
                         interrupt: None,
                         interrupt_if: None,
+                        interrupt_immediate: false,
                         while_casting: false,
                         extra: Default::default(),
                         action: "b".into(),
@@ -13675,6 +13789,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -16590,6 +16705,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "venom".into(),
@@ -16813,6 +16929,7 @@ mod tests {
                         Rule {
                             interrupt: None,
                             interrupt_if: None,
+                            interrupt_immediate: false,
                             while_casting: false,
                             extra: Default::default(),
                             action: "venom".into(),
@@ -16821,6 +16938,7 @@ mod tests {
                         Rule {
                             interrupt: None,
                             interrupt_if: None,
+                            interrupt_immediate: false,
                             while_casting: false,
                             extra: Default::default(),
                             action: "filler".into(),
@@ -16931,6 +17049,7 @@ mod tests {
                 rules: vec![Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "shout".into(),
@@ -18252,6 +18371,144 @@ mod tests {
             assert_eq!(r.actions["slam"].casts, 5);
             assert_eq!(r.actions["slam"].cancelled, 2);
             assert_eq!(r.actions["jab"].casts, 3);
+        }
+
+        // ==============================================================
+        // `defaults.interrupt_before_landing`: the check runs BEFORE a
+        // non-last segment lands, against the state it lands into; a cut
+        // lets that segment land and then ends the cast, and the next
+        // decision is a fresh one.
+        // ==============================================================
+
+        const BEFORE: &str = r#""defaults": { "interrupt_before_landing": true },"#;
+
+        // The fixture with `interrupt_if: "segments_done == 0"`: the gate
+        // reads the PRE-landing state, where segments_done is 0 at the
+        // only non-last boundary.
+        // Before:
+        //   jab 0–0.25 (ready 2); A 0.25: check at 0.75 (jab not
+        //   ready), seg 0 lands, 1.5 → 400;
+        //   B 1.5: check at 2.0 → cut; seg 0 lands (100), the cast
+        //   ends; the fresh decision casts jab 2.0–2.25 (ready 4);
+        //   C 2.25: 2.75, 3.5 → 400; D 3.5: 4.0 cut (100); jab
+        //   4.0–4.25; E 4.25: 4.75 (100), 5.5 past the horizon.
+        //   jab 150 + slam 1100 → 1250, cancelled 2.
+        // After (the default): segments_done is 1 at that boundary, the
+        //   gate never holds → the 1400 no-interrupt timeline.
+        #[test]
+        fn interrupt_before_landing_reads_the_pre_landing_state() {
+            let rules = jab_over_slam(r#""interrupt_if": "segments_done == 0","#);
+            let r = cancel_ev(&cancel_simdef(&slam_with(""), JAB, BEFORE), &rules, 5.0);
+            assert_total(&r, 1250.0, "before landing");
+            assert_eq!(r.actions["slam"].casts, 5);
+            assert_eq!(r.actions["slam"].cancelled, 2);
+            assert_eq!(r.actions["jab"].casts, 3);
+
+            let r = cancel_ev(&cancel_simdef(&slam_with(""), JAB, ""), &rules, 5.0);
+            assert_total(&r, 1400.0, "after landing");
+            assert_eq!(r.actions["slam"].cancelled, 0);
+        }
+
+        // slam's segment 0 applies `fury` (0.6 s); jab is ruled
+        // `when: "buff.fury == 0"`. A cut decided before segment 0 lands
+        // finds jab eligible, but the landing raises fury, so the fresh
+        // decision after it skips jab and restarts slam.
+        //   jab 0–0.25 (ready 2);
+        //   A 0.25: 0.75 (jab not ready; fury to 1.35), 1.5 → 400;
+        //   B 1.5: check at 2.0 (fury down, jab ready) → cut; seg 0
+        //     lands (100, fury to 2.6); fresh decision: fury up, so
+        //     slam C 2.0: 2.5 (fury up: no cut; fury to 3.1), 3.25;
+        //   3.25: jab (ready) 3.25–3.5 (ready 5.25);
+        //   D 3.5: 4.0 (jab not ready), 4.75; E 4.75: 5.25 past.
+        //   jab 100 + slam 4 × 100 + 3 × 300 → 1400; slam casts 4,
+        //   cancelled 1, jab casts 2.
+        // Mutation (begin the pre-landing winner): jab at 2.0 → jab
+        //   casts 3.
+        #[test]
+        fn a_cut_before_landing_redecides_after_the_landing() {
+            let slam = slam_with("").replacen(
+                r#"{ "duration": 0.5,"#,
+                r#"{ "duration": 0.5, "effects": [ { "apply_buff": "fury" } ],"#,
+                1,
+            );
+            assert!(slam.contains("fury"), "the segment fixture changed: {slam}");
+            let def = cancel_simdef(&slam, JAB, BEFORE).replace(
+                r#""fury": { "duration": 0.1 }"#,
+                r#""fury": { "duration": 0.6 }"#,
+            );
+            let r = cancel_ev(
+                &def,
+                r#"[ { "action": "jab", "when": "buff.fury == 0" },
+                     { "action": "slam", "interrupt": true } ]"#,
+                5.0,
+            );
+            assert_total(&r, 1400.0, "redecide");
+            assert_eq!(r.actions["slam"].casts, 4);
+            assert_eq!(r.actions["slam"].cancelled, 1);
+            assert_eq!(r.actions["jab"].casts, 2);
+        }
+
+        // `interrupt_immediate`: under `interrupt_before_landing` the cut
+        // ignores the GCD lock; the next cast waits for it. slam holds a
+        // 1 s GCD, jab a 0.25 s one; rules `[jab, slam(interrupt)]`.
+        // Without immediate:
+        //   jab 0–0.25 (ready 2); A 0.25 (lock 1.25): 0.75, 1.5;
+        //   B 1.5 (lock 2.5): 2.0 jab off cooldown but locked → no
+        //   cut; 2.75; jab 2.75–3.0 (ready 4.75); C 3.0 (lock 4.0):
+        //   3.5, 4.25; D 4.25 (lock 5.25): 4.75 locked → no cut; 5.5
+        //   past. jab 100 + slam 4 × 100 + 3 × 300 → 1400, cancelled 0.
+        // With immediate:
+        //   B 1.5: 2.0 → cut (seg 0 lands); the lock holds to 2.5: jab
+        //   2.5–2.75 (ready 4.5); C 2.75 (lock 3.75): 3.25, 4.0;
+        //   D 4.0 (lock 5.0): 4.5 → cut; the lock ends at the horizon.
+        //   jab 100 + slam 4 × 100 + 2 × 300 → 1100, cancelled 2.
+        #[test]
+        fn interrupt_immediate_cuts_inside_the_gcd_lock() {
+            let slam = slam_with(r#""gcd": "1.0","#);
+            let jab = r#"{ "cast_time": "0.25", "cooldown": 2.0, "gcd": "0.25",
+                           "damage": { "stats": { "dmg": 50 } } }"#;
+            let def = cancel_simdef(&slam, jab, BEFORE);
+            let r = cancel_ev(&def, &jab_over_slam(r#""interrupt": true,"#), 5.0);
+            assert_total(&r, 1400.0, "locked");
+            assert_eq!(r.actions["slam"].cancelled, 0);
+            assert_eq!(r.actions["jab"].casts, 2);
+
+            let rules = jab_over_slam(r#""interrupt": true, "interrupt_immediate": true,"#);
+            let r = cancel_ev(&def, &rules, 5.0);
+            assert_total(&r, 1100.0, "immediate");
+            assert_eq!(r.actions["slam"].casts, 4);
+            assert_eq!(r.actions["slam"].cancelled, 2);
+            assert_eq!(r.actions["jab"].casts, 2);
+        }
+
+        // `interrupt_immediate` would begin a winner inside the GCD lock
+        // under the default check, so it requires
+        // `interrupt_before_landing`, and an interrupting rule.
+        #[test]
+        fn interrupt_immediate_fails_closed_without_its_preconditions() {
+            let simdef: SimDef =
+                serde_json::from_str(&cancel_simdef(&slam_with(""), JAB, "")).unwrap();
+            let rot = |rules: &str| -> Rotation {
+                serde_json::from_str(&format!(r#"{{ "rules": {rules} }}"#)).unwrap()
+            };
+            let e = sim_compile(
+                &seg_plan(),
+                &simdef,
+                &rot(&jab_over_slam(
+                    r#""interrupt": true, "interrupt_immediate": true,"#,
+                )),
+            )
+            .unwrap_err();
+            assert!(e.what.contains("interrupt_before_landing"), "{}", e.what);
+            let before: SimDef =
+                serde_json::from_str(&cancel_simdef(&slam_with(""), JAB, BEFORE)).unwrap();
+            let e = sim_compile(
+                &seg_plan(),
+                &before,
+                &rot(&jab_over_slam(r#""interrupt_immediate": true,"#)),
+            )
+            .unwrap_err();
+            assert!(e.what.contains("needs `interrupt`"), "{}", e.what);
         }
 
         // --------------------------------------------------------------

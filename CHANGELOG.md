@@ -56,6 +56,26 @@ until then, per semver's "anything goes" pre-1.0 clause).
   later proc of the cast reads 0; Expected mode 2, 6 / 5). The slot
   layout gains two ranges before `objective.<name>`; `SimPlan` gains
   `since_base`. Results of configs that don't read them are unchanged.
+- `Rule::interrupt_immediate` (default `false`): the cancel scan tests
+  the higher rules with the GCD lock ignored (cooldown and cost still
+  apply), so a cut can land while the lock runs; the next cast waits
+  for it (SimulationCraft's `interrupt_immediate`). Requires an
+  interrupting rule and `defaults.interrupt_before_landing`, else a
+  compile error. Pinned by `interrupt_immediate_cuts_inside_the_gcd_lock`
+  (1100, 2 cuts / 1400, none without it) and
+  `interrupt_immediate_fails_closed_without_its_preconditions`.
+- `SimDefaults::interrupt_before_landing` (default `false` = the check
+  after the landing, unchanged): a channel's player cancel is checked
+  BEFORE each non-last segment lands, against the state that segment
+  lands into (`segments_done` one lower). A cut lets the segment land in
+  full, then ends the cast, and the run loop's ordinary decision picks
+  the next cast afresh rather than the rule that decided the cut
+  (SimulationCraft decides a channel's interrupt at a tick before that
+  tick's impact). Pinned by
+  `interrupt_before_landing_reads_the_pre_landing_state` (1250 before /
+  1400 after) and `a_cut_before_landing_redecides_after_the_landing`
+  (1400, jab 2 casts; beginning the pre-landing winner instead gives
+  1250).
 - `ActionDef::free_cast_procs` (`"free_cast_procs": true`, default
   `false`): a free cast of the action (`cast_action` or
   `delayed_cast`) samples its crit in Monte Carlo like a landing (its
