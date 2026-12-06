@@ -707,6 +707,9 @@ pub struct SimPlan {
     pub settle: bool,
     /// [`crate::simdef::SimDefaults::interrupt_before_landing`].
     pub interrupt_before_landing: bool,
+    /// [`crate::simdef::SimDefaults::channel_lag`] as `(mean, stddev)`,
+    /// validated; `None` when absent.
+    pub channel_lag: Option<(f64, f64)>,
     /// Whether any rule is [`CompiledRule::while_casting`].
     pub any_while_casting: bool,
     /// [`crate::simdef::SimDefaults::reaction`], validated, with the
@@ -776,6 +779,8 @@ pub struct CompiledReaction {
     pub stddev: f64,
     /// The exponential part's mean, seconds.
     pub tail: f64,
+    /// [`crate::simdef::ReactionDef::gains`].
+    pub gains: crate::simdef::ReactGains,
     /// First slot of the `react.<buff>` range: buff `bi`'s perceived
     /// count is slot `base + bi`. The range sits right after the
     /// `prev_gcd.<action>` range and before [`SimPlan::objective_base`].
@@ -1118,6 +1123,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         crate::simdef::SimDefaults::KNOWN_KEYS,
         &simdef.defaults.extra,
     )?;
+    if let Some(c) = &simdef.defaults.channel_lag {
+        crate::config_keys::reject_unknown(
+            "`defaults.channel_lag`",
+            crate::simdef::ChannelLagDef::KNOWN_KEYS,
+            &c.extra,
+        )?;
+    }
     if let Some(r) = &simdef.defaults.reaction {
         crate::config_keys::reject_unknown(
             "`defaults.reaction`",
@@ -1282,6 +1294,25 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             return Err(PlanError {
                 what: "`defaults.reaction` is identically zero (`mean`, `stddev` and `tail` \
                        all 0): that is no reaction at all — read `stacks.<buff>` instead"
+                    .into(),
+            });
+        }
+    }
+    // `defaults.channel_lag`: two finite numbers >= 0, not both zero.
+    if let Some(c) = &simdef.defaults.channel_lag {
+        for (field, v) in [("mean", c.mean), ("stddev", c.stddev)] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(PlanError {
+                    what: format!(
+                        "`defaults.channel_lag.{field}` must be a finite number >= 0, got {v}"
+                    ),
+                });
+            }
+        }
+        if c.mean == 0.0 && c.stddev == 0.0 {
+            return Err(PlanError {
+                what: "`defaults.channel_lag` is identically zero (`mean` and `stddev` both 0): \
+                       that is no lag at all — leave the block out"
                     .into(),
             });
         }
@@ -2380,6 +2411,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         mean: r.mean,
         stddev: r.stddev,
         tail: r.tail,
+        gains: r.gains,
         base: syms.react_base,
         buffs: syms.react_reads.borrow().iter().copied().collect(),
     });
@@ -2394,6 +2426,11 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         queue_window: simdef.defaults.queue_window,
         settle: simdef.defaults.settle,
         interrupt_before_landing: simdef.defaults.interrupt_before_landing,
+        channel_lag: simdef
+            .defaults
+            .channel_lag
+            .as_ref()
+            .map(|c| (c.mean, c.stddev)),
         any_while_casting: rotation.rules.iter().any(|r| r.while_casting),
         objective_base: syms.objective_base,
         since_base: syms.since_base,

@@ -724,3 +724,153 @@ fn seen_reads_an_earlier_fire_in_the_same_batch() {
         assert_eq!(times(&s, "strike"), [0.5], "{mode:?}");
     }
 }
+
+// ---- `gains: "each"`: every gained stack on its own delay ----
+
+const EACH: &str = r#""reaction": { "mean": 0.5, "gains": "each" }"#;
+
+/// The restart schedule under `each`: arm at 0 (seen at 0.5); `slow`
+/// (0.4s) adds stacks at 0.4 (seen at 0.9) and 0.8 (seen at 1.3). The
+/// first gain is seen at its own 0.5 whatever arrived since: strike
+/// (`react.b >= 1`, `while_casting`) at 0.5. `react.b >= 2` at 0.9,
+/// `>= 3` at 1.3. Contrast `restart` (the default): all three at 1.3.
+#[test]
+fn each_gain_is_seen_after_its_own_reaction() {
+    let slow = r#", "slow": { "cast_time": "0.4", "effects": [ { "apply_buff": "b" } ] }"#;
+    let rules = |gate: &str| {
+        format!(
+            r#"{{ "rules": [ {{ "action": "strike", "when": "{gate}", "while_casting": true }},
+                            {{ "action": "arm" }},
+                            {{ "action": "slow", "when": "casts.slow < 2" }} ] }}"#
+        )
+    };
+    for mode in [EV, MC3] {
+        for (gate, each, restart) in [
+            ("react.b >= 1", 0.5, 1.3),
+            ("react.b >= 2", 0.9, 1.3),
+            ("react.b >= 3", 1.3, 1.3),
+        ] {
+            let s = run(&def(EACH, slow), &rules(gate), 10.0, mode);
+            assert_eq!(times(&s, "slow"), [0.0, 0.4]);
+            assert!(
+                (times(&s, "strike")[0] - each).abs() < 1e-12,
+                "{gate} {mode:?} {s:?}"
+            );
+            let s = run(&def(FIXED, slow), &rules(gate), 10.0, mode);
+            assert!(
+                (times(&s, "strike")[0] - restart).abs() < 1e-12,
+                "{gate} {mode:?} {s:?}"
+            );
+        }
+    }
+}
+
+/// A gain of several stacks at once draws one delay per stack, each in
+/// stack order from the buff's stream: `arm3` applies `b` three times at
+/// 0; under EV all three are seen at 0.5. Monte Carlo with `stddev`
+/// draws three different delays: `react.b >= 1` fires no later than
+/// `>= 3` in the same iteration, and strictly earlier in some.
+#[test]
+fn a_multi_stack_gain_draws_a_delay_per_stack() {
+    let arm3 = r#", "arm3": { "cast_time": "0", "cooldown": 100,
+        "effects": [ { "apply_buff": "b" }, { "apply_buff": "b" }, { "apply_buff": "b" } ] }"#;
+    let rules = |gate: &str| {
+        format!(
+            r#"{{ "rules": [ {{ "action": "strike", "when": "{gate}" }},
+                            {{ "action": "arm3" }} ] }}"#
+        )
+    };
+    let s = run(&def(EACH, arm3), &rules("react.b >= 3"), 10.0, EV);
+    assert_eq!(times(&s, "strike"), [0.5]);
+    let sd = r#""reaction": { "mean": 0.5, "stddev": 0.1, "gains": "each" }"#;
+    let mc = sim::Mode::MonteCarlo {
+        iterations: 20,
+        seed: 3,
+    };
+    let mut earlier = 0;
+    for i in 0..20 {
+        let first = times(
+            &run_iter(&def(sd, arm3), &rules("react.b >= 1"), 10.0, mc, i).1,
+            "strike",
+        )[0];
+        let all = times(
+            &run_iter(&def(sd, arm3), &rules("react.b >= 3"), 10.0, mc, i).1,
+            "strike",
+        )[0];
+        assert!(first <= all, "{i}: {first} > {all}");
+        earlier += usize::from(first < all);
+    }
+    assert!(earlier > 0);
+}
+
+/// A loss under `each` caps the perceived count at once, and the next
+/// gain drops the pending stacks the loss took: the restart test's
+/// schedule (arm 0 → seen 0.5; slow lands 0.6, pending to 1.1; pop
+/// removes both at 0.6; rearm lands 0.8, pending to 1.3). The 1.1 stack
+/// is gone, so strike waits for rearm's own: 1.3 — the same as
+/// `restart`. Contrast without pop: slow's stack at 1.1 (strike gated on
+/// `react.b >= 2`).
+#[test]
+fn each_a_loss_drops_the_lost_pending_stacks() {
+    let extra = r#",
+        "slow": { "cast_time": "0.6", "effects": [ { "apply_buff": "b" } ] },
+        "pop": { "cast_time": "0", "cooldown": 100, "effects": [ { "remove_buff": "b" } ] },
+        "rearm": { "cast_time": "0.2", "effects": [ { "apply_buff": "b" } ] }"#;
+    let rules = rot(
+        "and(react.b >= 1, casts.pop >= 1)",
+        r#", { "action": "pop", "when": "stacks.b >= 2" },
+             { "action": "slow", "when": "casts.slow < 1" },
+             { "action": "rearm", "when": "and(casts.pop >= 1, casts.rearm < 1)" }"#,
+    );
+    let s = run(&def(EACH, extra), &rules, 10.0, EV);
+    assert_eq!(times(&s, "pop"), [0.6]);
+    assert_eq!(times(&s, "rearm"), [0.6]);
+    assert!((times(&s, "strike")[0] - 1.3).abs() < 1e-12, "{s:?}");
+    let no_pop = rot(
+        "react.b >= 2",
+        r#", { "action": "slow", "when": "casts.slow < 1" }"#,
+    );
+    let s = run(&def(EACH, extra), &no_pop, 10.0, EV);
+    assert!((times(&s, "strike")[0] - 1.1).abs() < 1e-12, "{s:?}");
+}
+
+/// A seen gain under `each` perceives the live count and drops every
+/// pending stack: arm at 0 (pending 0.5), zap (0.2s) lands at 0.2 with
+/// `seen: "1"` → strike (`react.b >= 2`) at 0.2. Contrast `seen: "0"`:
+/// zap's own stack at 0.7.
+#[test]
+fn each_a_seen_gain_perceives_everything() {
+    let slow_zap = r#""cast_time": "0.2", "cooldown": 100"#;
+    let rules = r#"{ "rules": [ { "action": "strike", "when": "react.b >= 2" },
+                                { "action": "arm" },
+                                { "action": "zap", "when": "casts.zap < 1" } ] }"#;
+    for mode in [EV, MC3] {
+        let s = run(
+            &seen_def(EACH, slow_zap, "on_cast", Some("1"), ""),
+            rules,
+            10.0,
+            mode,
+        );
+        assert_eq!(times(&s, "strike"), [0.2], "{mode:?}");
+        let s = run(
+            &seen_def(EACH, slow_zap, "on_cast", Some("0"), ""),
+            rules,
+            10.0,
+            mode,
+        );
+        assert!(
+            (times(&s, "strike")[0] - 0.7).abs() < 1e-12,
+            "{mode:?} {s:?}"
+        );
+    }
+}
+
+/// `gains` takes only `restart` or `each`.
+#[test]
+fn an_unknown_gains_mode_fails_closed() {
+    let d = def(r#""reaction": { "mean": 0.5, "gains": "every" }"#, "");
+    let err = serde_json::from_str::<SimDef>(&d)
+        .expect_err("must fail")
+        .to_string();
+    assert!(err.contains("every"), "{err}");
+}
