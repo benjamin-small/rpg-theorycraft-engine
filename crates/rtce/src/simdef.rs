@@ -301,6 +301,45 @@ pub struct SimDefaults {
     /// - The horizon instant decides nothing either way.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settle: bool,
+    /// Check a channel's player cancel ([`Rule::interrupt`],
+    /// [`Rule::interrupt_if`]) BEFORE each non-last segment lands rather
+    /// than after it: the gate and the higher rules' eligibility read
+    /// the state that segment lands INTO, not the state it leaves. A
+    /// check that holds lets the segment land in full (damage, gain,
+    /// effects, procs), then ends the cast there, and the rotation
+    /// decides afresh — the rule that decided the cut need not be the
+    /// one cast. SimulationCraft decides a channel's interrupt at a
+    /// tick before that tick's impact.
+    ///
+    /// # Default
+    ///
+    /// `false`: the check runs after a non-last segment's landing (its
+    /// procs included) and a cut casts the higher rule that decided it
+    /// at once, the pre-existing behavior, byte-identical for every
+    /// config that does not set it.
+    ///
+    /// # Evaluation instant
+    ///
+    /// A plain bool, read at compile time. At run time the check runs
+    /// at the landing instant, before that landing's transaction; the
+    /// cut itself follows the landing. A segment's `segments_done`
+    /// reads one lower than under the default (the landing has not
+    /// counted yet). The last segment is never checked under either
+    /// setting.
+    ///
+    /// # Interactions
+    ///
+    /// - **Instant segments** landing synchronously after a timed one
+    ///   are each checked before their own landing, as under the
+    ///   default each is checked after.
+    /// - **[`SimDefaults::settle`]**: the fresh decision after a cut is
+    ///   the run loop's ordinary one, so `settle` defers it to the last
+    ///   event of the instant like any other.
+    /// - The cast's `cancelled` count and the `CastCancelled` trace event
+    ///   are as under the default; the event's `replacement` names the
+    ///   rule that decided the cut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupt_before_landing: bool,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this block.
@@ -321,6 +360,7 @@ impl SimDefaults {
         "queue_window",
         "reaction",
         "settle",
+        "interrupt_before_landing",
     ];
 
     /// `true` when serializing this block would write nothing a reader
@@ -3220,6 +3260,24 @@ pub struct Rule {
     ///   proc-applied buff, say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupt_if: Option<String>,
+    /// Let this rule's cancel cut inside the GCD lock —
+    /// SimulationCraft's `interrupt_immediate`. The higher rule that
+    /// decides the cut is tested for eligibility with the GCD lock
+    /// ignored (its `when`, cooldown and cost still apply), and the
+    /// rotation's next cast waits for the lock to end as usual.
+    ///
+    /// - **Default:** `false`: a GCD-bound higher rule held by the lock
+    ///   does not cut.
+    /// - **Instant:** the cancel check's (see
+    ///   [`SimDefaults::interrupt_before_landing`]).
+    /// - **Interactions:** needs `interrupt` (or `interrupt_if`) and
+    ///   [`SimDefaults::interrupt_before_landing`], whose cut begins
+    ///   nothing and leaves the next cast to a decision; under the
+    ///   default check a cut begins the winner at once, which the lock
+    ///   would forbid. Both are compile errors when missing. An off-GCD
+    ///   higher rule is unaffected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupt_immediate: bool,
     /// Whether this rule may BEGIN its action while another cast is in
     /// flight — SimulationCraft's `use_while_casting`.
     ///
@@ -3266,6 +3324,7 @@ impl Rule {
         "when",
         "interrupt",
         "interrupt_if",
+        "interrupt_immediate",
         "while_casting",
     ];
 }

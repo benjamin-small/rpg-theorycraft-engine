@@ -650,6 +650,9 @@ pub struct CompiledRule {
     /// Compiled `interrupt_if` predicate, if present (absent = cancellable
     /// at every non-last boundary when `interrupt`).
     pub interrupt_if: Option<SimProgram>,
+    /// [`crate::simdef::Rule::interrupt_immediate`]: the cancel scan
+    /// ignores the GCD lock.
+    pub interrupt_immediate: bool,
     /// [`crate::simdef::Rule::while_casting`]: the rule may begin its
     /// (instant, off-GCD) action while another cast is in flight.
     pub while_casting: bool,
@@ -702,6 +705,8 @@ pub struct SimPlan {
     pub queue_window: Option<f64>,
     /// [`crate::simdef::SimDefaults::settle`].
     pub settle: bool,
+    /// [`crate::simdef::SimDefaults::interrupt_before_landing`].
+    pub interrupt_before_landing: bool,
     /// Whether any rule is [`CompiledRule::while_casting`].
     pub any_while_casting: bool,
     /// [`crate::simdef::SimDefaults::reaction`], validated, with the
@@ -1326,7 +1331,27 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 ),
             });
         }
-        if rule.interrupt == Some(true) || rule.interrupt_if.is_some() {
+        let interrupts = rule.interrupt == Some(true) || rule.interrupt_if.is_some();
+        if rule.interrupt_immediate && !interrupts {
+            return Err(PlanError {
+                what: format!(
+                    "rotation rule {i} (action `{}`): `interrupt_immediate` needs \
+                     `interrupt` or `interrupt_if`",
+                    rule.action
+                ),
+            });
+        }
+        if rule.interrupt_immediate && !simdef.defaults.interrupt_before_landing {
+            return Err(PlanError {
+                what: format!(
+                    "rotation rule {i} (action `{}`): `interrupt_immediate` needs \
+                     `defaults.interrupt_before_landing` (under the default check a \
+                     cut begins its winner at once, inside the GCD lock)",
+                    rule.action
+                ),
+            });
+        }
+        if interrupts {
             let segs = simdef.actions[&rule.action].segments.len();
             if segs < 2 {
                 return Err(PlanError {
@@ -2251,6 +2276,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             when,
             interrupt: rule.interrupt == Some(true) || rule.interrupt_if.is_some(),
             interrupt_if,
+            interrupt_immediate: rule.interrupt_immediate,
             while_casting: rule.while_casting,
         });
     }
@@ -2367,6 +2393,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         poll: simdef.defaults.poll,
         queue_window: simdef.defaults.queue_window,
         settle: simdef.defaults.settle,
+        interrupt_before_landing: simdef.defaults.interrupt_before_landing,
         any_while_casting: rotation.rules.iter().any(|r| r.while_casting),
         objective_base: syms.objective_base,
         since_base: syms.since_base,
@@ -2673,6 +2700,7 @@ mod tests {
                 Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "frost_nova".into(),
@@ -2681,6 +2709,7 @@ mod tests {
                 Rule {
                     interrupt: None,
                     interrupt_if: None,
+                    interrupt_immediate: false,
                     while_casting: false,
                     extra: Default::default(),
                     action: "fireball".into(),
@@ -2753,6 +2782,7 @@ mod tests {
         rotation.rules.push(Rule {
             interrupt: None,
             interrupt_if: None,
+            interrupt_immediate: false,
             while_casting: false,
             extra: Default::default(),
             action: "mystery_action".into(),
@@ -3550,6 +3580,7 @@ mod tests {
         rotation.rules.push(Rule {
             interrupt: None,
             interrupt_if: None,
+            interrupt_immediate: false,
             while_casting: false,
             extra: Default::default(),
             action: "basic_bolt".into(),
@@ -4132,6 +4163,7 @@ mod tests {
             rules: vec![Rule {
                 interrupt: None,
                 interrupt_if: None,
+                interrupt_immediate: false,
                 while_casting: false,
                 extra: Default::default(),
                 action: "fireball".into(),
