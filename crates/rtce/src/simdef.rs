@@ -44,6 +44,16 @@ pub struct SimDef {
     /// Proc registry (chance-triggered effects), by name.
     #[serde(default)]
     pub procs: BTreeMap<String, ProcDef>,
+    /// Swing-timer registry (auto-attacks), by name: each free-casts an
+    /// action on its own repeating clock, beside the rotation. See
+    /// [`SwingDef`].
+    ///
+    /// # Default
+    ///
+    /// Empty: no swings, and nothing changes for any config without the
+    /// key (no event, no RNG draw).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub swings: BTreeMap<String, SwingDef>,
     /// Name of the `Plan` objective the sim accumulates as
     /// `damage_objective × hits` on every completed damaging cast.
     pub damage_objective: String,
@@ -64,6 +74,7 @@ impl SimDef {
         "actions",
         "buffs",
         "procs",
+        "swings",
         "damage_objective",
     ];
 }
@@ -536,9 +547,9 @@ pub enum Measure {
 ///   completion (scheduled at cast start).
 /// - [`CompletionsFirst`](EventOrder::CompletionsFirst): every cast
 ///   completion outranks every coincident buff expiry, phase boundary,
-///   rotation wake, decision poll and delayed free-cast landing
-///   ([`EffectDef::DelayedCast`]). Within a class, scheduling order
-///   still decides.
+///   rotation wake, decision poll, delayed free-cast landing
+///   ([`EffectDef::DelayedCast`]) and swing ([`SimDef::swings`]). Within
+///   a class, scheduling order still decides.
 ///
 /// # Interactions worth knowing before switching
 ///
@@ -1086,7 +1097,8 @@ pub struct ActionDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub travel: Option<f64>,
     /// Whether a FREE cast of this action (an [`EffectDef::CastAction`] or
-    /// [`EffectDef::DelayedCast`] landing) samples its crit and rolls its
+    /// [`EffectDef::DelayedCast`] landing, or a swing of a
+    /// [`SimDef::swings`] timer) samples its crit and rolls its
     /// hit procs, as a rotation cast's landing does: a meteor a proc
     /// calls whose crits feed a crit-streak buff.
     ///
@@ -2488,6 +2500,65 @@ pub struct BankDef {
 impl BankDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
     pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["objective", "period", "impact_scale"];
+}
+
+/// One swing timer ([`SimDef::swings`]): a melee auto-attack's repeating
+/// clock. Every `period` seconds from `start` it free-casts `action`,
+/// exactly as a proc's `cast_action` does (the action's `gain`, damage
+/// and own `effects`; no cost, cooldown, GCD or rotation slot), and with
+/// [`ActionDef::free_cast_procs`] it rolls the action's hit procs. The
+/// rotation decides after each swing.
+///
+/// # Default
+///
+/// None: `action` and `period` are required, `start` defaults to `0`.
+///
+/// # Evaluation instant
+///
+/// - `start`: a bare literal, read at `sim::compile` (finite and `>= 0`,
+///   else a compile error). The first swing lands at `start`.
+/// - `period`: an expression over stats, conditions and sim state, like
+///   [`ActionDef::cooldown`]. Evaluated right after each swing's free cast
+///   (so a buff that swing applied counts) to schedule the next, and
+///   again after every queue event and every rotation decision: when its
+///   value has changed, the time left to the next swing is RESCALED by
+///   `new / old`, so a haste gain mid-swing brings the swing in, as the
+///   game does. It must be finite and `> 0` whenever evaluated, else a
+///   run error naming the swing and the instant.
+///
+/// # Interactions
+///
+/// - A swing is a free cast: [`crate::sim::SimEventKind::CastStarted`]
+///   names the swing as `triggered_by`, so a swing may not share a
+///   proc's name (a compile error). `on_cast` and `on_start` procs never
+///   roll for it; its hit procs roll only with `free_cast_procs` (Monte
+///   Carlo), under that flag's rules.
+/// - The clock never pauses: a cast, a channel or the GCD does not hold
+///   it back.
+/// - A swing lands in the rest class under [`EventOrder::CompletionsFirst`]
+///   (like a delayed free cast). One past the horizon never happens; one
+///   exactly at it lands.
+/// - The action must exist and be unsegmented (a compile error otherwise);
+///   the rotation may cast it too.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwingDef {
+    /// The action free-cast at each swing.
+    pub action: String,
+    /// Seconds from one swing to the next (see the type docs).
+    pub period: NumOrExpr,
+    /// Seconds from the fight's start to the first swing.
+    #[serde(default)]
+    pub start: f64,
+    /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
+    /// section: `_`-prefixed annotations survive round-trips; anything
+    /// else fails closed at `sim::compile`, naming this swing.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl SwingDef {
+    /// The declared field names, for `sim::compile`'s unknown-key walk.
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["action", "period", "start"];
 }
 
 /// What event a [`ProcDef`] rolls its chance against.

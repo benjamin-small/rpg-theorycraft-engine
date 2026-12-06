@@ -8,6 +8,25 @@ until then, per semver's "anything goes" pre-1.0 clause).
 ## [Unreleased]
 
 ### Added
+- `SimDef::swings` (`"swings": { "mh": { "action": "melee", "period":
+  "3.6 / (1 + haste / 100)", "start": 0.0 } }`, default empty): swing
+  timers, a melee auto-attack's clock. Each free-casts its action every
+  `period` seconds from `start` (gain, damage and own effects, and its
+  hit procs under `free_cast_procs`), beside the rotation, which decides
+  after each swing. The period is re-evaluated after every event and
+  every decision; when it changes the time left is rescaled by
+  `new / old` (a haste gain mid-swing brings the swing in). The cast is
+  traced with the swing as `triggered_by`; a swing may not share a
+  proc's name. Fails closed on an unknown or segmented action, a bad
+  period expression, a `start` not finite and >= 0, an unknown key
+  (compile), and a period not finite and > 0 (run, naming the swing and
+  the instant). Pinned by `tests/swing.rs` (0, 2, 4, 6 at period 2;
+  start 0.5; the horizon swing; Frenzy at 1 → 0, 1.5, 2.5, 3.5, 5, 7
+  vs 0, 2, 4, 6; Frenzy from an instant decision at 2 → 3 vs 4; a
+  swing's gain decides a 10-rage dump at 2 and 6; `free_cast_procs`
+  1000 vs 600; Expected mode, two timers, 900). `SimDef`, `SimPlan`
+  gain public fields; `CompiledSwing` is new. Configs without it are
+  byte-identical.
 - `ActionDef::free_cast_procs` (`"free_cast_procs": true`, default
   `false`): a free cast of the action (`cast_action` or
   `delayed_cast`) samples its crit in Monte Carlo like a landing (its
