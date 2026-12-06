@@ -61,6 +61,29 @@ until then, per semver's "anything goes" pre-1.0 clause).
   6.5 vs a running clock's 5, 7; Frenzy 1, 2, 3, 4, 5; Expected mode
   450). `CompiledSwing` gains `buff`. Configs without it are
   byte-identical.
+- `BuffDef::periodic` (`"periodic": { "action": "agony_tick", "period":
+  "1.6 / (1 + haste / 100)", "partial": true }`, default absent):
+  discrete ticks while a buff is up — a WoW DoT whose every tick is a
+  hit that crits, procs and makes resources, or a guardian whose every
+  attack is a tick. Each tick free-casts the action (gain, damage, own
+  effects, and its hit procs under `free_cast_procs`), traced with the
+  buff as `triggered_by`; the rotation decides after each. The clock
+  starts when the buff goes up (first tick one period later), runs
+  through reapplications, and stops when the window closes. The period
+  is evaluated at the start and after each tick and never rescales a
+  pending tick. With `partial`, an expiry (not a removal) pays a last
+  tick while the buff is still up, its damage scaled by the share of a
+  period since the last tick. Fails closed on an unknown or segmented
+  action, a bank or `ev_uptime: expected` buff, a bad period expression,
+  an unknown key (compile), and a period not finite and > 0 (run,
+  naming the buff and the instant). Pinned by `tests/periodic.rs` (5 s
+  at period 2: 2, 4 = 200, with `partial` + 50 at 5; a reapplication at
+  3 for 4 s: 2, 4, 6 + 50 at 7 = 350; haste at 1: 2, 3, 4, 5, 6 + 50 =
+  550 vs 325; a removal at 3: one tick, a fresh clock at 3.5: 5.5, 7.5
+  + 50 at 8.5; an expiry stops the clock: 7.5, 9.5 after a reapplication
+  at 5.5; procs at crit 100: 3 shards; EV 250). `BuffDef`,
+  `CompiledBuff` gain a `periodic` field; `PeriodicDef` and
+  `CompiledPeriodic` are new. Configs without it are byte-identical.
 - `SimDef::swings` (`"swings": { "mh": { "action": "melee", "period":
   "3.6 / (1 + haste / 100)", "start": 0.0 } }`, default empty): swing
   timers, a melee auto-attack's clock. Each free-casts its action every

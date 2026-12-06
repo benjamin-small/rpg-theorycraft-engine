@@ -482,6 +482,10 @@ pub struct CompiledBuff {
     /// `tick_objective`, no bank and a discrete uptime — [`compile`]
     /// rejects the config otherwise.
     pub gather: Option<CompiledGather>,
+    /// The compiled [`crate::simdef::BuffDef::periodic`], if this buff
+    /// ticks discretely. `Some` implies no `bank` and `ev_uptime:
+    /// discrete` — [`compile`] rejects the config otherwise.
+    pub periodic: Option<CompiledPeriodic>,
 }
 
 /// One compiled [`crate::simdef::GatherDef`]: the payout share and the
@@ -497,6 +501,22 @@ pub struct CompiledGather {
     /// Per [`SimPlan::buffs`] index: `true` when that buff's ticks and
     /// payout are not gathered.
     pub exclude_buffs: Vec<bool>,
+}
+
+/// One compiled [`crate::simdef::PeriodicDef`]: the tick action RESOLVED
+/// to its index in [`SimPlan::actions`], the period, and whether an expiry
+/// pays a partial tick.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct CompiledPeriodic {
+    /// Index into [`SimPlan::actions`] of the action each tick free-casts
+    /// (unsegmented).
+    pub action: usize,
+    /// Seconds from one tick to the next, evaluated at the clock's start
+    /// and after each tick.
+    pub period: CompiledValue,
+    /// Whether an expiry pays a partial last tick.
+    pub partial: bool,
 }
 
 /// One compiled [`crate::simdef::BankDef`]: the deposit objective
@@ -1255,6 +1275,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 &format!("buff `{name}` gather"),
                 crate::simdef::GatherDef::KNOWN_KEYS,
                 &g.extra,
+            )?;
+        }
+        if let Some(pd) = &b.periodic {
+            crate::config_keys::reject_unknown(
+                &format!("buff `{name}` periodic"),
+                crate::simdef::PeriodicDef::KNOWN_KEYS,
+                &pd.extra,
             )?;
         }
     }
@@ -2216,6 +2243,42 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             }),
         };
         let duration = compile_value(&b.duration, &syms, || format!("buff `{name}` duration"))?;
+        let periodic = match &b.periodic {
+            None => None,
+            Some(pd) => {
+                let fail = |what: String| PlanError {
+                    what: format!("buff `{name}` periodic: {what}"),
+                };
+                let Some(action) = simdef.actions.keys().position(|a| *a == pd.action) else {
+                    return Err(fail(format!("unknown action `{}`", pd.action)));
+                };
+                if !simdef.actions[&pd.action].segments.is_empty() {
+                    return Err(fail(format!(
+                        "action `{}` is segmented, and a tick free-casts it (free casts of \
+                         segmented actions are out of scope)",
+                        pd.action
+                    )));
+                }
+                if b.bank.is_some() {
+                    return Err(fail(
+                        "a bank buff pays its own ticks; it cannot also tick an action".into(),
+                    ));
+                }
+                if b.ev_uptime == EvUptime::Expected {
+                    return Err(fail(
+                        "an `ev_uptime: expected` buff has no instance window to tick through"
+                            .into(),
+                    ));
+                }
+                Some(CompiledPeriodic {
+                    action,
+                    period: compile_value(&pd.period, &syms, || {
+                        format!("buff `{name}` periodic period")
+                    })?,
+                    partial: pd.partial,
+                })
+            }
+        };
         let impact_scale = match b.bank.as_ref().and_then(|k| k.impact_scale.as_ref()) {
             None => None,
             Some(src) => {
@@ -2255,6 +2318,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     .collect(),
                 exclude_buffs: simdef.buffs.keys().map(|x| g.exclude.contains(x)).collect(),
             }),
+            periodic,
         });
     }
 
@@ -2872,6 +2936,7 @@ mod tests {
                 tick_objective: None,
                 bank: None,
                 gather: None,
+                periodic: None,
             },
         );
         buffs.insert(
@@ -2892,6 +2957,7 @@ mod tests {
                 tick_objective: None,
                 bank: None,
                 gather: None,
+                periodic: None,
             },
         );
         buffs.insert(
@@ -2901,6 +2967,7 @@ mod tests {
                 ev_uptime: Default::default(),
                 bank: None,
                 gather: None,
+                periodic: None,
                 duration: NumOrExpr::Num(6.0),
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
