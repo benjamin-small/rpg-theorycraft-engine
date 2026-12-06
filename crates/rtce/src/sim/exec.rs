@@ -1836,7 +1836,24 @@ impl<'a> Sim<'a, '_> {
         }
         sim.refresh_effective_state()?;
         for ri in 0..n_resources {
-            sim.resources[ri].amount = sim.resource_max[ri];
+            let max = sim.resource_max[ri];
+            let amount = match &sim_plan.resources[ri].initial {
+                Some(p) => {
+                    let x = p.eval(&sim.scratch.slots);
+                    if !(x.is_finite() && (0.0..=max).contains(&x)) {
+                        return Err(PlanError {
+                            what: format!(
+                                "resource `{}` initial evaluated to {x} (must be finite \
+                                 and in [0, max {max}])",
+                                sim_plan.resources[ri].name
+                            ),
+                        });
+                    }
+                    x
+                }
+                None => max,
+            };
+            sim.resources[ri].amount = amount;
             sim.resources[ri].last_update = 0.0;
         }
 
@@ -6520,6 +6537,7 @@ mod tests {
         resources.insert(
             "mana".to_string(),
             ResourceDef {
+                initial: None,
                 extra: Default::default(),
                 max: "100".into(),
                 regen_per_sec: "10".into(),
@@ -6649,6 +6667,7 @@ mod tests {
         resources.insert(
             "mana".to_string(),
             ResourceDef {
+                initial: None,
                 extra: Default::default(),
                 max: "100".into(),
                 regen_per_sec: "0".into(),
@@ -7118,6 +7137,7 @@ mod tests {
             resources.insert(
                 "mana".to_string(),
                 ResourceDef {
+                    initial: None,
                     extra: Default::default(),
                     max: "100".into(),
                     regen_per_sec: "10".into(),
@@ -9779,6 +9799,7 @@ mod tests {
             resources.insert(
                 "mana".to_string(),
                 ResourceDef {
+                    initial: None,
                     extra: Default::default(),
                     max: "50 + buff.boost * 50".into(),
                     regen_per_sec: "10".into(),
@@ -9894,6 +9915,7 @@ mod tests {
             resources.insert(
                 "mana".to_string(),
                 ResourceDef {
+                    initial: None,
                     extra: Default::default(),
                     max: "100".into(),
                     regen_per_sec: "buff.boost * 10".into(),

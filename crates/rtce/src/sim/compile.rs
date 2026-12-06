@@ -335,6 +335,8 @@ pub struct CompiledResource {
     pub max: Program,
     /// Compiled `regen_per_sec` expression.
     pub regen_per_sec: Program,
+    /// Compiled `initial` expression; `None` starts the pool full.
+    pub initial: Option<Program>,
 }
 
 /// One compiled [`crate::simdef::ActionDef`]: timing/cost/gain/damage,
@@ -1862,10 +1864,23 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             ObjectiveReads::RefoldTime,
         )?
         .program;
+        let initial = match &r.initial {
+            Some(src) => Some(
+                compile_sim(
+                    src,
+                    &syms,
+                    || format!("resource `{name}` initial"),
+                    ObjectiveReads::RefoldTime,
+                )?
+                .program,
+            ),
+            None => None,
+        };
         resources.push(CompiledResource {
             name: name.clone(),
             max,
             regen_per_sec,
+            initial,
         });
     }
 
@@ -2427,6 +2442,7 @@ mod tests {
         resources.insert(
             "mana".to_string(),
             ResourceDef {
+                initial: None,
                 extra: Default::default(),
                 max: "max_mana".into(),
                 regen_per_sec: "mana_regen".into(),

@@ -27,6 +27,14 @@ until then, per semver's "anything goes" pre-1.0 clause).
   1000 vs 600; Expected mode, two timers, 900). `SimDef`, `SimPlan`
   gain public fields; `CompiledSwing` is new. Configs without it are
   byte-identical.
+- `ResourceDef::initial` (`"initial": "0"`, default absent = start
+  full): the amount a pool holds when the fight starts, an expression
+  over stats and conditions read once after the initial fold (Rage
+  starts empty). Fails closed on a bad expression (compile) and on a
+  value not finite and in `[0, max]` (run, naming the resource). Pinned
+  by `tests/resource_initial.rs` (initial 0: spends at 2, 4 vs full: 0,
+  0, 2, 4; `start` = 40: 1, 2, 4). `ResourceDef` and `CompiledResource`
+  gain public fields. Configs without it are byte-identical.
 - `ActionDef::free_cast_procs` (`"free_cast_procs": true`, default
   `false`): a free cast of the action (`cast_action` or
   `delayed_cast`) samples its crit in Monte Carlo like a landing (its
