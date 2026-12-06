@@ -2834,7 +2834,8 @@ pub enum Trigger {
 /// One effect of an action completing or a proc firing. Externally tagged:
 /// `{ "apply_buff": "shock" }` / `{ "cast_action": "comet" }` /
 /// `{ "remove_buff": "shock" }` / `{ "remove_stack": "shock" }` /
-/// `{ "delayed_cast": { "action": "comet", "after": 2.0 } }`.
+/// `{ "delayed_cast": { "action": "comet", "after": 2.0 } }` /
+/// `{ "extend_buff": { "buff": "shock", "by": 0.3 } }`.
 ///
 /// `#[non_exhaustive]`, for [`crate::sim::CompiledEffect`]'s reason: a
 /// later phase adding a third effect kind must land on BOTH enums, so
@@ -2958,7 +2959,89 @@ pub enum EffectDef {
     /// - A snapshot DoT's removed instance ticks nothing after this
     ///   instant; the others tick on.
     RemoveStack(String),
+    /// Push every live instance of a buff's expiry out by
+    /// [`ExtendBuff::by`] seconds NOW, without reapplying it — a DoT that
+    /// a later hit lengthens (SimulationCraft's Endless Gleam: each
+    /// Final Verdict adds 0.3 s to a live Dawnlight).
+    ///
+    /// # Default
+    ///
+    /// None; the entry names its buff and its extension explicitly. On a
+    /// buff that is not up it is a no-op (nothing to extend; it does NOT
+    /// apply the buff).
+    ///
+    /// # Evaluation instant
+    ///
+    /// Where the effect sits in its list, like every effect (an action's
+    /// or segment's effects run at its landing, after its damage; a
+    /// proc's when it fires). One state change at that instant: every
+    /// instance's expiry moves by the same amount, so the stack count, a
+    /// live or snapshot `tick_objective`'s rate, conditions and
+    /// contributions are all unchanged — only how long they last, and so
+    /// what `buff_remaining.<buff>` reads from then on. A `tick_objective`
+    /// keeps ticking at its rate through the added time; a sampled tick's
+    /// clock (see [`TickSample`]) runs on uninterrupted.
+    ///
+    /// # Interactions
+    ///
+    /// - The same restrictions as [`EffectDef::RemoveBuff`], for the same
+    ///   reasons: an `ev_uptime: expected` buff cannot be extended (a
+    ///   compile error), a bank buff cannot be the target of any effect
+    ///   (a compile error), and in `Mode::Expected` a PROC-fired
+    ///   extension of a buff some sim expression reads fails closed at
+    ///   `sim::run`, naming Monte Carlo.
+    /// - Allowed on actions, segments and procs (it free-casts nothing).
+    /// - An extension does not reapply: `on_reapply` is not consulted,
+    ///   no snapshot is re-captured, and no reaction delay starts.
+    ExtendBuff(ExtendBuff),
 }
+
+/// The payload of [`EffectDef::ExtendBuff`]: which buff, and by how much.
+///
+/// Equality compares `by` bitwise (`f64::to_bits`), as
+/// [`DelayedCast`]'s `after`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtendBuff {
+    /// The buff whose live instances are extended.
+    ///
+    /// # Default
+    ///
+    /// Required (no default).
+    ///
+    /// # Evaluation instant
+    ///
+    /// Resolved at `sim::compile`: an unknown buff is a compile error
+    /// naming the action, segment or proc.
+    ///
+    /// # Interactions
+    ///
+    /// See [`EffectDef::ExtendBuff`].
+    pub buff: String,
+    /// Seconds added to every live instance's expiry.
+    ///
+    /// # Default
+    ///
+    /// Required (no default).
+    ///
+    /// # Evaluation instant
+    ///
+    /// A bare literal, checked at `sim::compile`: it must be finite and
+    /// `>= 0` (`-0.0` counts as `0`; `0` is a no-op), or the compile
+    /// fails naming the owner. A shortening is not supported.
+    ///
+    /// # Interactions
+    ///
+    /// See [`EffectDef::ExtendBuff`].
+    pub by: f64,
+}
+
+impl PartialEq for ExtendBuff {
+    fn eq(&self, other: &Self) -> bool {
+        self.buff == other.buff && self.by.to_bits() == other.by.to_bits()
+    }
+}
+impl Eq for ExtendBuff {}
 
 /// The payload of [`EffectDef::DelayedCast`]: which action lands, and
 /// when.
@@ -3031,6 +3114,7 @@ impl<'de> Deserialize<'de> for EffectDef {
             "remove_buff",
             "remove_stack",
             "delayed_cast",
+            "extend_buff",
         ];
         struct V;
         impl<'de> serde::de::Visitor<'de> for V {
@@ -3038,7 +3122,7 @@ impl<'de> Deserialize<'de> for EffectDef {
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str(
                     "an effect entry: `{ \"apply_buff\": … }`, `{ \"cast_action\": … }`, \
-                     `{ \"remove_buff\": … }`, `{ \"remove_stack\": … }` or `{ \"delayed_cast\": … }`",
+                     `{ \"remove_buff\": … }`, `{ \"remove_stack\": … }`, `{ \"delayed_cast\": … }` or `{ \"extend_buff\": … }`",
                 )
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -3054,6 +3138,7 @@ impl<'de> Deserialize<'de> for EffectDef {
                         "remove_buff" => EffectDef::RemoveBuff(map.next_value()?),
                         "remove_stack" => EffectDef::RemoveStack(map.next_value()?),
                         "delayed_cast" => EffectDef::DelayedCast(map.next_value()?),
+                        "extend_buff" => EffectDef::ExtendBuff(map.next_value()?),
                         _ if key.starts_with('_') => {
                             map.next_value::<serde::de::IgnoredAny>()?;
                             continue;
@@ -3069,7 +3154,8 @@ impl<'de> Deserialize<'de> for EffectDef {
                     if effect.is_some() {
                         return Err(A::Error::custom(
                             "an effect entry takes exactly one of `apply_buff`, \
-                             `cast_action`, `remove_buff`, `remove_stack` or `delayed_cast`, got more than one",
+                             `cast_action`, `remove_buff`, `remove_stack`, `delayed_cast` or \
+                             `extend_buff`, got more than one",
                         ));
                     }
                     effect = Some(parsed);
@@ -3077,7 +3163,7 @@ impl<'de> Deserialize<'de> for EffectDef {
                 effect.ok_or_else(|| {
                     A::Error::custom(
                         "an effect entry needs exactly one of `apply_buff`, `cast_action`, \
-                         `remove_buff`, `remove_stack` or `delayed_cast`",
+                         `remove_buff`, `remove_stack`, `delayed_cast` or `extend_buff`",
                     )
                 })
             }
@@ -3998,7 +4084,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string().contains(
-                "an effect entry needs exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack` or `delayed_cast`"
+                "an effect entry needs exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `delayed_cast` or `extend_buff`"
             ),
             "got: {e}"
         );
@@ -4013,7 +4099,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string()
-                .contains("an effect entry takes exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack` or `delayed_cast`, got more than one"),
+                .contains("an effect entry takes exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `delayed_cast` or `extend_buff`, got more than one"),
             "got: {e}"
         );
     }

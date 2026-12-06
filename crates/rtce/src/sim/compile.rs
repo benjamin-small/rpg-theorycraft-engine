@@ -205,8 +205,9 @@ fn compile_sim(
                 if hit.is_none() {
                     *hit = Some(format!(
                         "this config cannot run in expected-value mode: {} reads `{read}`, \
-                         and buff `{buff}` is removed by {via}. EV fires procs on an \
-                         averaged schedule, so a rotation reading a proc-removed buff \
+                         and buff `{buff}` is removed or extended by {via}. EV fires procs \
+                         on an averaged schedule, so a rotation reading a proc-removed (or \
+                         proc-extended) buff \
                          would branch on a state one deterministic timeline cannot \
                          represent. Run it in Monte Carlo mode, which is exact here",
                         what()
@@ -556,6 +557,22 @@ pub enum CompiledEffect {
     /// [`SimPlan::delayed_casts`] (see
     /// [`crate::simdef::EffectDef::DelayedCast`]).
     DelayedCast(usize),
+    /// Extend a buff as the entry at this index in [`SimPlan::extensions`]
+    /// says (see [`crate::simdef::EffectDef::ExtendBuff`]).
+    ExtendBuff(usize),
+}
+
+/// One compiled [`crate::simdef::EffectDef::ExtendBuff`]: the buff it
+/// extends and its validated extension. Indexed by
+/// [`CompiledEffect::ExtendBuff`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CompiledExtension {
+    /// Index into [`SimPlan::buffs`] of the buff extended.
+    pub buff: usize,
+    /// Seconds added to every live instance's expiry: finite, `>= 0` (a
+    /// `-0.0` is stored as `0.0`).
+    pub by: f64,
 }
 
 /// One compiled [`crate::simdef::EffectDef::DelayedCast`]: the action it
@@ -746,6 +763,11 @@ pub struct SimPlan {
     /// Every [`crate::simdef::EffectDef::DelayedCast`] entry of every
     /// proc, compiled, in proc then list order.
     pub delayed_casts: Vec<CompiledDelayedCast>,
+    /// Every [`crate::simdef::EffectDef::ExtendBuff`] entry of every
+    /// action, segment and proc, compiled, in compile order (actions with
+    /// their segments, then procs). Indexed by
+    /// [`CompiledEffect::ExtendBuff`].
+    pub extensions: Vec<CompiledExtension>,
     /// Swing timers ([`crate::simdef::SimDef::swings`]), compiled, in
     /// name-sorted order.
     pub swings: Vec<CompiledSwing>,
@@ -898,9 +920,11 @@ impl<'a> SimSymbols<'a> {
         }
         let mut ev_removal_watch = BTreeMap::new();
         let removes = |effects: &[EffectDef], b: &str| {
-            effects.iter().any(
-                |e| matches!(e, EffectDef::RemoveBuff(x) | EffectDef::RemoveStack(x) if x == b),
-            )
+            effects.iter().any(|e| match e {
+                EffectDef::RemoveBuff(x) | EffectDef::RemoveStack(x) => x == b,
+                EffectDef::ExtendBuff(x) => x.buff == b,
+                _ => false,
+            })
         };
         for (pname, p) in &simdef.procs {
             for (bname, b) in &simdef.buffs {
@@ -1490,6 +1514,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                             });
                         }
                     }
+                    EffectDef::ExtendBuff(x) => {
+                        check_extension(&format!("action `{name}` segment {i}"), x, simdef)?;
+                    }
                 }
             }
         }
@@ -1541,6 +1568,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                             what: format!("action `{name}`: unknown buff `{b}` in effects"),
                         });
                     }
+                }
+                EffectDef::ExtendBuff(x) => {
+                    check_extension(&format!("action `{name}`"), x, simdef)?;
                 }
             }
         }
@@ -1738,6 +1768,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         });
                     }
                 }
+                EffectDef::ExtendBuff(x) => {
+                    check_extension(&format!("proc `{name}`"), x, simdef)?;
+                }
                 EffectDef::CastAction(a) => {
                     if !simdef.actions.contains_key(a) {
                         return Err(PlanError {
@@ -1855,9 +1888,11 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             }
         }
         let removed_by = |effects: &[EffectDef]| {
-            effects.iter().any(
-                |e| matches!(e, EffectDef::RemoveBuff(x) | EffectDef::RemoveStack(x) if x == name),
-            )
+            effects.iter().any(|e| match e {
+                EffectDef::RemoveBuff(x) | EffectDef::RemoveStack(x) => x == name,
+                EffectDef::ExtendBuff(x) => x.buff == *name,
+                _ => false,
+            })
         };
         let remover = simdef
             .actions
@@ -1877,8 +1912,8 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             return Err(PlanError {
                 what: format!(
                     "buff `{name}`: `ev_uptime: expected` cannot be the target of a \
-                     `remove_buff` or `remove_stack` effect ({remover} removes it) — a removal has no \
-                     defined meaning on the expected-uptime roll log yet"
+                     `remove_buff`, `remove_stack` or `extend_buff` effect ({remover} removes or \
+                     extends it) — neither has a defined meaning on the expected-uptime roll log yet"
                 ),
             });
         }
@@ -1985,6 +2020,16 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         });
     }
 
+    let mut extensions: Vec<CompiledExtension> = Vec::new();
+    let mut extension = |x: &crate::simdef::ExtendBuff| -> CompiledEffect {
+        extensions.push(CompiledExtension {
+            buff: buff_index(&x.buff),
+            // `-0.0 + 0.0` is `0.0`: the stored extension is never
+            // negative zero.
+            by: x.by + 0.0,
+        });
+        CompiledEffect::ExtendBuff(extensions.len() - 1)
+    };
     let mut actions = Vec::new();
     for (name, a) in &simdef.actions {
         let cast_time = match &a.cast_time {
@@ -2018,6 +2063,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                     EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
                     EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
+                    EffectDef::ExtendBuff(x) => extension(x),
                     EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                         unreachable!("free casts on a segment rejected above")
                     }
@@ -2071,6 +2117,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                     EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
                     EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
+                    EffectDef::ExtendBuff(x) => extension(x),
                     EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                         unreachable!("free casts on an action rejected above")
                     }
@@ -2222,6 +2269,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     EffectDef::CastAction(a) => CompiledEffect::CastAction(action_index(a)),
                     EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
                     EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
+                    EffectDef::ExtendBuff(x) => extension(x),
                     EffectDef::DelayedCast(d) => {
                         delayed_casts.push(CompiledDelayedCast {
                             action: action_index(&d.action),
@@ -2458,6 +2506,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         buffs,
         procs,
         delayed_casts,
+        extensions,
         swings,
         impact_scales,
         rules,
@@ -2518,7 +2567,11 @@ fn validate_bank(
             "a bank pays out its own ticks, so it cannot also have a tick_objective".to_string(),
         );
     }
-    let names_it = |e: &EffectDef| matches!(e, EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) | EffectDef::RemoveStack(b) if b == name);
+    let names_it = |e: &EffectDef| match e {
+        EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) | EffectDef::RemoveStack(b) => b == name,
+        EffectDef::ExtendBuff(x) => x.buff == *name,
+        _ => false,
+    };
     let mut users: Vec<(String, &'static str)> = Vec::new();
     for (an, a) in &simdef.actions {
         for e in a
@@ -2561,7 +2614,36 @@ fn effect_key(e: &EffectDef) -> &'static str {
         EffectDef::RemoveBuff(_) => "remove_buff",
         EffectDef::RemoveStack(_) => "remove_stack",
         EffectDef::DelayedCast(_) => "delayed_cast",
+        EffectDef::ExtendBuff(_) => "extend_buff",
     }
+}
+
+/// Validate an [`crate::simdef::EffectDef::ExtendBuff`] entry of `owner`
+/// (`action `x``, `action `x` segment 1`, `proc `p``): its buff must
+/// exist and its extension be finite and `>= 0`.
+fn check_extension(
+    owner: &str,
+    x: &crate::simdef::ExtendBuff,
+    simdef: &SimDef,
+) -> Result<(), PlanError> {
+    if !simdef.buffs.contains_key(&x.buff) {
+        return Err(PlanError {
+            what: format!(
+                "{owner}: unknown buff `{}` in an `extend_buff` effect",
+                x.buff
+            ),
+        });
+    }
+    if !x.by.is_finite() || x.by < 0.0 {
+        return Err(PlanError {
+            what: format!(
+                "{owner}: `extend_buff` of `{}` has `by: {}`; it must be a finite \
+                 number >= 0 (seconds added to its expiry)",
+                x.buff, x.by
+            ),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
