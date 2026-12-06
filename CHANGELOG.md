@@ -35,6 +35,17 @@ until then, per semver's "anything goes" pre-1.0 clause).
   by `tests/resource_initial.rs` (initial 0: spends at 2, 4 vs full: 0,
   0, 2, 4; `start` = 40: 1, 2, 4). `ResourceDef` and `CompiledResource`
   gain public fields. Configs without it are byte-identical.
+- Proc clocks, the sim words `since_roll.<proc>` and
+  `since_fire.<proc>`: seconds since the proc's `chance` was last
+  evaluated for a roll (past its filter and ICD) and since it last
+  fired, from the fight's start before the first; what a
+  real-procs-per-minute chance with bad-luck protection reads. Stamped
+  in both modes (a roll right after its own chance is read; a fire
+  before its effects). Pinned by `tests/proc_clocks.rs` (`since_roll >=
+  2` fires at 5 of rolls 1, 2, 5, 6; `since_fire >= 2` at 2 and 5; a
+  later proc of the cast reads 0; Expected mode 2, 6 / 5). The slot
+  layout gains two ranges before `objective.<name>`; `SimPlan` gains
+  `since_base`. Results of configs that don't read them are unchanged.
 - `ActionDef::free_cast_procs` (`"free_cast_procs": true`, default
   `false`): a free cast of the action (`cast_action` or
   `delayed_cast`) samples its crit in Monte Carlo like a landing (its

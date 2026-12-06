@@ -715,6 +715,10 @@ pub struct SimPlan {
     /// [`SimProgram::reads_objectives`] is set; nothing else reads or
     /// writes it.
     pub objective_base: usize,
+    /// First slot of the `since_roll.<proc>` range (one slot per proc, in
+    /// [`SimPlan::procs`] order), followed by the `since_fire.<proc>`
+    /// range; both just before [`SimPlan::objective_base`].
+    pub since_base: usize,
     /// Resources, compiled, in name-sorted order — also their bare
     /// identifier's sim-slot order (`sim_base + 2 + i`).
     pub resources: Vec<CompiledResource>,
@@ -804,6 +808,10 @@ struct SimSymbols<'a> {
     react_legal: Cell<bool>,
     /// Every buff index a legal `react.<buff>` read resolved to.
     react_reads: RefCell<std::collections::BTreeSet<usize>>,
+    proc_names: Vec<&'a str>,
+    /// First slot of the `since_roll.<proc>` range (one per proc), then
+    /// the `since_fire.<proc>` range, right before the objective region.
+    since_base: usize,
     objective_names: Vec<&'a str>,
     objective_base: usize,
     resource_names: Vec<&'a str>,
@@ -853,7 +861,11 @@ impl<'a> SimSymbols<'a> {
         // so every config without one keeps its layout exactly.
         let reaction = simdef.defaults.reaction.is_some();
         let react_base = prev_gcd_base + action_names.len();
-        let objective_base = react_base + if reaction { buff_names.len() } else { 0 };
+        // The proc clocks, after the reaction range: a config without
+        // procs keeps its layout exactly.
+        let proc_names: Vec<&str> = simdef.procs.keys().map(String::as_str).collect();
+        let since_base = react_base + if reaction { buff_names.len() } else { 0 };
+        let objective_base = since_base + 2 * proc_names.len();
         let mut forbidden = BTreeMap::new();
         for (name, b) in &simdef.buffs {
             if b.ev_uptime == EvUptime::Expected {
@@ -918,6 +930,8 @@ impl<'a> SimSymbols<'a> {
             react_base,
             react_legal: Cell::new(false),
             react_reads: RefCell::new(std::collections::BTreeSet::new()),
+            proc_names,
+            since_base,
             objective_base,
             objective_names: plan.objective_names(),
             resource_names,
@@ -1042,6 +1056,20 @@ impl Symbols for SimSymbols<'_> {
                 .iter()
                 .position(|b| *b == rest)
                 .map(|i| (self.stacks_base + i) as u16);
+        }
+        if let Some(rest) = name.strip_prefix("since_roll.") {
+            return self
+                .proc_names
+                .iter()
+                .position(|p| *p == rest)
+                .map(|i| (self.since_base + i) as u16);
+        }
+        if let Some(rest) = name.strip_prefix("since_fire.") {
+            return self
+                .proc_names
+                .iter()
+                .position(|p| *p == rest)
+                .map(|i| (self.since_base + self.proc_names.len() + i) as u16);
         }
         if let Some(rest) = name.strip_prefix("react.") {
             if !self.reaction {
@@ -2288,6 +2316,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         settle: simdef.defaults.settle,
         any_while_casting: rotation.rules.iter().any(|r| r.while_casting),
         objective_base: syms.objective_base,
+        since_base: syms.since_base,
         slot_width: syms.slot_width(),
         resources,
         actions,
@@ -2658,8 +2687,10 @@ mod tests {
         //   = 2+1+2+3+3+2+3 = 16  (P7c appended the `stacks.*` sub-range),
         // + segments_done, segments_remain = 18 (slice 4),
         // + gcd_remaining, cast_remaining, casting.*(2), prev_gcd.*(2)
-        //   = 24 (in-cast actions, appended last)
-        assert_eq!(sp.slot_width, sp.sim_base + 24 + 2); // + 2 objective slots (slice 6)
+        //   = 24 (in-cast actions),
+        // + since_roll.*(1), since_fire.*(1) = 26 (proc clocks, last)
+        assert_eq!(sp.since_base, sp.sim_base + 24);
+        assert_eq!(sp.slot_width, sp.sim_base + 26 + 2); // + 2 objective slots (slice 6)
     }
 
     #[test]

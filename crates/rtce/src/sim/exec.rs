@@ -1319,6 +1319,11 @@ struct ProcRt {
     acc: f64,
     icd_ready_at: f64,
     fire_count: u64,
+    /// When the chance was last evaluated for a roll (`since_roll.`);
+    /// `0.0`, the fight's start, before the first.
+    last_roll: f64,
+    /// When it last fired (`since_fire.`); `0.0` before the first.
+    last_fire: f64,
 }
 
 /// A travelling landing's bank deposit, held for its impact
@@ -1780,6 +1785,8 @@ impl<'a> Sim<'a, '_> {
                     acc: 0.0,
                     icd_ready_at: 0.0,
                     fire_count: 0,
+                    last_roll: 0.0,
+                    last_fire: 0.0,
                 })
                 .collect(),
             swings: sim_plan
@@ -3667,6 +3674,12 @@ impl<'a> Sim<'a, '_> {
                 f64::from(self.in_flight.is_some_and(|(a, _)| a == ai));
             self.scratch.slots[g + 2 + n + ai] = f64::from(self.prev_gcd == Some(ai));
         }
+        // `since_roll.<proc>` and `since_fire.<proc>`.
+        let np = sim_plan.procs.len();
+        for pi in 0..np {
+            self.scratch.slots[sim_plan.since_base + pi] = now - self.procs[pi].last_roll;
+            self.scratch.slots[sim_plan.since_base + np + pi] = now - self.procs[pi].last_fire;
+        }
         // `react.<buff>`, for the tracked buffs only (no other slot of
         // the range is ever read).
         if let Some(re) = &sim_plan.reaction {
@@ -5126,6 +5139,7 @@ impl<'a> Sim<'a, '_> {
                 self.fill_objective_slots(ObjectiveWorld::Plain, "at a proc roll")?;
             }
             let base = self.sim_plan.procs[pi].chance.eval(&self.scratch.slots);
+            self.procs[pi].last_roll = now;
             if !self.sim_plan.procs[pi].expected_buffs.is_empty() {
                 // Before the accumulator step: D is captured at the first
                 // contributor, before this proc's own fire can move state.
@@ -5479,6 +5493,7 @@ impl<'a> Sim<'a, '_> {
                 self.fill_objective_slots(ObjectiveWorld::Plain, "at a proc roll")?;
             }
             let chance = self.sim_plan.procs[pi].chance.eval(&self.scratch.slots);
+            self.procs[pi].last_roll = now;
             for _ in 0..rolls {
                 if self.procs[pi].icd_ready_at > now {
                     // A fire earlier in THIS loop armed the ICD; `now` is
@@ -5496,6 +5511,7 @@ impl<'a> Sim<'a, '_> {
                     .next_f64();
                 if roll < chance {
                     self.procs[pi].fire_count += 1;
+                    self.procs[pi].last_fire = now;
                     self.procs[pi].icd_ready_at = now + self.sim_plan.procs[pi].icd;
                     let seen = self.proc_seen(pi)?;
                     self.run_proc_effects(pi, seen)?;
@@ -5531,6 +5547,7 @@ impl<'a> Sim<'a, '_> {
     fn fire_proc(&mut self, pi: usize, now: f64) -> Result<(), PlanError> {
         self.procs[pi].acc -= 1.0;
         self.procs[pi].fire_count += 1;
+        self.procs[pi].last_fire = now;
         self.procs[pi].icd_ready_at = now + self.sim_plan.procs[pi].icd;
         let seen = self.proc_seen(pi)?;
         self.run_proc_effects(pi, seen)
