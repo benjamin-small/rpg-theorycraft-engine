@@ -2767,15 +2767,58 @@ impl GatherDef {
 ///   exactly at it lands.
 /// - The action must exist and be unsegmented (a compile error otherwise);
 ///   the rotation may cast it too.
+/// - With [`SwingDef::buff`] the clock runs only while that buff is up
+///   (a summoned pet's melee): see the field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwingDef {
     /// The action free-cast at each swing.
     pub action: String,
     /// Seconds from one swing to the next (see the type docs).
     pub period: NumOrExpr,
-    /// Seconds from the fight's start to the first swing.
+    /// Seconds from the fight's start to the first swing (with
+    /// [`SwingDef::buff`]: from the buff going up).
     #[serde(default)]
     pub start: f64,
+    /// The buff that gates this swing: a summoned pet's melee, which
+    /// starts at the summon and stops when the pet despawns.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`): the swing runs from the fight's start to its end,
+    /// exactly as before this field existed — a config naming no `buff`
+    /// runs byte-identically.
+    ///
+    /// # Evaluation instant
+    ///
+    /// The buff is checked after every queue event and every rotation
+    /// decision (where a period change rescales):
+    ///
+    /// - When it is found UP and the swing idle, the clock starts: the
+    ///   first swing lands `start` seconds later (`start: 0` lands at
+    ///   that instant, after the event that applied the buff).
+    /// - When it is found DOWN, a pending swing is cancelled and the
+    ///   swing goes idle. The next time the buff goes up starts a fresh
+    ///   clock.
+    /// - A swing due at the very instant the buff falls does not land:
+    ///   at its landing the buff must still have an instance expiring
+    ///   AFTER now.
+    ///
+    /// # Interactions
+    ///
+    /// - A reapplication of the live buff (any [`ReapplyPolicy`]) keeps
+    ///   the running clock: only a fall to zero instances stops it. The
+    ///   stack count is not read: one clock per swing, however many
+    ///   instances (several overlapping summons of one kind take one
+    ///   buff and one swing each).
+    /// - The period rescales exactly as an ungated swing's while running;
+    ///   the first swing after `start` never rescales.
+    /// - Must name a buff of the [`SimDef`] (a compile error with a
+    ///   did-you-mean otherwise), and not an `ev_uptime: expected` one,
+    ///   which is never discretely up (a compile error).
+    /// - `Mode::Expected` gates the same way: a discrete buff is up or
+    ///   down there too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buff: Option<String>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this swing.
@@ -2785,7 +2828,7 @@ pub struct SwingDef {
 
 impl SwingDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["action", "period", "start"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["action", "period", "start", "buff"];
 }
 
 /// What event a [`ProcDef`] rolls its chance against.

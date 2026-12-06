@@ -624,8 +624,12 @@ pub struct CompiledSwing {
     pub action: usize,
     /// Seconds from one swing to the next, evaluated live.
     pub period: CompiledValue,
-    /// Seconds from the fight's start to the first swing: finite, `>= 0`.
+    /// Seconds from the fight's start to the first swing: finite, `>= 0`
+    /// (with `buff`: from the buff going up).
     pub start: f64,
+    /// Index into [`SimPlan::buffs`] of the buff gating this swing
+    /// ([`crate::simdef::SwingDef::buff`]), if any.
+    pub buff: Option<usize>,
 }
 
 /// One compiled [`crate::simdef::ProcDef`].
@@ -2375,11 +2379,32 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             )));
         }
         let period = compile_value(&w.period, &syms, || format!("swing `{name}` period"))?;
+        let buff = match &w.buff {
+            None => None,
+            Some(b) => {
+                let names: Vec<&str> = simdef.buffs.keys().map(String::as_str).collect();
+                let Some(i) = names.iter().position(|n| n == b) else {
+                    let hint = match crate::config_keys::nearest(b, &names) {
+                        Some(best) => format!(" — did you mean `{best}`?"),
+                        None => String::new(),
+                    };
+                    return Err(fail(format!("unknown buff `{b}`{hint}")));
+                };
+                if simdef.buffs[b].ev_uptime == EvUptime::Expected {
+                    return Err(fail(format!(
+                        "buff `{b}` is `ev_uptime: expected`, never discretely up, so it \
+                         can't gate a swing"
+                    )));
+                }
+                Some(i)
+            }
+        };
         swings.push(CompiledSwing {
             name: name.clone(),
             action,
             period,
             start: w.start + 0.0,
+            buff,
         });
     }
 
