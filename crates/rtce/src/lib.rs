@@ -123,8 +123,9 @@
 //! [`simdef::ReapplyPolicy`] — `refresh` (the degenerate binary buff, and
 //! every pre-0.3.0 config), `add_refresh_all` (counted, one shared expiry
 //! clock), `add_independent` (each instance its own duration, evicting the
-//! earliest-expiring at the cap), or `strongest` (replace only on a
-//! strictly higher magnitude). A [`simdef::TickObjective`] DoT is either
+//! earliest-expiring at the cap), `add_async` (as `add_independent`, but a
+//! `remove_stack` spends a stack without ending any window — asynchronous
+//! stacks), or `strongest` (replace only on a strictly higher magnitude). A [`simdef::TickObjective`] DoT is either
 //! LIVE (re-evaluated on every state change, × the count) or
 //! `snapshot: true`, in which case each instance captures its rate at its
 //! own application and ticks it unchanged to expiry. What a stack count

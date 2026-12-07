@@ -1722,6 +1722,46 @@ pub enum ReapplyPolicy {
     /// weakest, so with a SNAPSHOT [`BuffDef::tick_objective`] a capped
     /// stack can evict a strong instance in favour of a weak one.
     AddIndependent,
+    /// ASYNCHRONOUS stacks (SimulationCraft's `asynchronous` stack
+    /// behaviour; WoW Retribution's Judgment debuff). Each application
+    /// adds an instance with its OWN expiry, exactly as
+    /// [`ReapplyPolicy::AddIndependent`] does — but a stack SPENT by
+    /// [`EffectDef::RemoveStack`] ends no window: it bumps a per-buff
+    /// `spent` counter instead, and the LIVE stack count is
+    /// `instances − spent`. That count is what everything reads:
+    /// `stacks.<buff>`, the per-stack contribution scaling, a live
+    /// `tick_objective`'s `rate × stacks`, `avg_stacks`, the trace's
+    /// stack numbers, and the cap; `buff.<buff>` is `count > 0`.
+    ///
+    /// - **Expiry**: an instance whose window closes is removed as usual,
+    ///   so the count drops by one per expiring instance (an application
+    ///   of 2 at once that expires drops 2).
+    /// - **Zero**: whenever the count reaches `0` — by spends or by
+    ///   expiries — the buff ends WHOLE: every remaining instance and its
+    ///   timer is cleared and `spent` resets to `0`, so a pending timer
+    ///   of an already-spent stack can never eat a stack of a later
+    ///   application. [`EffectDef::RemoveBuff`] does the same.
+    /// - **Cap**: [`BuffDef::max_stacks`] caps the LIVE count. At the
+    ///   cap an application does what `add_independent`'s does: the
+    ///   earliest-expiring instance is evicted for the new one and the
+    ///   count stands. Spends are not attached to instances, so the
+    ///   evicted window is simply the earliest timer, spent or not.
+    /// - `buff_remaining.<buff>` is the longest remaining window, as for
+    ///   every policy.
+    ///
+    /// Worked (two stacks per application, 18 s windows): apply at 0 →
+    /// 2; spend at 1 → 1; apply at 5 → 3; at 18 the t=0 pair expires →
+    /// 1; at 23 the t=5 pair expires → 0, the buff ends. Pinned with the
+    /// `add_independent` contrast (which spends the earliest window, so
+    /// reads 2 from 18 to 23) in `tests/async_stacks.rs`.
+    ///
+    /// Fail-closed at compile: a SNAPSHOT [`BuffDef::tick_objective`] (a
+    /// spend that ends no instance leaves no answer to which captured
+    /// rates still tick), and — as for every stacking policy —
+    /// [`EvUptime::Expected`] and a [`BuffDef::bank`]. In EV mode a
+    /// discrete `add_async` buff runs exactly as in Monte Carlo; the
+    /// [`EffectDef::RemoveStack`] EV guards apply unchanged.
+    AddAsync,
     /// A new instance replaces the incumbent only if its snapshot rate is
     /// STRICTLY higher (PoE2 ignite). It needs a magnitude to compare, so
     /// it requires a `tick_objective` with [`TickObjective::snapshot`] set
@@ -2251,8 +2291,10 @@ impl<'de> Deserialize<'de> for TickObjective {
 ///
 /// A buff is internally an INSTANCE LIST (P7c): every application pushes,
 /// refreshes, or replaces an instance per [`BuffDef::on_reapply`], and the
-/// live instance count is the buff's stack count. What that count scales,
-/// and what it deliberately does NOT:
+/// live instance count is the buff's stack count (under
+/// [`ReapplyPolicy::AddAsync`], the instance count minus the stacks spent
+/// without ending a window). What that count scales, and what it
+/// deliberately does NOT:
 ///
 /// - **`contributions`** — each contribution's VALUE is multiplied by the
 ///   stack count. In a `summed_group` bucket 3 stacks of `+10` fold as
@@ -3144,7 +3186,8 @@ pub enum EffectDef {
     RemoveBuff(String),
     /// End ONE live instance of the named buff NOW — the one that would
     /// expire first (the earliest applied, on a tie) — a stacked proc
-    /// spent one stack at a time.
+    /// spent one stack at a time. (Under `on_reapply: "add_async"` it
+    /// spends a stack and ends no instance; see Interactions.)
     ///
     /// # Default
     ///
@@ -3167,6 +3210,13 @@ pub enum EffectDef {
     /// - Under `on_reapply: "add_refresh_all"` every instance shares one
     ///   expiry, so this is a plain stack decrement; under
     ///   `"add_independent"` it ends the oldest window.
+    /// - Under `"add_async"` it ends NO window: it spends one stack
+    ///   (`spent += 1`, live count `instances − spent`), every timer
+    ///   keeps running, and an instance's later expiry still drops the
+    ///   count by one. On the last live stack it ends the buff whole —
+    ///   all remaining timers cleared, `spent` reset — exactly as
+    ///   [`EffectDef::RemoveBuff`] does. See
+    ///   [`ReapplyPolicy::AddAsync`].
     /// - A snapshot DoT's removed instance ticks nothing after this
     ///   instant; the others tick on.
     RemoveStack(String),

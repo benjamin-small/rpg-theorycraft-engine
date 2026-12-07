@@ -1261,6 +1261,9 @@ fn hits_weight(us: &[f64], c: f64, m: f64) -> f64 {
 /// Per-buff runtime state. A buff is ACTIVE exactly while `instances` is
 /// non-empty; the instance list is the single source of truth for the
 /// `buff.<name>`/`buff_remaining.<name>` symbols and the effective fold.
+/// Its LIVE stack count is [`BuffRt::stacks`] — `instances − spent`,
+/// which is the instance count for every policy but
+/// [`ReapplyPolicy::AddAsync`].
 struct BuffRt {
     /// Number of application events accepted by the executor. This is
     /// deliberately distinct from the live instance count: refreshes and
@@ -1270,6 +1273,12 @@ struct BuffRt {
     damage: f64,
     /// Every live application, in application order. Empty = inactive.
     instances: Vec<BuffInstance>,
+    /// [`ReapplyPolicy::AddAsync`] only (always `0` otherwise): stacks
+    /// SPENT by `remove_stack` whose windows still run. The invariant
+    /// every mutation keeps: `spent < instances.len()`, or both are `0`
+    /// — a count that reaches `0` ends the buff whole (instances cleared,
+    /// `spent` reset), so `instances.is_empty()` still means inactive.
+    spent: usize,
     /// Bumped on every APPLICATION — which lets a `BuffExpire` scheduled
     /// against a superseded instance set recognize itself as stale and
     /// no-op. The expiry sweep reuses the CURRENT generation for its
@@ -1353,6 +1362,24 @@ enum Source {
     Action(usize),
     /// A buff's ticks, bank ticks or gather payout.
     Buff(usize),
+}
+
+impl BuffRt {
+    /// The LIVE stack count — `instances − spent` — which everything
+    /// that reads a count reads: the fold's per-stack scaling, a live
+    /// tick's `rate × stacks`, `stacks.<buff>`, `avg_stacks`, the trace,
+    /// reactions and the cap. Equal to `instances.len()` for every policy
+    /// but [`ReapplyPolicy::AddAsync`].
+    fn stacks(&self) -> usize {
+        self.instances.len() - self.spent
+    }
+
+    /// End the buff's instance list whole: every window (and so every
+    /// pending timer's reason to exist) and the `add_async` spent count.
+    fn clear_instances(&mut self) {
+        self.instances.clear();
+        self.spent = 0;
+    }
 }
 
 /// One expected buff's per-cast-event accumulator in the EV roll block
@@ -1851,6 +1878,7 @@ impl<'a> Sim<'a, '_> {
                     applications: 0,
                     damage: 0.0,
                     instances: Vec::new(),
+                    spent: 0,
                     generation: 0,
                     activated_at: 0.0,
                     active_seconds: 0.0,
@@ -2216,7 +2244,7 @@ impl<'a> Sim<'a, '_> {
             // author gets by writing the per-stack magnitude once (see
             // `simdef::BuffDef`). A one-instance buff multiplies by
             // exactly `1.0`, which is the identity on every `f64`.
-            let stacks = self.buffs[bi].instances.len() as f64;
+            let stacks = self.buffs[bi].stacks() as f64;
             contributions.extend(self.sim_plan.buffs[bi].contributions.iter().map(|c| {
                 let mut c = c.clone();
                 c.value *= stacks;
@@ -2379,7 +2407,7 @@ impl<'a> Sim<'a, '_> {
                     // × stack count: k independent instances of a LIVE DoT
                     // tick the same re-evaluated rate k times over.
                     let val = self.eval_objective(tick.objective, None)?;
-                    val * self.buffs[bi].instances.len() as f64
+                    val * self.buffs[bi].stacks() as f64
                 };
                 let mark = tick.per.map(|ri| self.resource_integral_now(ri, now));
                 if self.buffs[bi].hit.is_some() {
@@ -2587,6 +2615,10 @@ impl<'a> Sim<'a, '_> {
     ///   together.
     /// - `add_independent` — push an instance with its own expiry; at
     ///   `max_stacks` the earliest-expiring one is evicted first.
+    /// - `add_async` — as `add_independent`, with the cap on the LIVE
+    ///   count (`instances − spent`, see [`BuffRt::stacks`]); its spends
+    ///   live in [`Sim::remove_stack`] and its zero-count cleanup in
+    ///   [`Sim::handle_buff_expire`].
     /// - `strongest` — replace the single incumbent, but ONLY if the
     ///   incoming instance's snapshot rate is strictly higher. A losing
     ///   application is discarded whole: it moves neither the rate nor the
@@ -2716,7 +2748,7 @@ impl<'a> Sim<'a, '_> {
 
         let policy = self.sim_plan.buffs[bi].on_reapply;
         let max_stacks = self.sim_plan.buffs[bi].max_stacks;
-        let before = self.buffs[bi].instances.len();
+        let before = self.buffs[bi].stacks();
         // `strongest`'s whole decision, taken BEFORE anything mutates:
         // the incoming instance lands only if it is STRICTLY stronger than
         // the incumbent (a tie leaves the incumbent alone — an equal
@@ -2736,11 +2768,11 @@ impl<'a> Sim<'a, '_> {
         // stacking arms below branch on — "room for another" vs "make
         // room". `max_stacks == 0` is unbounded, so never at the cap.
         let at_cap = max_stacks != 0 && before >= max_stacks as usize;
-        // `count_changes` is the FOLD GATE: whether `instances.len()`
-        // itself moves, which is the only thing the effective fold, the
-        // condition integrators and the tick rate care about. It has to
-        // be decided BEFORE the mutation because the transaction brackets
-        // it (flush the old count's elapsed seconds → mutate → refold at
+        // `count_changes` is the FOLD GATE: whether the live count
+        // ([`BuffRt::stacks`]) itself moves, which is the only thing the
+        // effective fold, the condition integrators and the tick rate
+        // care about. It has to be decided BEFORE the mutation because
+        // the transaction brackets it (flush the old count's elapsed seconds → mutate → refold at
         // the new one), and when it is false the whole transaction is
         // skipped — that is the 0.2.0 refresh path, byte for byte.
         //
@@ -2750,7 +2782,9 @@ impl<'a> Sim<'a, '_> {
         // this prediction honest against what the arms actually did.
         let count_changes = match policy {
             ReapplyPolicy::Refresh => before != 1,
-            ReapplyPolicy::AddRefreshAll | ReapplyPolicy::AddIndependent => !at_cap,
+            ReapplyPolicy::AddRefreshAll
+            | ReapplyPolicy::AddIndependent
+            | ReapplyPolicy::AddAsync => !at_cap,
             // A replacement: the count moves only on the FIRST application.
             ReapplyPolicy::Strongest => before == 0,
         };
@@ -2769,7 +2803,8 @@ impl<'a> Sim<'a, '_> {
                 // move, and an expiry never moves a captured rate.
                 ReapplyPolicy::AddRefreshAll => false,
                 // At the cap: evict one, push one.
-                ReapplyPolicy::AddIndependent => at_cap,
+                // (`sim::compile` rejects a snapshot `add_async`.)
+                ReapplyPolicy::AddIndependent | ReapplyPolicy::AddAsync => at_cap,
                 // A winner replaces; a loser changes nothing at all.
                 ReapplyPolicy::Strongest => before == 1 && strongest_wins,
             };
@@ -2809,7 +2844,12 @@ impl<'a> Sim<'a, '_> {
             // Own clock per instance; at the cap the EARLIEST-EXPIRING
             // instance is evicted (ties: the oldest of them, by
             // application order) to make room.
-            ReapplyPolicy::AddIndependent => {
+            // `add_async` shares the arm: the cap is on its LIVE count
+            // (`before` is `instances − spent`), and spends are not
+            // attached to instances, so the victim is simply the
+            // earliest timer, spent or not. Never empties the live count:
+            // at the cap it is >= 1, and one push follows one eviction.
+            ReapplyPolicy::AddIndependent | ReapplyPolicy::AddAsync => {
                 if at_cap {
                     let (victim, _) = self.earliest_expiry(bi).expect(
                         "at the cap, so at least one instance is live \
@@ -2848,7 +2888,7 @@ impl<'a> Sim<'a, '_> {
         // effective fold stale (a divergence nothing else would catch).
         debug_assert_eq!(
             count_changes,
-            before != self.buffs[bi].instances.len(),
+            before != self.buffs[bi].stacks(),
             "the fold gate must predict the actual count movement"
         );
         debug_assert!(
@@ -2872,7 +2912,7 @@ impl<'a> Sim<'a, '_> {
             transaction || !snapshot || self.snapshot_total(bi) == self.buffs[bi].tick_rate,
             "a snapshot buff's total tick rate moved without a refold"
         );
-        if self.buffs[bi].instances.len() > before {
+        if self.buffs[bi].stacks() > before {
             self.react_gain(bi, before, seen)?;
         }
 
@@ -3306,7 +3346,7 @@ impl<'a> Sim<'a, '_> {
         let now = self.time;
         self.flush_before_change();
         self.flush_stacks(bi);
-        self.buffs[bi].instances.clear();
+        self.buffs[bi].clear_instances();
         self.buffs[bi].active_seconds += now - self.buffs[bi].activated_at;
         self.buffs[bi].generation += 1;
         self.buffs[bi].periodic_generation += 1;
@@ -3323,13 +3363,27 @@ impl<'a> Sim<'a, '_> {
     /// through the same transaction; the generation bump stales the
     /// pending `BuffExpire`, and a fresh one is scheduled at the
     /// survivors' earliest expiry (the one-live-expiry invariant).
+    ///
+    /// Under [`ReapplyPolicy::AddAsync`] no window ends: the stack is
+    /// SPENT (`spent += 1`), every timer keeps running, and the pending
+    /// `BuffExpire` stays valid (the instance set did not move). The
+    /// last live stack still ends the buff whole via
+    /// [`Sim::remove_buff`].
     fn remove_stack(&mut self, bi: usize) -> Result<(), PlanError> {
         debug_assert!(
             !self.ev_expected[bi],
             "sim::compile rejects removing an `ev_uptime: expected` buff"
         );
-        if self.buffs[bi].instances.len() <= 1 {
+        if self.buffs[bi].stacks() <= 1 {
             return self.remove_buff(bi);
+        }
+        if self.sim_plan.buffs[bi].on_reapply == ReapplyPolicy::AddAsync {
+            self.flush_before_change();
+            self.flush_stacks(bi);
+            self.buffs[bi].spent += 1;
+            let next = self.earliest_expiry(bi).map(|(_, next)| next);
+            self.trace_buff(bi, BuffChange::Removed, next, self.traced_cast_id());
+            return self.refresh_after_change();
         }
         let (i, _) = self.earliest_expiry(bi).expect("two or more instances");
         self.flush_before_change();
@@ -3437,6 +3491,14 @@ impl<'a> Sim<'a, '_> {
             // reschedule below can never land at or before `now` — no
             // same-instant expiry loop is possible.
             self.buffs[bi].instances.retain(|i| i.expire_at > now);
+            // `add_async`: the windows left may all be SPENT stacks — a
+            // live count of 0 ends the buff whole, clearing their timers
+            // and the spent count, so none of them can eat a stack of a
+            // later application. (Every other policy keeps `spent == 0`,
+            // so this is exactly "nothing survived" for them.)
+            if self.buffs[bi].instances.len() <= self.buffs[bi].spent {
+                self.buffs[bi].clear_instances();
+            }
             if self.buffs[bi].instances.is_empty() {
                 self.buffs[bi].active_seconds += now - self.buffs[bi].activated_at;
                 self.buffs[bi].periodic_generation += 1;
@@ -3517,7 +3579,7 @@ impl<'a> Sim<'a, '_> {
         self.emit(SimEventKind::BuffChanged {
             buff: &self.sim_plan.buffs[bi].name,
             change,
-            stacks: self.buffs[bi].instances.len(),
+            stacks: self.buffs[bi].stacks(),
             next_expiry,
             cast_id,
         });
@@ -3532,7 +3594,7 @@ impl<'a> Sim<'a, '_> {
     fn flush_stacks(&mut self, bi: usize) {
         let now = self.time;
         let b = &mut self.buffs[bi];
-        b.stack_seconds += (now - b.stack_since) * b.instances.len() as f64;
+        b.stack_seconds += (now - b.stack_since) * b.stacks() as f64;
         b.stack_since = now;
     }
 
@@ -3877,7 +3939,7 @@ impl<'a> Sim<'a, '_> {
         }
         let stacks_base = casts_base + sim_plan.actions.len();
         for bi in 0..sim_plan.buffs.len() {
-            self.scratch.slots[stacks_base + bi] = self.buffs[bi].instances.len() as f64;
+            self.scratch.slots[stacks_base + bi] = self.buffs[bi].stacks() as f64;
         }
         // The two reserved segment words. The objective region after them
         // (`SimPlan::objective_base`) is deliberately NOT written here: it
@@ -3921,7 +3983,7 @@ impl<'a> Sim<'a, '_> {
     /// pending, else `min(seen, live count)` — a loss is seen at once
     /// (see [`crate::simdef::ReactionDef`]).
     fn perceived_stacks(&self, bi: usize, now: f64) -> usize {
-        let live = self.buffs[bi].instances.len();
+        let live = self.buffs[bi].stacks();
         let each = self
             .sim_plan
             .reaction
@@ -4031,7 +4093,7 @@ impl<'a> Sim<'a, '_> {
     /// after now; see [`ReactGains`] for the rule.
     fn react_gain_each(&mut self, bi: usize, before: usize, seen: bool) -> Result<(), PlanError> {
         let now = self.time;
-        let live = self.buffs[bi].instances.len();
+        let live = self.buffs[bi].stacks();
         // Gains already perceived first, then whatever a loss took: the
         // seen count falls to `before`, and pending stacks beyond it
         // (the latest-ending first) are gone.
@@ -6507,7 +6569,7 @@ impl<'a> Sim<'a, '_> {
                         }
                     });
                     if each && decide {
-                        let live = self.buffs[buff].instances.len();
+                        let live = self.buffs[buff].stacks();
                         self.fold_ended_gains(buff, self.time, live);
                     }
                 }

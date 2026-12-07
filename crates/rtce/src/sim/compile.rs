@@ -1740,6 +1740,21 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 });
             }
         }
+        // `add_async` spends a stack WITHOUT ending an instance, so with
+        // per-instance captured rates there is no answer to which of them
+        // stop ticking — refuse rather than pick one.
+        if buff.on_reapply == ReapplyPolicy::AddAsync
+            && buff.tick_objective.as_ref().is_some_and(|t| t.snapshot)
+        {
+            return Err(PlanError {
+                what: format!(
+                    "buff `{name}`: on_reapply `add_async` spends stacks without \
+                     ending any instance, so it cannot have a `snapshot: true` \
+                     tick_objective (no instance's captured rate is the spent one) \
+                     — use a live tick_objective, or `add_independent`"
+                ),
+            });
+        }
         // `refresh` keeps exactly one instance by construction, so any
         // other `max_stacks` alongside it is a config the author got
         // wrong — say so rather than silently ignore the number.
