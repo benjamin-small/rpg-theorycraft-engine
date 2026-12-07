@@ -18,6 +18,18 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `extend_buff` effect (`{ "extend_buff": { "buff": "dawnlight",
+  "by": 0.3 } }`, on actions, segments and procs): pushes every live
+  instance's expiry out by `by` seconds without reapplying (no
+  `on_reapply`, no re-capture, no reaction delay); a no-op on a buff
+  that is down. Traced as `BuffChange::Extended`. Fails closed on an
+  unknown buff, a negative or non-finite `by`, an `ev_uptime: expected`
+  or bank target; EV refuses a proc-fired extension of a buff a sim
+  expression reads, as it does a proc removal (that message now says
+  "removed or extended"). Pinned by `tests/extend_buff.rs` (800 vs 700
+  at `by: 0`; independent instances all move, uptime 5.5/8 vs 4.5/8;
+  a proc chain 1400 in EV and Monte Carlo vs 900). SimulationCraft's
+  Endless Gleam (Dawnlight +0.3 s per Final Verdict).
 - `SimDef::swings` (`"swings": { "mh": { "action": "melee", "period":
   "3.6 / (1 + haste / 100)", "start": 0.0 } }`, default empty): swing
   timers, a melee auto-attack's clock. Each free-casts its action every

@@ -141,7 +141,10 @@ fn remove_stack_follows_the_remove_buff_guards() {
           "procs": { "p": { "trigger": "on_cast", "chance": "0.5", "apply_buff": "charge" } },
           "damage_objective": "hit" }"#;
     let e = try_compile(expected, r#"{ "rules": [ { "action": "hit" } ] }"#).unwrap_err();
-    assert!(e.contains("`remove_buff` or `remove_stack` effect"), "{e}");
+    assert!(
+        e.contains("`remove_buff`, `remove_stack` or `extend_buff` effect"),
+        "{e}"
+    );
 
     let read = r#"{ "actions": {
             "hit": { "cast_time": "1", "damage": {},
@@ -154,7 +157,11 @@ fn remove_stack_follows_the_remove_buff_guards() {
     let rot = r#"{ "rules": [ { "action": "hit", "when": "stacks.charge < 2" } ] }"#;
     let (plan, sp) = try_compile(read, rot).unwrap();
     let e = sim::run(&plan, &sp, &build(), &scenario(5.0), sim::Mode::Expected).unwrap_err();
-    assert!(e.what.contains("is removed by proc `p`"), "{}", e.what);
+    assert!(
+        e.what.contains("is removed or extended by proc `p`"),
+        "{}",
+        e.what
+    );
     sim::run(
         &plan,
         &sp,

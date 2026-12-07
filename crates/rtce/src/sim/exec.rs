@@ -3213,6 +3213,7 @@ impl<'a> Sim<'a, '_> {
                 CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, Some(world), false)?,
                 CompiledEffect::RemoveBuff(bi) => self.remove_buff(bi)?,
                 CompiledEffect::RemoveStack(bi) => self.remove_stack(bi)?,
+                CompiledEffect::ExtendBuff(ei) => self.extend_buff(ei)?,
                 // `sim::compile` rejects a `cast_action` effect on an
                 // action (an action free-casting an action reopens the
                 // A→B→A recursion the free-cast guard closed), so no
@@ -3279,6 +3280,43 @@ impl<'a> Sim<'a, '_> {
         let generation = self.buffs[bi].generation;
         let (_, next) = self.earliest_expiry(bi).expect("one or more instances");
         self.trace_buff(bi, BuffChange::Removed, Some(next), self.traced_cast_id());
+        self.refresh_after_change()?;
+        self.schedule(
+            next,
+            Event::BuffExpire {
+                buff: bi,
+                generation,
+            },
+        )
+    }
+
+    /// Push every live instance of a buff's expiry out — the
+    /// [`crate::simdef::EffectDef::ExtendBuff`] effect at index `ei` of
+    /// [`crate::sim::SimPlan::extensions`]. A no-op when the buff is not
+    /// up (or the extension is `0`). Otherwise one state change through
+    /// the usual transaction: nothing but the expiries moves (stacks,
+    /// rates and conditions are unchanged), the generation bump stales
+    /// the pending `BuffExpire`, and a fresh one is scheduled at the new
+    /// earliest expiry (the one-live-expiry invariant).
+    fn extend_buff(&mut self, ei: usize) -> Result<(), PlanError> {
+        let x = self.sim_plan.extensions[ei];
+        let bi = x.buff;
+        debug_assert!(
+            !self.ev_expected[bi],
+            "sim::compile rejects extending an `ev_uptime: expected` buff"
+        );
+        if self.buffs[bi].instances.is_empty() || x.by == 0.0 {
+            return Ok(());
+        }
+        self.flush_before_change();
+        self.flush_stacks(bi);
+        for inst in &mut self.buffs[bi].instances {
+            inst.expire_at += x.by;
+        }
+        self.buffs[bi].generation += 1;
+        let generation = self.buffs[bi].generation;
+        let (_, next) = self.earliest_expiry(bi).expect("one or more instances");
+        self.trace_buff(bi, BuffChange::Extended, Some(next), self.traced_cast_id());
         self.refresh_after_change()?;
         self.schedule(
             next,
@@ -5834,6 +5872,7 @@ impl<'a> Sim<'a, '_> {
                 CompiledEffect::CastAction(ai) => self.free_cast(ai, FreeBy::Proc(pi))?,
                 CompiledEffect::RemoveBuff(bi) => self.remove_buff(bi)?,
                 CompiledEffect::RemoveStack(bi) => self.remove_stack(bi)?,
+                CompiledEffect::ExtendBuff(ei) => self.extend_buff(ei)?,
                 CompiledEffect::DelayedCast(di) => {
                     let d = sim_plan.delayed_casts[di];
                     self.schedule(

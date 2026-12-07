@@ -180,6 +180,9 @@ pub enum BuffChange {
     /// (`remove_buff`), or one (`remove_stack`; `stacks` is then what is
     /// left).
     Removed,
+    /// An `extend_buff` effect pushed every active instance's expiry out
+    /// (`next_expiry` is the new earliest one; `stacks` is unchanged).
+    Extended,
 }
 
 /// Reason for a resource record.

@@ -38,7 +38,8 @@ A timeline simulation adds two documents:
    Effects lists apply buffs (`apply_buff`), free-cast actions from procs
    now (`cast_action`) or seconds later (`delayed_cast`, a projectile's
    travel), and end buffs (`remove_buff`, or one stack with
-   `remove_stack`), such as a spender that consumes its proc.
+   `remove_stack`), such as a spender that consumes its proc, or
+   lengthen a live one without reapplying it (`extend_buff`).
    `travel` on an action (seconds) makes its hit procs roll at its
    impact rather than its landing, as a projectile's would (Monte Carlo
    only). `swings` add melee auto-attack timers: each free-casts its
