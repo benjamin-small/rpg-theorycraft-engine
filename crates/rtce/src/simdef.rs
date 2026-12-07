@@ -2478,6 +2478,12 @@ pub struct BuffDef {
     /// or removed by an effect; a run in EV mode fails closed).
     #[serde(default)]
     pub bank: Option<BankDef>,
+    /// Damage GATHERED while this buff is up and dealt as one lump when
+    /// it ends — SimulationCraft's Execution Sentence (20% of the damage
+    /// dealt to the target in its 10 s, as one hit at the end). Default
+    /// `None`: an ordinary buff. See [`GatherDef`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gather: Option<GatherDef>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this buff (the
@@ -2498,6 +2504,7 @@ impl BuffDef {
         "tick_objective",
         "max_stacks",
         "on_reapply",
+        "gather",
         "ev_uptime",
         "bank",
     ];
@@ -2526,6 +2533,7 @@ impl Default for BuffDef {
             on_reapply: ReapplyPolicy::default(),
             ev_uptime: EvUptime::default(),
             bank: None,
+            gather: None,
             extra: BTreeMap::new(),
         }
     }
@@ -2661,6 +2669,64 @@ pub struct BankDef {
 impl BankDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
     pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["objective", "period", "impact_scale"];
+}
+
+/// A buff that gathers damage ([`BuffDef::gather`]): while it is up,
+/// every damage credit the run makes — an action's landing (rotation,
+/// free, delayed or swing cast), a `tick_objective`'s ticks, a bank's
+/// ticks, another gather's payout — is added to its sum, unless its
+/// source is in [`GatherDef::exclude`]; when it ends, `fraction × sum` is
+/// credited to this buff's damage (and the totals) as one payout.
+///
+/// ```json
+/// "sentence": { "duration": 10, "gather": { "fraction": 0.2,
+///                                           "exclude": ["melee"] } }
+/// ```
+///
+/// # Instants
+///
+/// - **Gathering** starts when the buff goes up (`0 → 1` instance) with
+///   an empty sum and runs while it is up. A credit counts when it is
+///   made while the buff is up: an action's damage at its landing (so a
+///   cast whose own effects apply the buff does not gather its own
+///   damage — its damage is measured first), a tick's damage as it
+///   accrues (every state change flushes ticks first, so a tick span is
+///   always wholly inside or wholly outside the window).
+/// - **The payout** is made the instant the buff ends — its expiry, a
+///   `remove_buff`, or the last `remove_stack` — after the ticks are
+///   flushed up to that instant: `fraction × sum`, credited raw (no
+///   `Plan` evaluation, no crit, no proc roll), traced as a
+///   `BuffDamage` event. A buff still up at the fight's horizon never
+///   pays out. A reapplication while up (`refresh`) keeps gathering into
+///   the same sum.
+///
+/// # Constraints (fail closed at `sim::compile`, naming the buff)
+///
+/// `max_stacks: 1` with `on_reapply: refresh` (one window, one sum); no
+/// `tick_objective` and no `bank` (one payout rule per buff); not
+/// `ev_uptime: expected`; `fraction` finite and `>= 0`; every `exclude`
+/// entry an action or buff of the [`SimDef`]. Both modes run it: in
+/// `Mode::Expected` the sum is of expected damage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GatherDef {
+    /// The share of the gathered damage paid out. Required; a finite
+    /// literal `>= 0`.
+    pub fraction: f64,
+    /// Actions and buffs whose damage this buff does not gather (a
+    /// physical auto attack, for a holy-only gather). Default empty:
+    /// every source counts. Each name must be an action or a buff
+    /// (a buff names its ticks and its own payout).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
+    /// "Unknown keys").
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl GatherDef {
+    /// The declared field names, for `sim::compile`'s unknown-key walk.
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["fraction", "exclude"];
 }
 
 /// One swing timer ([`SimDef::swings`]): a melee auto-attack's repeating

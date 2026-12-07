@@ -30,6 +30,20 @@ until then, per semver's "anything goes" pre-1.0 clause).
   at `by: 0`; independent instances all move, uptime 5.5/8 vs 4.5/8;
   a proc chain 1400 in EV and Monte Carlo vs 900). SimulationCraft's
   Endless Gleam (Dawnlight +0.3 s per Final Verdict).
+- `BuffDef::gather` (`"gather": { "fraction": 0.2, "exclude": ["melee"] }`,
+  default absent): damage gathered while the buff is up — every action
+  landing, `tick_objective` and bank tick, and other gathers' payouts,
+  except the sources in `exclude` — and dealt as one payout of
+  `fraction × sum` the instant the buff ends (expiry, `remove_buff`, last
+  `remove_stack`), credited to the buff and traced as `BuffDamage`. A
+  window still up at the horizon pays nothing; a cast's own damage is
+  measured before its effects apply the buff. Needs `max_stacks: 1`,
+  `refresh`, no `tick_objective`/`bank`, a discrete uptime, a finite
+  `fraction >= 0` and known `exclude` names (all fail closed, naming the
+  buff). Both modes. Pinned by `tests/gather.rs` (120 = 0.2 × six hits
+  in a 3.5 s window, 60 with the swings excluded; 70 from 350 of ticks;
+  a removal paying 40 early; two windows paying 20 each). SimulationCraft's
+  Execution Sentence.
 - `SimDef::swings` (`"swings": { "mh": { "action": "melee", "period":
   "3.6 / (1 + haste / 100)", "start": 0.0 } }`, default empty): swing
   timers, a melee auto-attack's clock. Each free-casts its action every

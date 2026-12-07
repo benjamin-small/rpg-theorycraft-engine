@@ -477,6 +477,26 @@ pub struct CompiledBuff {
     /// no `tick_objective`, and no effect naming this buff — [`compile`]
     /// rejects the config otherwise.
     pub bank: Option<CompiledBank>,
+    /// The compiled [`crate::simdef::BuffDef::gather`], if this buff
+    /// gathers damage. `Some` implies `max_stacks == 1`, `refresh`, no
+    /// `tick_objective`, no bank and a discrete uptime — [`compile`]
+    /// rejects the config otherwise.
+    pub gather: Option<CompiledGather>,
+}
+
+/// One compiled [`crate::simdef::GatherDef`]: the payout share and the
+/// excluded sources resolved to flags by index.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct CompiledGather {
+    /// The share of the sum paid out; finite and `>= 0`.
+    pub fraction: f64,
+    /// Per [`SimPlan::actions`] index: `true` when that action's damage is
+    /// not gathered.
+    pub exclude_actions: Vec<bool>,
+    /// Per [`SimPlan::buffs`] index: `true` when that buff's ticks and
+    /// payout are not gathered.
+    pub exclude_buffs: Vec<bool>,
 }
 
 /// One compiled [`crate::simdef::BankDef`]: the deposit objective
@@ -1226,6 +1246,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 &bank.extra,
             )?;
         }
+        if let Some(g) = &b.gather {
+            crate::config_keys::reject_unknown(
+                &format!("buff `{name}` gather"),
+                crate::simdef::GatherDef::KNOWN_KEYS,
+                &g.extra,
+            )?;
+        }
     }
     for (name, p) in &simdef.procs {
         crate::config_keys::reject_unknown(
@@ -1583,6 +1610,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
     // resolution): a NaN here would fold into every capture and come back
     // `Ok(NaN)` — the 0.3.0 release review's standing repro.
     for (name, buff) in &simdef.buffs {
+        if let Some(g) = &buff.gather {
+            validate_gather(name, buff, g, simdef)?;
+        }
         if let Some(bank) = &buff.bank {
             validate_bank(name, buff, bank, &objective_names, simdef)?;
             if plan.branched_stage_count() > 1 {
@@ -2212,6 +2242,15 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 period: k.period,
                 impact_scale,
             }),
+            gather: b.gather.as_ref().map(|g| CompiledGather {
+                fraction: g.fraction,
+                exclude_actions: simdef
+                    .actions
+                    .keys()
+                    .map(|a| g.exclude.contains(a))
+                    .collect(),
+                exclude_buffs: simdef.buffs.keys().map(|x| g.exclude.contains(x)).collect(),
+            }),
         });
     }
 
@@ -2606,6 +2645,55 @@ fn validate_bank(
     Ok(())
 }
 
+/// The [`crate::simdef::GatherDef`] constraints (see there), failing
+/// closed naming the buff.
+fn validate_gather(
+    name: &str,
+    buff: &crate::simdef::BuffDef,
+    g: &crate::simdef::GatherDef,
+    simdef: &SimDef,
+) -> Result<(), PlanError> {
+    let fail = |why: String| {
+        Err(PlanError {
+            what: format!("buff `{name}` gather: {why}"),
+        })
+    };
+    if !(g.fraction.is_finite() && g.fraction >= 0.0) {
+        return fail(format!(
+            "fraction must be finite and >= 0, got {}",
+            g.fraction
+        ));
+    }
+    if buff.max_stacks != 1 || buff.on_reapply != ReapplyPolicy::Refresh {
+        return fail(format!(
+            "a gather is one window with one sum, so it needs max_stacks 1 and \
+             on_reapply `refresh` (got {} and {:?})",
+            buff.max_stacks, buff.on_reapply
+        ));
+    }
+    if buff.tick_objective.is_some() || buff.bank.is_some() {
+        return fail(
+            "a gather pays out its own lump, so it cannot also have a tick_objective or a bank"
+                .to_string(),
+        );
+    }
+    if buff.ev_uptime == EvUptime::Expected {
+        return fail(
+            "a gather needs a discrete window, so it cannot be `ev_uptime: expected`".to_string(),
+        );
+    }
+    if let Some(x) = g
+        .exclude
+        .iter()
+        .find(|x| !simdef.actions.contains_key(*x) && !simdef.buffs.contains_key(*x))
+    {
+        return fail(format!(
+            "exclude names `{x}`, which is neither an action nor a buff"
+        ));
+    }
+    Ok(())
+}
+
 /// An effect's config key, for error messages.
 fn effect_key(e: &EffectDef) -> &'static str {
     match e {
@@ -2758,6 +2846,7 @@ mod tests {
                 conditions: vuln_conditions,
                 tick_objective: None,
                 bank: None,
+                gather: None,
             },
         );
         buffs.insert(
@@ -2777,6 +2866,7 @@ mod tests {
                 conditions: BTreeMap::new(),
                 tick_objective: None,
                 bank: None,
+                gather: None,
             },
         );
         buffs.insert(
@@ -2785,6 +2875,7 @@ mod tests {
                 extra: Default::default(),
                 ev_uptime: Default::default(),
                 bank: None,
+                gather: None,
                 duration: NumOrExpr::Num(6.0),
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,

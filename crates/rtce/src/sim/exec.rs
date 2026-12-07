@@ -1325,6 +1325,19 @@ struct BuffRt {
     bank_next: u64,
     /// Index of the window's last tick (the window closes on it).
     bank_last: u64,
+    /// A gather buff's sum of the damage credited since it went up
+    /// ([`crate::simdef::GatherDef`]); `0.0` for every other buff. Zeroed
+    /// by the payout, so a new window starts from an empty sum.
+    gathered: f64,
+}
+
+/// Where a damage credit came from, for [`Sim::gather_credit`].
+#[derive(Clone, Copy)]
+enum Source {
+    /// An action's landing (rotation, free, delayed or swing cast).
+    Action(usize),
+    /// A buff's ticks, bank ticks or gather payout.
+    Buff(usize),
 }
 
 /// One expected buff's per-cast-event accumulator in the EV roll block
@@ -1690,6 +1703,9 @@ struct Sim<'a, 'sink> {
     ev_expected: Vec<bool>,
     /// The indices with `ev_expected` set, in index order (empty in MC).
     expected_list: Vec<usize>,
+    /// The indices of the buffs with a [`crate::simdef::BuffDef::gather`],
+    /// in index order (empty for most configs).
+    gather_list: Vec<usize>,
     /// Per-buff scratch for the EV roll block — see [`ExpectedRoll`].
     expected_rolls: Vec<ExpectedRoll>,
     /// Per buff: `Some` exactly for the buffs some `react.<buff>` reads
@@ -1840,6 +1856,7 @@ impl<'a> Sim<'a, '_> {
                     bank_anchor: 0.0,
                     bank_next: 0,
                     bank_last: 0,
+                    gathered: 0.0,
                 })
                 .collect(),
             active_buff_set: Vec::new(),
@@ -1872,6 +1889,9 @@ impl<'a> Sim<'a, '_> {
             total_damage: 0.0,
             ev_expected,
             expected_list,
+            gather_list: (0..n_buffs)
+                .filter(|&bi| sim_plan.buffs[bi].gather.is_some())
+                .collect(),
             expected_rolls: vec![ExpectedRoll::IDLE; n_buffs],
             reacts,
             #[cfg(test)]
@@ -2282,6 +2302,7 @@ impl<'a> Sim<'a, '_> {
                 b.damage += dmg;
                 self.total_damage += dmg;
                 self.phase_damage[self.current_phase] += dmg;
+                self.gather_credit(Source::Buff(bi), dmg);
                 if self.trace.is_some() && dmg != 0.0 {
                     self.emit(SimEventKind::BuffDamage {
                         buff: &self.sim_plan.buffs[bi].name,
@@ -2945,6 +2966,7 @@ impl<'a> Sim<'a, '_> {
         b.bank_next += 1;
         self.total_damage += paid;
         self.phase_damage[self.current_phase] += paid;
+        self.gather_credit(Source::Buff(bi), paid);
         if self.trace.is_some() && paid != 0.0 {
             self.emit(SimEventKind::BuffDamage {
                 buff: &self.sim_plan.buffs[bi].name,
@@ -3253,6 +3275,7 @@ impl<'a> Sim<'a, '_> {
         self.buffs[bi].active_seconds += now - self.buffs[bi].activated_at;
         self.buffs[bi].generation += 1;
         self.active_buff_set.retain(|&x| x != bi);
+        self.gather_payout(bi);
         self.trace_buff(bi, BuffChange::Removed, None, self.traced_cast_id());
         self.refresh_after_change()
     }
@@ -3365,6 +3388,7 @@ impl<'a> Sim<'a, '_> {
             if self.buffs[bi].instances.is_empty() {
                 self.buffs[bi].active_seconds += now - self.buffs[bi].activated_at;
                 self.active_buff_set.retain(|&x| x != bi);
+                self.gather_payout(bi);
             }
         }
         let next = self.earliest_expiry(bi).map(|(_, next)| next);
@@ -3382,6 +3406,52 @@ impl<'a> Sim<'a, '_> {
             )?;
         }
         Ok(())
+    }
+
+    /// Add a damage credit to every gather buff that is up and does not
+    /// exclude its source ([`crate::simdef::GatherDef`]). A no-op without
+    /// gather buffs.
+    fn gather_credit(&mut self, source: Source, dmg: f64) {
+        for k in 0..self.gather_list.len() {
+            let gi = self.gather_list[k];
+            if self.buffs[gi].instances.is_empty() {
+                continue;
+            }
+            let g = self.sim_plan.buffs[gi]
+                .gather
+                .as_ref()
+                .expect("gather_list holds gather buffs");
+            let excluded = match source {
+                Source::Action(ai) => g.exclude_actions[ai],
+                Source::Buff(bi) => g.exclude_buffs[bi],
+            };
+            if !excluded {
+                self.buffs[gi].gathered += dmg;
+            }
+        }
+    }
+
+    /// A gather buff just ended (its instances are gone): credit
+    /// `fraction × gathered` to it and the totals, as one payout. A
+    /// no-op for any other buff.
+    fn gather_payout(&mut self, bi: usize) {
+        let Some(g) = self.sim_plan.buffs[bi].gather.as_ref() else {
+            return;
+        };
+        let since = self.buffs[bi].activated_at;
+        let paid = g.fraction * self.buffs[bi].gathered;
+        self.buffs[bi].gathered = 0.0;
+        self.buffs[bi].damage += paid;
+        self.total_damage += paid;
+        self.phase_damage[self.current_phase] += paid;
+        if self.trace.is_some() && paid != 0.0 {
+            self.emit(SimEventKind::BuffDamage {
+                buff: &self.sim_plan.buffs[bi].name,
+                since,
+                damage: paid,
+            });
+        }
+        self.gather_credit(Source::Buff(bi), paid);
     }
 
     fn trace_buff(
@@ -4727,6 +4797,7 @@ impl<'a> Sim<'a, '_> {
                 self.total_damage += dmg;
                 self.phase_damage[self.current_phase] += dmg;
                 self.actions[action].damage += dmg;
+                self.gather_credit(Source::Action(action), dmg);
                 damage = Some(dmg);
                 if self.rng.is_some() {
                     if travels {
@@ -6027,6 +6098,7 @@ impl<'a> Sim<'a, '_> {
                 self.total_damage += dmg;
                 self.phase_damage[self.current_phase] += dmg;
                 self.actions[action].damage += dmg;
+                self.gather_credit(Source::Action(action), dmg);
                 damage = Some(dmg);
             }
         }
@@ -6645,6 +6717,7 @@ mod tests {
                 conditions: BTreeMap::new(),
                 tick_objective: None,
                 bank: None,
+                gather: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -6758,6 +6831,7 @@ mod tests {
                 conditions: BTreeMap::new(),
                 tick_objective: None,
                 bank: None,
+                gather: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -7244,6 +7318,7 @@ mod tests {
                 conditions: BTreeMap::new(),
                 tick_objective: None,
                 bank: None,
+                gather: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -7602,6 +7677,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -7706,6 +7782,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                 },
             );
             let mut actions = BTreeMap::new();
@@ -7952,6 +8029,7 @@ mod tests {
                     conditions,
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -8160,6 +8238,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                 },
             );
             (
@@ -8762,6 +8841,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -8877,6 +8957,7 @@ mod tests {
                         conditions: BTreeMap::new(),
                         tick_objective: None,
                         bank: None,
+                        gather: None,
                     },
                 );
                 let mut procs = BTreeMap::new();
@@ -9338,6 +9419,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -9485,6 +9567,7 @@ mod tests {
                     conditions: empowered,
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                 },
             );
             buffs.insert(
@@ -9499,6 +9582,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -10156,6 +10240,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -10273,6 +10358,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -11203,6 +11289,7 @@ mod tests {
                     extra: Default::default(),
                     ev_uptime: Default::default(),
                     bank: None,
+                    gather: None,
                     duration: NumOrExpr::Num(duration),
                     max_stacks,
                     on_reapply,
@@ -12141,6 +12228,7 @@ mod tests {
                 conditions: [("marked".to_string(), 1.0)].into_iter().collect(),
                 tick_objective: None,
                 bank: None,
+                gather: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -12269,6 +12357,7 @@ mod tests {
                 conditions: BTreeMap::new(),
                 tick_objective: None,
                 bank: None,
+                gather: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -12290,6 +12379,7 @@ mod tests {
                 conditions: BTreeMap::new(),
                 tick_objective: None,
                 bank: None,
+                gather: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -12302,6 +12392,7 @@ mod tests {
                 extra: Default::default(),
                 ev_uptime: Default::default(),
                 bank: None,
+                gather: None,
                 duration: NumOrExpr::Num(duration),
                 contributions: Vec::new(),
                 conditions: BTreeMap::new(),
@@ -12542,6 +12633,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                     max_stacks: 0,
                     on_reapply: ReapplyPolicy::AddIndependent,
                 },
@@ -12556,6 +12648,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -13143,6 +13236,7 @@ mod tests {
                 conditions: [("marked".to_string(), v)].into_iter().collect(),
                 tick_objective: None,
                 bank: None,
+                gather: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             };
@@ -13224,6 +13318,7 @@ mod tests {
                     conditions: [("marked".to_string(), 5.0)].into_iter().collect(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -13950,6 +14045,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -14135,6 +14231,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -14175,6 +14272,7 @@ mod tests {
                     conditions: BTreeMap::new(),
                     tick_objective: None,
                     bank: None,
+                    gather: None,
                     max_stacks: 0,
                     on_reapply: ReapplyPolicy::AddIndependent,
                 },
@@ -16879,6 +16977,7 @@ mod tests {
                     extra: Default::default(),
                     ev_uptime: Default::default(),
                     bank: None,
+                    gather: None,
                     duration: NumOrExpr::Num(4.0),
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,

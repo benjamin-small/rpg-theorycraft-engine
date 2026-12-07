@@ -40,6 +40,8 @@ A timeline simulation adds two documents:
    travel), and end buffs (`remove_buff`, or one stack with
    `remove_stack`), such as a spender that consumes its proc, or
    lengthen a live one without reapplying it (`extend_buff`).
+   A buff's `gather` sums the damage dealt while it is up and deals a
+   `fraction` of it as one payout when it ends (a delayed sentence).
    `travel` on an action (seconds) makes its hit procs roll at its
    impact rather than its landing, as a projectile's would (Monte Carlo
    only). `swings` add melee auto-attack timers: each free-casts its
