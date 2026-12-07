@@ -3749,6 +3749,68 @@ pub struct Rule {
     ///   the GCD).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub while_casting: bool,
+    /// Whether a cast this rule starts CHAINS: at its last non-last
+    /// segment boundary (one segment left) the rule casts its action
+    /// again at once, and the new cast carries the cut cast's unlanded
+    /// segments — SimulationCraft's `chain=1` on a channel, whose
+    /// remaining ticks roll into the recast.
+    ///
+    /// - **Default:** `false`: a cast runs to its last landing.
+    /// - **Instant:** the boundary, after that landing's whole
+    ///   transaction, as for [`Rule::interrupt`]: on the plain effective
+    ///   build and phase, never at the horizon instant, drawing no RNG
+    ///   (EV and MC apply the same rule).
+    /// - **The scan:** a decision at this instant — the rotation's rules
+    ///   in rank order down to the lowest rule of this rule's chain set
+    ///   (itself, or with [`Rule::chain_group`] every rule of the group),
+    ///   each through the normal gates
+    ///   (`when`, then cooldown ready, then affordable now, under the GCD
+    ///   lock). The chain happens only when the first eligible rule casts
+    ///   an action of the chain set — the action list would pick the
+    ///   channel again, by ACTION: a rule outside the set casting the
+    ///   same action counts. That action begins at this instant, owned
+    ///   by the set's rule naming it (whose chain points then apply),
+    ///   pays its cost and arms its cooldown as any cast does, and
+    ///   counts as a cast at its first landing. Any other first eligible
+    ///   action, or none, means no chain: the cast continues, and the
+    ///   rotation decides at its end. A chain is not a cancel:
+    ///   `cancelled` does not rise.
+    /// - **Carried segments:** the new cast lands its own segments, then
+    ///   one more per unlanded segment of the cut cast, each a copy of
+    ///   its OWN last segment (duration, damage, effects and measure,
+    ///   evaluated as that segment's are). `segments_remain` counts them,
+    ///   so a chained cast may chain again at its own last boundary, and
+    ///   its action-level `gain` and `effects` run at its true last
+    ///   landing. The cut cast's action-level `gain` and `effects` never
+    ///   run (it did not complete).
+    /// - **Interactions:** the action needs at least 2 segments, and
+    ///   `chain` together with `interrupt` or `interrupt_if` is not
+    ///   supported (each a positioned compile error).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chain: bool,
+    /// An extra chain point — SimulationCraft's `early_chain_if`: the
+    /// cast also chains at any EARLIER non-last boundary where this is
+    /// truthy, carrying every unlanded segment.
+    ///
+    /// - **Default:** absent: only the last boundary chains.
+    /// - **Instant:** each non-last boundary before the last, as for
+    ///   [`Rule::chain`]; reads `segments_done` / `segments_remain` as of
+    ///   that boundary. The last boundary chains without reading it.
+    /// - **Interactions:** needs `chain: true` (a compile error
+    ///   otherwise). The chosen rule still passes its own gates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_if: Option<String>,
+    /// The chain set's name: a chaining cast of this rule scans every
+    /// rule with the same `chain_group`, in rank order, instead of
+    /// itself alone — for variants of one channel (a faster version
+    /// under a buff) that chain into each other.
+    ///
+    /// - **Default:** absent: the rule chains only into itself.
+    /// - **Instant:** compile time (structure only).
+    /// - **Interactions:** needs `chain: true` (a compile error
+    ///   otherwise). The chain points are the cut cast's own rule's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_group: Option<String>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this rule's position
@@ -3768,6 +3830,9 @@ impl Rule {
         "interrupt_if",
         "interrupt_immediate",
         "while_casting",
+        "chain",
+        "chain_if",
+        "chain_group",
     ];
 }
 

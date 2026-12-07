@@ -717,6 +717,16 @@ pub struct CompiledRule {
     /// [`crate::simdef::Rule::while_casting`]: the rule may begin its
     /// (instant, off-GCD) action while another cast is in flight.
     pub while_casting: bool,
+    /// [`crate::simdef::Rule::chain`]: a cast this rule starts chains at
+    /// its last non-last boundary.
+    pub chain: bool,
+    /// Compiled [`crate::simdef::Rule::chain_if`]: the earlier chain
+    /// points, if any.
+    pub chain_if: Option<SimProgram>,
+    /// The chain set, in rank order: indices into `SimPlan::rules` of
+    /// the rules a chaining cast of this rule scans (itself alone, or
+    /// its [`crate::simdef::Rule::chain_group`]). Empty unless `chain`.
+    pub chain_set: Vec<usize>,
 }
 
 /// A `SimDef` + `Rotation` compiled once against a [`Plan`]: every
@@ -1493,6 +1503,33 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     ),
                 });
             }
+        }
+    }
+
+    // Channel chains: `chain_if` / `chain_group` need `chain`; a
+    // chaining rule needs a non-last boundary (>= 2 segments) and may not
+    // also interrupt. Fail closed, naming the rule's position and action.
+    for (i, rule) in rotation.rules.iter().enumerate() {
+        let why = if rule.chain_if.is_some() && !rule.chain {
+            Some("`chain_if` needs `chain: true`".to_string())
+        } else if rule.chain_group.is_some() && !rule.chain {
+            Some("`chain_group` needs `chain: true`".to_string())
+        } else if rule.chain && (rule.interrupt.is_some() || rule.interrupt_if.is_some()) {
+            Some("`chain` and `interrupt` together are not supported".to_string())
+        } else if rule.chain && simdef.actions[&rule.action].segments.len() < 2 {
+            Some(format!(
+                "`chain` needs an action with at least 2 segments (a non-last boundary \
+                 to chain at), but `{}` has {}",
+                rule.action,
+                simdef.actions[&rule.action].segments.len()
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(PlanError {
+                what: format!("rotation rule {i} (action `{}`): {why}", rule.action),
+            });
         }
     }
 
@@ -2509,6 +2546,26 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             )?),
             None => None,
         };
+        let chain_if = match &rule.chain_if {
+            Some(w) => Some(compile_sim(
+                w,
+                &syms,
+                || format!("rotation rule (action `{}`) chain_if", rule.action),
+                ObjectiveReads::Legal,
+            )?),
+            None => None,
+        };
+        let chain_set = match (&rule.chain_group, rule.chain) {
+            (_, false) => Vec::new(),
+            (None, true) => vec![rules.len()],
+            (Some(g), true) => rotation
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.chain_group.as_ref() == Some(g))
+                .map(|(j, _)| j)
+                .collect(),
+        };
         syms.react_legal.set(false);
         rules.push(CompiledRule {
             action: action_index(&rule.action),
@@ -2517,6 +2574,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             interrupt_if,
             interrupt_immediate: rule.interrupt_immediate,
             while_casting: rule.while_casting,
+            chain: rule.chain,
+            chain_if,
+            chain_set,
         });
     }
 
@@ -3037,6 +3097,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "frost_nova".into(),
                     when: Some("and(cooldown.frost_nova == 0, buff.vuln_window == 0)".into()),
@@ -3046,6 +3109,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "fireball".into(),
                     when: Some("mana >= 40".into()),
@@ -3121,6 +3187,9 @@ mod tests {
             interrupt_if: None,
             interrupt_immediate: false,
             while_casting: false,
+            chain: false,
+            chain_if: None,
+            chain_group: None,
             extra: Default::default(),
             action: "mystery_action".into(),
             when: None,
@@ -3919,6 +3988,9 @@ mod tests {
             interrupt_if: None,
             interrupt_immediate: false,
             while_casting: false,
+            chain: false,
+            chain_if: None,
+            chain_group: None,
             extra: Default::default(),
             action: "basic_bolt".into(),
             when: None,
@@ -4502,6 +4574,9 @@ mod tests {
                 interrupt_if: None,
                 interrupt_immediate: false,
                 while_casting: false,
+                chain: false,
+                chain_if: None,
+                chain_group: None,
                 extra: Default::default(),
                 action: "fireball".into(),
                 when: Some(when.into()),

@@ -62,6 +62,26 @@ until then, per semver's "anything goes" pre-1.0 clause).
   6.5 vs a running clock's 5, 7; Frenzy 1, 2, 3, 4, 5; Expected mode
   450). `CompiledSwing` gains `buff`. Configs without it are
   byte-identical.
+- Channel chains on rotation rules: `chain` (SimulationCraft's
+  `chain=1`), `chain_if` (`early_chain_if`) and `chain_group` (default
+  off). At a chaining cast's last non-last boundary — or any earlier one
+  where `chain_if` holds — the rotation is scanned as a decision would,
+  down to the chain set (the rule, or its group); when the first
+  eligible rule casts an action of the set (by action: another line
+  casting the same channel counts) it begins at once under the set's
+  rule naming it (any other action means no chain), and its cast lands
+  its own segments, then one
+  copy of its LAST segment per unlanded segment of the cut cast (the
+  channel's remaining ticks roll into the recast). Not a cancel
+  (`cancelled` does not rise); traced as `cast_chained`. Never at the
+  horizon; draws no RNG. `chain_if` / `chain_group` without `chain`, a
+  chaining action with fewer than 2 segments, and `chain` with
+  `interrupt` fail closed at compile. Pinned by the `segments` chain
+  tests (drip `[0.25 → 100, 1.0 → 100, 1.0 → 300]`, weight 5: chained
+  900 vs 1100; gated 1050 with the carried copy; early 800; group 450 vs 650;
+  a ready higher rule blocks it, 1100 vs 950; a higher line casting the
+  same action does not, 900 vs 1100).
+  Configs that compiled before are unchanged.
 - `BuffDef::periodic` (`"periodic": { "action": "agony_tick", "period":
   "1.6 / (1 + haste / 100)", "partial": true }`, default absent):
   discrete ticks while a buff is up — a WoW DoT whose every tick is a
