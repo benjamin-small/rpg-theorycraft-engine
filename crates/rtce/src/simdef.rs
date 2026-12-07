@@ -2484,6 +2484,16 @@ pub struct BuffDef {
     /// `None`: an ordinary buff. See [`GatherDef`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gather: Option<GatherDef>,
+    /// Discrete periodic TICKS while this buff is up, if any — a WoW DoT
+    /// whose every tick is a hit (it crits, procs, and makes resources),
+    /// or a guardian whose every attack is a tick. Default `None`: no
+    /// ticks, exactly as before this field existed.
+    ///
+    /// Each tick free-casts [`PeriodicDef::action`]; see [`PeriodicDef`]
+    /// for the clock, the evaluation instants, the partial last tick and
+    /// the constraints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periodic: Option<PeriodicDef>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this buff (the
@@ -2507,6 +2517,7 @@ impl BuffDef {
         "gather",
         "ev_uptime",
         "bank",
+        "periodic",
     ];
 }
 
@@ -2534,9 +2545,100 @@ impl Default for BuffDef {
             ev_uptime: EvUptime::default(),
             bank: None,
             gather: None,
+            periodic: None,
             extra: BTreeMap::new(),
         }
     }
+}
+
+/// Discrete periodic ticks on a buff ([`BuffDef::periodic`]): while the
+/// buff is up, every `period` seconds it free-casts `action`, exactly as
+/// a proc's `cast_action` does (the action's `gain`, damage and own
+/// `effects`; no cost, cooldown, GCD or rotation slot), and with
+/// [`ActionDef::free_cast_procs`] the tick's damage rolls its own crit and
+/// the action's hit procs — WoW's DoT ticks, which crit, proc and make
+/// Soul Shards one by one. The rotation decides after each tick.
+///
+/// ```json
+/// "agony": { "duration": 18, "on_reapply": "refresh",
+///            "periodic": { "action": "agony_tick",
+///                          "period": "1.6 / (1 + haste)", "partial": true } }
+/// ```
+///
+/// # Default
+///
+/// None: `action` and `period` are required; `partial` defaults to
+/// `false`.
+///
+/// # The clock and evaluation instants
+///
+/// - The clock STARTS when the buff goes up (no live instance → one): the
+///   first tick is one `period` later, `period` evaluated at that
+///   instant, after the application (so it sees the buff up).
+/// - At each tick the action is free-cast first; then, if the buff is
+///   still up, `period` is evaluated again against the world the tick
+///   left and the next tick is scheduled that far ahead. A tick in flight
+///   is never rescaled: a haste change moves the tick AFTER the pending
+///   one (a swing timer, by contrast, rescales its pending swing).
+/// - A REAPPLICATION of a live buff (any [`ReapplyPolicy`], a refresh, a
+///   new stack) leaves the clock alone: only the window moves.
+/// - The clock STOPS when the window closes (its last instance expires or
+///   is removed); a pending tick then does nothing. The next application
+///   starts a fresh clock.
+/// - `period` is an expression over stats, conditions and sim state, like
+///   a swing's; it must evaluate finite and `> 0` (a run error naming the
+///   buff and the instant otherwise).
+///
+/// # The partial last tick
+///
+/// With `partial: true`, when the window closes by EXPIRY the buff ticks
+/// once more at that instant, before it falls off (its own tick still
+/// sees it up), with the damage scaled by the share of a period elapsed
+/// since the last tick (or since the clock started): `(now − last) /
+/// period`, the period being the one the pending tick was scheduled
+/// with. A share of `0` (the expiry coincides with a tick that already
+/// landed) casts nothing. The share scales the free cast's damage, its
+/// bank deposits and the hits the trace reports; its `gain`, effects and
+/// procs are the tick's own, unscaled. A REMOVAL
+/// ([`EffectDef::RemoveBuff`], [`EffectDef::RemoveStack`] of the last
+/// instance) never ticks: only an expiry does. A tick landing exactly at
+/// the expiry instant comes first when its event was scheduled first
+/// (and the share is then `0`), else the partial tick takes a full share
+/// and the stale tick does nothing — either way one full tick.
+///
+/// # Interactions
+///
+/// - `action` must exist and be unsegmented (a compile error otherwise);
+///   the rotation may cast it too. Its `casts.<action>` counts ticks.
+/// - Not on a [`BuffDef::bank`] buff, nor on an `ev_uptime: expected`
+///   one (both compile errors): neither has instance windows to tick
+///   through.
+/// - In EV ([`crate::sim::Mode::Expected`]) ticks run on the one
+///   deterministic timeline as unsampled free casts; an action with
+///   `free_cast_procs` fails closed there, as any free cast of it does.
+/// - If a partial tick's own effects re-apply the buff, the window does
+///   not close and the clock keeps its pending tick.
+/// - Trace: each tick is a free cast whose `triggered_by` is the buff's
+///   name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeriodicDef {
+    /// The action free-cast at each tick.
+    pub action: String,
+    /// Seconds from one tick to the next (see the type docs).
+    pub period: NumOrExpr,
+    /// Whether an expiry pays a partial last tick (see the type docs).
+    #[serde(default)]
+    pub partial: bool,
+    /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
+    /// section: `_`-prefixed annotations survive round-trips; anything
+    /// else fails closed at `sim::compile`, naming this buff.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl PeriodicDef {
+    /// The declared field names, for `sim::compile`'s unknown-key walk.
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["action", "period", "partial"];
 }
 
 /// A rolling damage bank on a buff ([`BuffDef::bank`]): hits deposit

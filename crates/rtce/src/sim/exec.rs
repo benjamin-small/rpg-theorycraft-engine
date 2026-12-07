@@ -877,6 +877,11 @@ enum Event {
     /// still at `generation` (a rescale since bumps it and pushes the
     /// rescaled landing). A stale one does nothing.
     Swing { swing: usize, generation: u64 },
+    /// Buff `buff`'s periodic tick ([`crate::simdef::BuffDef::periodic`])
+    /// lands now: its action is free-cast and the next tick scheduled —
+    /// IF the buff's tick clock is still at `generation` (its window
+    /// closing bumps it). A stale one does nothing.
+    PeriodicTick { buff: usize, generation: u64 },
 }
 
 /// The ordering CLASS of `event` under `order` — the middle key of
@@ -929,7 +934,9 @@ fn class_rank(event: &Event, order: EventOrder) -> u8 {
             // A reaction's end is a wake: the rest class.
             | Event::ReactWake { .. }
             // A swing is a free cast, like a delayed one: the rest class.
-            | Event::Swing { .. } => 1,
+            | Event::Swing { .. }
+            // So is a periodic tick (a DoT's tick, like a bank's).
+            | Event::PeriodicTick { .. } => 1,
         },
     }
 }
@@ -1315,6 +1322,14 @@ struct BuffRt {
     /// any — so a roll that does not move the log's earliest entry
     /// pushes nothing.
     age_scheduled: Option<(f64, u64)>,
+    /// [`crate::simdef::BuffDef::periodic`] only (zero and unread
+    /// otherwise): the tick clock's generation, bumped when the window
+    /// closes, staling the pending [`Event::PeriodicTick`].
+    periodic_generation: u64,
+    /// The last tick's instant (or the clock's start).
+    periodic_last: f64,
+    /// The period the pending tick was scheduled with.
+    periodic_period: f64,
     /// [`crate::simdef::BuffDef::bank`] only (zero and unread otherwise):
     /// the damage banked and not yet paid out.
     bank: f64,
@@ -1581,6 +1596,7 @@ struct SwingRt {
 enum FreeBy {
     Proc(usize),
     Swing(usize),
+    Periodic(usize),
 }
 
 struct Sim<'a, 'sink> {
@@ -1857,6 +1873,9 @@ impl<'a> Sim<'a, '_> {
                     p_since: 0.0,
                     age_generation: 0,
                     age_scheduled: None,
+                    periodic_generation: 0,
+                    periodic_last: 0.0,
+                    periodic_period: 0.0,
                     bank: 0.0,
                     bank_anchor: 0.0,
                     bank_next: 0,
@@ -2008,6 +2027,7 @@ impl<'a> Sim<'a, '_> {
                 triggered_by: by.map(|b| match b {
                     FreeBy::Proc(pi) => self.sim_plan.procs[pi].name.as_str(),
                     FreeBy::Swing(si) => self.sim_plan.swings[si].name.as_str(),
+                    FreeBy::Periodic(bi) => self.sim_plan.buffs[bi].name.as_str(),
                 }),
                 cooldown_ready_at,
                 gcd_ready_at,
@@ -2887,6 +2907,11 @@ impl<'a> Sim<'a, '_> {
             // than a half-applied window.
             self.refresh_after_change()?;
         }
+        // A periodic buff's tick clock starts with its window (0 → 1),
+        // its period read against the world that now has it up.
+        if before == 0 && self.sim_plan.buffs[bi].periodic.is_some() {
+            self.schedule_periodic_tick(bi)?;
+        }
         if self.sim_plan.buffs[bi].bank.is_some() {
             return Ok(());
         }
@@ -3284,6 +3309,7 @@ impl<'a> Sim<'a, '_> {
         self.buffs[bi].instances.clear();
         self.buffs[bi].active_seconds += now - self.buffs[bi].activated_at;
         self.buffs[bi].generation += 1;
+        self.buffs[bi].periodic_generation += 1;
         self.active_buff_set.retain(|&x| x != bi);
         self.gather_payout(bi);
         self.trace_buff(bi, BuffChange::Removed, None, self.traced_cast_id());
@@ -3383,11 +3409,27 @@ impl<'a> Sim<'a, '_> {
             return Ok(()); // stale — the instance set changed since.
         }
         let now = self.time;
-        let expiring = self.buffs[bi]
+        let mut expiring = self.buffs[bi]
             .instances
             .iter()
             .filter(|i| i.expire_at <= now)
             .count();
+        // The window is closing: a periodic buff pays its partial last
+        // tick first, while it is still up. Should that tick re-apply the
+        // buff (a new generation, its own expiry scheduled), this sweep
+        // is stale; otherwise recount what expires.
+        if expiring == self.buffs[bi].instances.len() && self.sim_plan.buffs[bi].periodic.is_some()
+        {
+            self.periodic_partial_tick(bi)?;
+            if self.buffs[bi].instances.is_empty() || self.buffs[bi].generation != generation {
+                return Ok(());
+            }
+            expiring = self.buffs[bi]
+                .instances
+                .iter()
+                .filter(|i| i.expire_at <= now)
+                .count();
+        }
         if expiring > 0 {
             self.flush_before_change();
             self.flush_stacks(bi);
@@ -3397,6 +3439,7 @@ impl<'a> Sim<'a, '_> {
             self.buffs[bi].instances.retain(|i| i.expire_at > now);
             if self.buffs[bi].instances.is_empty() {
                 self.buffs[bi].active_seconds += now - self.buffs[bi].activated_at;
+                self.buffs[bi].periodic_generation += 1;
                 self.active_buff_set.retain(|&x| x != bi);
                 self.gather_payout(bi);
             }
@@ -6054,6 +6097,13 @@ impl<'a> Sim<'a, '_> {
     /// hit procs roll against that outcome. Those procs never cast
     /// (`sim::compile` refuses it), so the reentrancy guard still holds.
     fn free_cast(&mut self, action: usize, by: FreeBy) -> Result<(), PlanError> {
+        self.free_cast_scaled(action, by, 1.0)
+    }
+
+    /// [`Sim::free_cast`], its damage (and so its bank deposits and the
+    /// hits it reports) scaled by `scale`: a periodic buff's partial last
+    /// tick ([`crate::simdef::PeriodicDef`]). `1.0` is the plain free cast.
+    fn free_cast_scaled(&mut self, action: usize, by: FreeBy, scale: f64) -> Result<(), PlanError> {
         let now = self.time;
         let parent_cast_id = self.traced_cast_id();
         self.trace_cast_start(action, None, None, Some(by));
@@ -6081,6 +6131,7 @@ impl<'a> Sim<'a, '_> {
         let mut rolled: Option<(bool, f64)> = None;
         if let Some(s) = &snap {
             if let Some(d) = &s.damage {
+                let hits = d.hits * scale;
                 let dmg = if sampled {
                     if self.per_hit_sample_count(action, d)?.is_some() {
                         return Err(PlanError {
@@ -6092,16 +6143,16 @@ impl<'a> Sim<'a, '_> {
                         });
                     }
                     let (dmg, c, mask) =
-                        self.eval_action_damage_sampled(&s.build, &s.phase, d.hits)?;
+                        self.eval_action_damage_sampled(&s.build, &s.phase, hits)?;
                     let mut mask_hits = [0.0f64; 1 << crate::plan::MAX_EVENTS];
-                    mask_hits[mask as usize] += d.hits;
-                    self.bank_deposits(action, &s.build, &s.phase, Some(&mask_hits), d.hits, None)?;
+                    mask_hits[mask as usize] += hits;
+                    self.bank_deposits(action, &s.build, &s.phase, Some(&mask_hits), hits, None)?;
                     rolled = Some((c, d.hits));
                     dmg
                 } else {
-                    let dmg = self.eval_action_damage(&s.build, &s.phase, d.hits)?;
+                    let dmg = self.eval_action_damage(&s.build, &s.phase, hits)?;
                     if self.rng.is_some() {
-                        self.bank_deposits(action, &s.build, &s.phase, None, d.hits, None)?;
+                        self.bank_deposits(action, &s.build, &s.phase, None, hits, None)?;
                     }
                     dmg
                 };
@@ -6121,7 +6172,7 @@ impl<'a> Sim<'a, '_> {
                 hits: snap
                     .as_ref()
                     .and_then(|s| s.damage.as_ref())
-                    .map(|d| d.hits),
+                    .map(|d| d.hits * scale),
                 crit: rolled.map(|(critical, _)| SimCrit::Shared { critical }),
             });
         }
@@ -6238,6 +6289,88 @@ impl<'a> Sim<'a, '_> {
             }
         }
         Ok(())
+    }
+
+    /// The tick period of periodic buff `bi`, evaluated now; finite and
+    /// `> 0`, else a run error naming the buff and the instant.
+    fn periodic_period(&mut self, bi: usize) -> Result<f64, PlanError> {
+        let now = self.time;
+        let sim_plan = self.sim_plan;
+        let pd = sim_plan.buffs[bi]
+            .periodic
+            .as_ref()
+            .expect("only a periodic buff has a tick period");
+        self.refresh_time_varying_slots();
+        self.fill_for_action_values(pd.action, [&pd.period], "at a periodic tick")?;
+        let p = pd.period.eval(&self.scratch.slots);
+        if !(p.is_finite() && p > 0.0) {
+            return Err(PlanError {
+                what: format!(
+                    "buff `{}` periodic: period evaluated to {p} at t={now} (must be finite and > 0)",
+                    sim_plan.buffs[bi].name
+                ),
+            });
+        }
+        Ok(p)
+    }
+
+    /// Schedule periodic buff `bi`'s next tick one period (evaluated now)
+    /// from now, on its current clock generation.
+    fn schedule_periodic_tick(&mut self, bi: usize) -> Result<(), PlanError> {
+        let period = self.periodic_period(bi)?;
+        let now = self.time;
+        let b = &mut self.buffs[bi];
+        b.periodic_last = now;
+        b.periodic_period = period;
+        let generation = b.periodic_generation;
+        self.schedule(
+            now + period,
+            Event::PeriodicTick {
+                buff: bi,
+                generation,
+            },
+        )
+    }
+
+    /// Periodic buff `bi`'s tick, if its clock is still at `generation`
+    /// and the buff up: free-cast its action, then (if the window is
+    /// still open) schedule the next tick. Returns whether anything
+    /// happened (a stale tick decides nothing).
+    fn periodic_tick(&mut self, bi: usize, generation: u64) -> Result<bool, PlanError> {
+        if self.buffs[bi].instances.is_empty() || self.buffs[bi].periodic_generation != generation {
+            return Ok(false);
+        }
+        let action = self.sim_plan.buffs[bi]
+            .periodic
+            .as_ref()
+            .expect("only a periodic buff schedules a PeriodicTick")
+            .action;
+        self.free_cast(action, FreeBy::Periodic(bi))?;
+        if !self.buffs[bi].instances.is_empty() && self.buffs[bi].periodic_generation == generation
+        {
+            self.schedule_periodic_tick(bi)?;
+        }
+        Ok(true)
+    }
+
+    /// Periodic buff `bi`'s window is closing by expiry now: pay its
+    /// partial last tick, if it has one and a share of a period has
+    /// elapsed since the last tick. The buff is still up while it ticks.
+    fn periodic_partial_tick(&mut self, bi: usize) -> Result<(), PlanError> {
+        let Some(pd) = self.sim_plan.buffs[bi].periodic.as_ref() else {
+            return Ok(());
+        };
+        if !pd.partial {
+            return Ok(());
+        }
+        let b = &self.buffs[bi];
+        let share = (self.time - b.periodic_last) / b.periodic_period;
+        if share <= 1e-9 {
+            return Ok(());
+        }
+        let share = share.min(1.0);
+        self.buffs[bi].periodic_last = self.time;
+        self.free_cast_scaled(pd.action, FreeBy::Periodic(bi), share)
     }
 
     /// Rescale every pending swing whose period has changed since it was
@@ -6385,6 +6518,9 @@ impl<'a> Sim<'a, '_> {
                 Event::Swing { swing, generation } => {
                     decide = self.swing(swing, generation)?;
                 }
+                Event::PeriodicTick { buff, generation } => {
+                    decide = self.periodic_tick(buff, generation)?;
+                }
                 Event::Impact {
                     action,
                     crit,
@@ -6501,6 +6637,9 @@ impl<'a> Sim<'a, '_> {
             }
             Event::Swing { swing, .. } => {
                 format!("swing `{}`", self.sim_plan.swings[swing].name)
+            }
+            Event::PeriodicTick { buff, .. } => {
+                format!("periodic tick of buff `{}`", self.sim_plan.buffs[buff].name)
             }
         };
         PlanError {
@@ -6783,6 +6922,7 @@ mod tests {
                 tick_objective: None,
                 bank: None,
                 gather: None,
+                periodic: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -6897,6 +7037,7 @@ mod tests {
                 tick_objective: None,
                 bank: None,
                 gather: None,
+                periodic: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -7384,6 +7525,7 @@ mod tests {
                 tick_objective: None,
                 bank: None,
                 gather: None,
+                periodic: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -7743,6 +7885,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -7848,6 +7991,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                 },
             );
             let mut actions = BTreeMap::new();
@@ -8095,6 +8239,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -8304,6 +8449,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                 },
             );
             (
@@ -8907,6 +9053,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -9023,6 +9170,7 @@ mod tests {
                         tick_objective: None,
                         bank: None,
                         gather: None,
+                        periodic: None,
                     },
                 );
                 let mut procs = BTreeMap::new();
@@ -9485,6 +9633,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -9633,6 +9782,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                 },
             );
             buffs.insert(
@@ -9648,6 +9798,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -10306,6 +10457,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -10424,6 +10576,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -11355,6 +11508,7 @@ mod tests {
                     ev_uptime: Default::default(),
                     bank: None,
                     gather: None,
+                    periodic: None,
                     duration: NumOrExpr::Num(duration),
                     max_stacks,
                     on_reapply,
@@ -12294,6 +12448,7 @@ mod tests {
                 tick_objective: None,
                 bank: None,
                 gather: None,
+                periodic: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -12423,6 +12578,7 @@ mod tests {
                 tick_objective: None,
                 bank: None,
                 gather: None,
+                periodic: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -12445,6 +12601,7 @@ mod tests {
                 tick_objective: None,
                 bank: None,
                 gather: None,
+                periodic: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -12458,6 +12615,7 @@ mod tests {
                 ev_uptime: Default::default(),
                 bank: None,
                 gather: None,
+                periodic: None,
                 duration: NumOrExpr::Num(duration),
                 contributions: Vec::new(),
                 conditions: BTreeMap::new(),
@@ -12699,6 +12857,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                     max_stacks: 0,
                     on_reapply: ReapplyPolicy::AddIndependent,
                 },
@@ -12714,6 +12873,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -13302,6 +13462,7 @@ mod tests {
                 tick_objective: None,
                 bank: None,
                 gather: None,
+                periodic: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             };
@@ -13384,6 +13545,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -14111,6 +14273,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -14297,6 +14460,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -14338,6 +14502,7 @@ mod tests {
                     tick_objective: None,
                     bank: None,
                     gather: None,
+                    periodic: None,
                     max_stacks: 0,
                     on_reapply: ReapplyPolicy::AddIndependent,
                 },
@@ -17043,6 +17208,7 @@ mod tests {
                     ev_uptime: Default::default(),
                     bank: None,
                     gather: None,
+                    periodic: None,
                     duration: NumOrExpr::Num(4.0),
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
