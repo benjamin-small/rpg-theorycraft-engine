@@ -727,6 +727,10 @@ pub struct SimPlan {
     /// [`SimPlan::procs`] order), followed by the `since_fire.<proc>`
     /// range; both just before [`SimPlan::objective_base`].
     pub since_base: usize,
+    /// First slot of the `spent.<resource>` range (one slot per resource,
+    /// in [`SimPlan::resources`] order), right after the proc clocks and
+    /// before [`SimPlan::objective_base`].
+    pub spent_base: usize,
     /// Resources, compiled, in name-sorted order — also their bare
     /// identifier's sim-slot order (`sim_base + 2 + i`).
     pub resources: Vec<CompiledResource>,
@@ -822,6 +826,8 @@ struct SimSymbols<'a> {
     /// First slot of the `since_roll.<proc>` range (one per proc), then
     /// the `since_fire.<proc>` range, right before the objective region.
     since_base: usize,
+    /// First slot of the `spent.<resource>` range (one per resource).
+    spent_base: usize,
     objective_names: Vec<&'a str>,
     objective_base: usize,
     resource_names: Vec<&'a str>,
@@ -875,7 +881,10 @@ impl<'a> SimSymbols<'a> {
         // procs keeps its layout exactly.
         let proc_names: Vec<&str> = simdef.procs.keys().map(String::as_str).collect();
         let since_base = react_base + if reaction { buff_names.len() } else { 0 };
-        let objective_base = since_base + 2 * proc_names.len();
+        // What the last cast spent, one slot per resource, after the
+        // proc clocks: a config without resources keeps its layout.
+        let spent_base = since_base + 2 * proc_names.len();
+        let objective_base = spent_base + simdef.resources.len();
         let mut forbidden = BTreeMap::new();
         for (name, b) in &simdef.buffs {
             if b.ev_uptime == EvUptime::Expected {
@@ -942,6 +951,7 @@ impl<'a> SimSymbols<'a> {
             react_reads: RefCell::new(std::collections::BTreeSet::new()),
             proc_names,
             since_base,
+            spent_base,
             objective_base,
             objective_names: plan.objective_names(),
             resource_names,
@@ -1080,6 +1090,13 @@ impl Symbols for SimSymbols<'_> {
                 .iter()
                 .position(|p| *p == rest)
                 .map(|i| (self.since_base + self.proc_names.len() + i) as u16);
+        }
+        if let Some(rest) = name.strip_prefix("spent.") {
+            return self
+                .resource_names
+                .iter()
+                .position(|r| *r == rest)
+                .map(|i| (self.spent_base + i) as u16);
         }
         if let Some(rest) = name.strip_prefix("react.") {
             if !self.reaction {
@@ -2434,6 +2451,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         any_while_casting: rotation.rules.iter().any(|r| r.while_casting),
         objective_base: syms.objective_base,
         since_base: syms.since_base,
+        spent_base: syms.spent_base,
         slot_width: syms.slot_width(),
         resources,
         actions,
@@ -2807,9 +2825,11 @@ mod tests {
         // + segments_done, segments_remain = 18 (slice 4),
         // + gcd_remaining, cast_remaining, casting.*(2), prev_gcd.*(2)
         //   = 24 (in-cast actions),
-        // + since_roll.*(1), since_fire.*(1) = 26 (proc clocks, last)
+        // + since_roll.*(1), since_fire.*(1) = 26 (proc clocks),
+        // + spent.*(1) = 27 (what the last cast spent, last)
         assert_eq!(sp.since_base, sp.sim_base + 24);
-        assert_eq!(sp.slot_width, sp.sim_base + 26 + 2); // + 2 objective slots (slice 6)
+        assert_eq!(sp.spent_base, sp.sim_base + 26);
+        assert_eq!(sp.slot_width, sp.sim_base + 27 + 2); // + 2 objective slots (slice 6)
     }
 
     #[test]
