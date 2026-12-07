@@ -21193,4 +21193,67 @@ mod tests {
             assert!((live - 12.1).abs() < 0.05, "~12.1 live rolls, got {live}");
         }
     }
+
+    // ==================================================================
+    // `extend_buff` keeps the one-live-expiry invariant: each extension
+    // bumps the buff's generation, so the `BuffExpire` it supersedes is
+    // stale (its sweep is a no-op that does not reschedule) and exactly
+    // one pending event matches the live generation.
+    // ==================================================================
+    mod extend_buff_exec {
+        use super::*;
+        use crate::scenario::Scenario;
+
+        /// `mark` (cd 100) applies a 2.5 s `charge` at 0; `lengthen` (cd 2)
+        /// extends it by 10 at 1, 3 and 5; `strike` fills 2, 4, 6 (1 s
+        /// GCD). The fight ends at 6.5, so the charge (expiry 2.5 + 3 × 10
+        /// = 32.5) is still up and its expiries are left on the heap.
+        /// Mutation: dropping the generation bump leaves every superseded
+        /// expiry live (the original fires at 2.5, matches, and
+        /// reschedules) — 4 matching events (12.5, 22.5, 32.5, 12.5), not 1.
+        #[test]
+        fn repeated_extensions_leave_one_live_expiry() {
+            let plan = minimal_plan();
+            let simdef: SimDef = serde_json::from_str(
+                r#"{ "defaults": { "gcd": 1 }, "actions": {
+                       "mark": { "cast_time": "0", "cooldown": 100,
+                                 "effects": [ { "apply_buff": "charge" } ] },
+                       "lengthen": { "cast_time": "0", "cooldown": 2,
+                                     "effects": [ { "extend_buff": { "buff": "charge", "by": 10 } } ] },
+                       "strike": { "cast_time": "0", "damage": { "stats": {} } } },
+                     "buffs": { "charge": { "duration": 2.5 } },
+                     "damage_objective": "hit" }"#,
+            )
+            .unwrap();
+            let rotation: Rotation = serde_json::from_str(
+                r#"{ "rules": [ { "action": "mark" }, { "action": "lengthen" },
+                                { "action": "strike" } ] }"#,
+            )
+            .unwrap();
+            let sp = sim_compile(&plan, &simdef, &rotation).unwrap();
+            let build = minimal_build();
+            let sc: Scenario =
+                serde_json::from_str(r#"{ "phases": [ { "name": "p", "weight": 6.5 } ] }"#)
+                    .unwrap();
+            let scratch = SimScratch::new(&plan, &sp);
+            let mut sim = Sim::new(&plan, &sp, &build, &sc, 6.5, scratch, None).unwrap();
+            sim.run_loop().unwrap();
+
+            assert_eq!(sim.buffs[0].instances.len(), 1);
+            assert_eq!(sim.buffs[0].instances[0].expire_at, 32.5);
+            let live_gen = sim.buffs[0].generation;
+            let live: Vec<f64> = sim
+                .heap
+                .iter()
+                .filter_map(|i| match i.event {
+                    Event::BuffExpire {
+                        buff: 0,
+                        generation,
+                    } if generation == live_gen => Some(i.time.0),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(live, [32.5], "exactly one live BuffExpire");
+        }
+    }
 }

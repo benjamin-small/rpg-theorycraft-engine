@@ -28,7 +28,8 @@ until then, per semver's "anything goes" pre-1.0 clause).
   expression reads, as it does a proc removal (that message now says
   "removed or extended"). Pinned by `tests/extend_buff.rs` (800 vs 700
   at `by: 0`; independent instances all move, uptime 5.5/8 vs 4.5/8;
-  a proc chain 1400 in EV and Monte Carlo vs 900). SimulationCraft's
+  a proc chain 1400 in EV and Monte Carlo vs 900); a unit test pins
+  one live `BuffExpire` after repeated extensions. SimulationCraft's
   Endless Gleam (Dawnlight +0.3 s per Final Verdict).
 - `BuffDef::gather` (`"gather": { "fraction": 0.2, "exclude": ["melee"] }`,
   default absent): damage gathered while the buff is up — every action
