@@ -1566,8 +1566,13 @@ struct SwingRt {
     /// The period the pending swing was scheduled with (or last rescaled
     /// to); `None` before the first swing, whose `start` never rescales.
     period: Option<f64>,
-    /// Bumped by each rescale, staling the [`Event::Swing`] it replaces.
+    /// Bumped by each rescale, staling the [`Event::Swing`] it replaces
+    /// (and by a buff-gated swing's start or stop).
     generation: u64,
+    /// Whether the clock runs: always for an ungated swing; for a
+    /// buff-gated one ([`crate::simdef::SwingDef::buff`]) while its buff
+    /// is up.
+    active: bool,
 }
 
 /// Who free-cast an action: a proc's effect or a swing timer (named as
@@ -1876,6 +1881,7 @@ impl<'a> Sim<'a, '_> {
                     next_at: w.start,
                     period: None,
                     generation: 0,
+                    active: w.buff.is_none(),
                 })
                 .collect(),
             current_phase: 0,
@@ -1958,6 +1964,10 @@ impl<'a> Sim<'a, '_> {
             }
         }
         for (si, w) in sim_plan.swings.iter().enumerate() {
+            if w.buff.is_some() {
+                // A buff-gated swing starts when its buff goes up.
+                continue;
+            }
             sim.schedule(
                 w.start,
                 Event::Swing {
@@ -6160,6 +6170,17 @@ impl<'a> Sim<'a, '_> {
         if self.swings[si].generation != generation {
             return Ok(false);
         }
+        if let Some(b) = self.sim_plan.swings[si].buff {
+            if !self.gate_up(b) {
+                // Its buff falls at this very instant: no swing, and the
+                // clock stops (the sync after this event agrees).
+                let rt = &mut self.swings[si];
+                rt.active = false;
+                rt.period = None;
+                rt.generation += 1;
+                return Ok(false);
+            }
+        }
         self.free_cast(self.sim_plan.swings[si].action, FreeBy::Swing(si))?;
         let period = self.swing_period(si)?;
         let next = self.time + period;
@@ -6176,11 +6197,55 @@ impl<'a> Sim<'a, '_> {
         Ok(true)
     }
 
+    /// Whether buff `b` gates a swing on: an instance expiring AFTER now
+    /// (one falling at this instant counts as down, whether or not its
+    /// expiry event has popped yet).
+    fn gate_up(&self, b: usize) -> bool {
+        let now = self.time;
+        self.buffs[b].instances.iter().any(|i| i.expire_at > now)
+    }
+
+    /// Start every idle buff-gated swing whose buff is up (its first
+    /// swing `start` from now) and stop every running one whose buff is
+    /// down ([`crate::simdef::SwingDef::buff`]).
+    fn sync_gated_swings(&mut self) -> Result<(), PlanError> {
+        let sim_plan = self.sim_plan;
+        for (si, w) in sim_plan.swings.iter().enumerate() {
+            let Some(b) = w.buff else {
+                continue;
+            };
+            let up = self.gate_up(b);
+            let rt = &mut self.swings[si];
+            if up == rt.active {
+                continue;
+            }
+            rt.active = up;
+            rt.period = None;
+            // A stop leaves the pending swing queued: at its landing the
+            // gate is down and it does nothing.
+            if up {
+                rt.generation += 1;
+                let at = self.time + w.start;
+                rt.next_at = at;
+                let generation = rt.generation;
+                self.schedule(
+                    at,
+                    Event::Swing {
+                        swing: si,
+                        generation,
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Rescale every pending swing whose period has changed since it was
     /// scheduled: the time left × `new / old`
     /// ([`crate::simdef::SwingDef`]'s evaluation instants). A swing not
     /// yet past its `start` is left alone.
     fn rescale_swings(&mut self) -> Result<(), PlanError> {
+        self.sync_gated_swings()?;
         for si in 0..self.swings.len() {
             let Some(old) = self.swings[si].period else {
                 continue;

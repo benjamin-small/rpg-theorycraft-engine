@@ -44,6 +44,23 @@ until then, per semver's "anything goes" pre-1.0 clause).
   in a 3.5 s window, 60 with the swings excluded; 70 from 350 of ticks;
   a removal paying 40 early; two windows paying 20 each). SimulationCraft's
   Execution Sentence.
+- `SwingDef::buff` (`"swings": { "beast": { "action": "beast_melee",
+  "period": "2 / (1 + haste / 100)", "buff": "dire_beast" } }`, default
+  absent): a buff-gated swing, a summoned pet's melee. The swing is idle
+  until the buff goes up, lands `start` seconds after that (at once by
+  default), then every `period` while the buff stays up, and stops when
+  it falls; the next time the buff goes up starts a fresh clock. A
+  reapplication of the live buff keeps the clock; a swing due at the
+  instant the buff falls doesn't land. Checked after every queue event
+  and decision, where a period change rescales. Fails closed on an
+  unknown buff (did-you-mean) or an `ev_uptime: expected` one (compile).
+  Pinned by `tests/summon_swing.rs` (a summon at 1 for 5 s: 1, 3, 5 vs
+  ungated 0, 2, 4, 6; start 0.5 → 1.5, 3.5, 5.5; the fall at 4.5 or 5
+  cancels the swing at 5, the fall at 6.5 doesn't; a refresh that moves
+  the fall onto a queued swing: 1, 3 vs 1, 3, 5; re-summons 1, 3, 4.5,
+  6.5 vs a running clock's 5, 7; Frenzy 1, 2, 3, 4, 5; Expected mode
+  450). `CompiledSwing` gains `buff`. Configs without it are
+  byte-identical.
 - `SimDef::swings` (`"swings": { "mh": { "action": "melee", "period":
   "3.6 / (1 + haste / 100)", "start": 0.0 } }`, default empty): swing
   timers, a melee auto-attack's clock. Each free-casts its action every
