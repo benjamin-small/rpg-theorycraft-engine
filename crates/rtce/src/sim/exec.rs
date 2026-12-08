@@ -1049,6 +1049,34 @@ struct ResourceRt {
     /// resource (`spent.<resource>`): `0.0` when its cost names none of
     /// it, and before the first cast.
     spent: f64,
+    /// A unit pool's ([`crate::simdef::UnitsDef`]) recharging units, as
+    /// the progress each still needs to be full (in `(0, 1]`, ascending:
+    /// the next to complete first). Empty, and never used, for a
+    /// continuous pool. Preallocated to `concurrent` at the start.
+    lanes: Vec<f64>,
+    /// A unit pool's spent units waiting for a free recharge slot.
+    waiting: u32,
+    /// A unit pool's whole-number unit count, fixed at the start.
+    units_max: f64,
+}
+
+/// A unit pool's completion test tolerates this much progress of float
+/// rounding, so a wake scheduled for a completion sees it complete.
+const UNIT_EPS: f64 = 1e-9;
+
+/// How many recharges complete within `budget` of progress, from
+/// `lanes` (progress still needed, ascending) with `waiting` units
+/// queued behind them: the merged sequence `lane + m` (`m = 0, 1, ...`),
+/// capped at every unit that is short.
+fn unit_completions(lanes: &[f64], waiting: u32, budget: f64) -> u32 {
+    let mut n = 0u32;
+    let b = budget + UNIT_EPS;
+    for &d in lanes {
+        if b >= d {
+            n += (b - d).floor() as u32 + 1;
+        }
+    }
+    n.min(lanes.len() as u32 + waiting)
 }
 
 /// `∫₀^dt min(a + g·s, m) ds` — the amount a pool reads over a span it
@@ -1865,7 +1893,7 @@ impl<'a> Sim<'a, '_> {
                 })
                 .collect(),
             resources: (0..n_resources)
-                .map(|_| ResourceRt {
+                .map(|ri| ResourceRt {
                     amount: 0.0,
                     last_update: 0.0,
                     time_capped: 0.0,
@@ -1874,6 +1902,9 @@ impl<'a> Sim<'a, '_> {
                     tracked: false,
                     integral: 0.0,
                     spent: 0.0,
+                    lanes: Vec::with_capacity(sim_plan.resources[ri].units.unwrap_or(0) as usize),
+                    waiting: 0,
+                    units_max: 0.0,
                 })
                 .collect(),
             resource_max: vec![0.0; n_resources],
@@ -2003,6 +2034,31 @@ impl<'a> Sim<'a, '_> {
             };
             sim.resources[ri].amount = amount;
             sim.resources[ri].last_update = 0.0;
+            if let Some(concurrent) = sim_plan.resources[ri].units {
+                let name = &sim_plan.resources[ri].name;
+                if !(max >= 1.0 && max.fract() == 0.0) {
+                    return Err(PlanError {
+                        what: format!(
+                            "resource `{name}` units: max evaluated to {max} (must be a \
+                             whole number of units, at least 1)"
+                        ),
+                    });
+                }
+                if amount.fract() != 0.0 {
+                    return Err(PlanError {
+                        what: format!(
+                            "resource `{name}` initial evaluated to {amount} (a unit pool \
+                             starts with a whole number of full units)"
+                        ),
+                    });
+                }
+                let r = &mut sim.resources[ri];
+                r.units_max = max;
+                let short = (max - amount) as u32;
+                let recharging = short.min(concurrent);
+                r.lanes.extend((0..recharging).map(|_| 1.0));
+                r.waiting = short - recharging;
+            }
         }
 
         // Phase boundaries are known upfront (weights are static config) —
@@ -2230,6 +2286,16 @@ impl<'a> Sim<'a, '_> {
         for (ri, r) in self.sim_plan.resources.iter().enumerate() {
             let max = r.max.eval(&self.scratch.slots);
             let regen = r.regen_per_sec.eval(&self.scratch.slots);
+            let units_max = self.resources[ri].units_max;
+            if r.units.is_some() && units_max > 0.0 && max != units_max {
+                return Err(PlanError {
+                    what: format!(
+                        "resource `{}` units: max changed from {units_max} to {max} at \
+                         t={now} (a unit pool's count is fixed for the run)",
+                        r.name
+                    ),
+                });
+            }
             let limits_changed = self.trace.is_some()
                 && (self.resource_max[ri] != max || self.resource_regen[ri] != regen);
             self.resource_max[ri] = max;
@@ -3635,6 +3701,10 @@ impl<'a> Sim<'a, '_> {
     /// Settle `ri`'s continuous linear regen up to `now`, crediting any
     /// time spent pinned at cap into `time_capped`.
     fn settle_resource(&mut self, ri: usize, now: f64) {
+        if self.sim_plan.resources[ri].units.is_some() {
+            self.settle_units(ri, now);
+            return;
+        }
         let max = self.resource_max[ri];
         let regen = self.resource_regen[ri];
         let r = &mut self.resources[ri];
@@ -3675,8 +3745,88 @@ impl<'a> Sim<'a, '_> {
             )
     }
 
+    /// [`Sim::settle_resource`] for a unit pool: every recharging unit
+    /// progresses `regen × dt`; each completion fills a unit and starts the
+    /// next waiting one, which progresses for what is left of the span.
+    /// Time with every unit full counts as capped.
+    fn settle_units(&mut self, ri: usize, now: f64) {
+        let rate = self.resource_regen[ri].max(0.0);
+        let r = &mut self.resources[ri];
+        let dt = now - r.last_update;
+        if dt <= 0.0 {
+            return;
+        }
+        r.last_update = now;
+        let mut budget = rate * dt;
+        loop {
+            let Some(&d) = r.lanes.first() else {
+                // Every unit full for the rest of the span.
+                r.time_capped += if rate > 0.0 { budget / rate } else { dt };
+                return;
+            };
+            if d > budget + UNIT_EPS {
+                for l in &mut r.lanes {
+                    *l -= budget;
+                }
+                return;
+            }
+            budget = (budget - d).max(0.0);
+            for l in &mut r.lanes {
+                *l -= d;
+            }
+            r.lanes.remove(0);
+            r.amount += 1.0;
+            if r.waiting > 0 {
+                r.waiting -= 1;
+                r.lanes.push(1.0);
+            }
+        }
+    }
+
+    /// Pay `n` units from a unit pool (settled to now by the caller): each
+    /// starts recharging if a slot is free, else waits.
+    fn spend_units(&mut self, ri: usize, n: f64) {
+        let concurrent = self.sim_plan.resources[ri].units.unwrap_or(0) as usize;
+        let r = &mut self.resources[ri];
+        for _ in 0..(n as u32) {
+            r.amount -= 1.0;
+            if r.lanes.len() < concurrent {
+                r.lanes.push(1.0);
+            } else {
+                r.waiting += 1;
+            }
+        }
+    }
+
+    /// When a unit pool next holds `want` full units at its cached rate:
+    /// the `k`-th completion since its last settle. `None` when the rate is
+    /// not positive or `want` exceeds the pool.
+    fn units_ready_at(&self, ri: usize, want: f64) -> Option<f64> {
+        let r = &self.resources[ri];
+        let rate = self.resource_regen[ri];
+        if want > r.units_max {
+            return None;
+        }
+        let k = (want - r.amount).ceil();
+        if k <= 0.0 {
+            return Some(r.last_update);
+        }
+        if rate <= 0.0 || r.lanes.is_empty() {
+            return None;
+        }
+        let k = k as usize - 1;
+        let a = r.lanes.len();
+        let dist = r.lanes[k % a] + (k / a) as f64;
+        Some(r.last_update + dist / rate)
+    }
+
     fn resource_amount_now(&self, ri: usize, now: f64) -> f64 {
         let r = &self.resources[ri];
+        if self.sim_plan.resources[ri].units.is_some() {
+            let dt = (now - r.last_update).max(0.0);
+            let budget = self.resource_regen[ri].max(0.0) * dt;
+            return r.amount + f64::from(unit_completions(&r.lanes, r.waiting, budget));
+        }
         let dt = now - r.last_update;
         if dt <= 0.0 {
             return r.amount.min(self.resource_max[ri]);
@@ -3798,8 +3948,16 @@ impl<'a> Sim<'a, '_> {
             if never {
                 continue;
             }
+            self.check_whole_cost(action, ri, amt, instant, now)?;
             let cur = self.resource_amount_now(ri, now);
             if cur >= amt {
+                continue;
+            }
+            if self.sim_plan.resources[ri].units.is_some() {
+                match self.units_ready_at(ri, amt) {
+                    None => never = true,
+                    Some(t) => latest = latest.max(t),
+                }
                 continue;
             }
             let regen = self.resource_regen[ri];
@@ -3840,9 +3998,31 @@ impl<'a> Sim<'a, '_> {
                 let amt = self.eval_quantity(amt, || {
                     self.resource_field_label(action, *ri, "cost", instant, now)
                 })?;
+                self.check_whole_cost(action, *ri, amt, instant, now)?;
                 Ok((*ri, amt))
             })
             .collect()
+    }
+
+    /// A cost on a unit pool must be a whole number of units.
+    fn check_whole_cost(
+        &self,
+        action: usize,
+        ri: usize,
+        amt: f64,
+        instant: &str,
+        now: f64,
+    ) -> Result<(), PlanError> {
+        if self.sim_plan.resources[ri].units.is_some() && amt.fract() != 0.0 {
+            return Err(PlanError {
+                what: format!(
+                    "{}: evaluated to {amt} (a cost on a unit pool must be a whole \
+                     number of units)",
+                    self.resource_field_label(action, ri, "cost", instant, now)
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// `action`'s gain map evaluated at the current instant (cast
@@ -3880,7 +4060,11 @@ impl<'a> Sim<'a, '_> {
     fn pay_cost(&mut self, costs: &[(usize, f64)], now: f64) {
         for &(ri, amt) in costs {
             self.settle_resource(ri, now);
-            self.resources[ri].amount -= amt;
+            if self.sim_plan.resources[ri].units.is_some() {
+                self.spend_units(ri, amt);
+            } else {
+                self.resources[ri].amount -= amt;
+            }
             self.clear_starved(ri, now);
             self.trace_resource(ri, ResourceChange::Cost, self.traced_cast_id());
         }
@@ -7284,6 +7468,7 @@ mod tests {
             "mana".to_string(),
             ResourceDef {
                 initial: None,
+                units: None,
                 extra: Default::default(),
                 max: "100".into(),
                 regen_per_sec: "10".into(),
@@ -7422,6 +7607,7 @@ mod tests {
             "mana".to_string(),
             ResourceDef {
                 initial: None,
+                units: None,
                 extra: Default::default(),
                 max: "100".into(),
                 regen_per_sec: "0".into(),
@@ -7918,6 +8104,7 @@ mod tests {
                 "mana".to_string(),
                 ResourceDef {
                     initial: None,
+                    units: None,
                     extra: Default::default(),
                     max: "100".into(),
                     regen_per_sec: "10".into(),
@@ -10670,6 +10857,7 @@ mod tests {
                 "mana".to_string(),
                 ResourceDef {
                     initial: None,
+                    units: None,
                     extra: Default::default(),
                     max: "50 + buff.boost * 50".into(),
                     regen_per_sec: "10".into(),
@@ -10792,6 +10980,7 @@ mod tests {
                 "mana".to_string(),
                 ResourceDef {
                     initial: None,
+                    units: None,
                     extra: Default::default(),
                     max: "100".into(),
                     regen_per_sec: "buff.boost * 10".into(),

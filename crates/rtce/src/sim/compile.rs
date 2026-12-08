@@ -338,6 +338,9 @@ pub struct CompiledResource {
     pub regen_per_sec: Program,
     /// Compiled `initial` expression; `None` starts the pool full.
     pub initial: Option<Program>,
+    /// [`crate::simdef::UnitsDef::concurrent`] for a pool of discrete
+    /// recharging units; `None` for a continuous pool.
+    pub units: Option<u32>,
 }
 
 /// One compiled [`crate::simdef::ActionDef`]: timing/cost/gain/damage,
@@ -1238,6 +1241,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             crate::simdef::ResourceDef::KNOWN_KEYS,
             &r.extra,
         )?;
+        if let Some(u) = &r.units {
+            crate::config_keys::reject_unknown(
+                &format!("resource `{name}` units"),
+                crate::simdef::UnitsDef::KNOWN_KEYS,
+                &u.extra,
+            )?;
+        }
     }
     for (name, a) in &simdef.actions {
         crate::config_keys::reject_unknown(
@@ -2125,11 +2135,23 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             ),
             None => None,
         };
+        let units = match &r.units {
+            Some(u) if u.concurrent == 0 => {
+                return Err(PlanError {
+                    what: format!(
+                        "resource `{name}` units: `concurrent` must be at least 1 (got 0)"
+                    ),
+                })
+            }
+            Some(u) => Some(u.concurrent),
+            None => None,
+        };
         resources.push(CompiledResource {
             name: name.clone(),
             max,
             regen_per_sec,
             initial,
+            units,
         });
     }
 
@@ -2665,6 +2687,35 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         }
     }
 
+    // A unit pool ([`crate::simdef::UnitsDef`]) has no unit a gain could
+    // fill and no linear amount a `per` tick could integrate.
+    for a in &actions {
+        for (ri, _) in &a.gain {
+            if resources[*ri].units.is_some() {
+                return Err(PlanError {
+                    what: format!(
+                        "action `{}` gains into unit pool `{}`: a pool of discrete \
+                         recharging units takes no `gain`",
+                        a.name, resources[*ri].name
+                    ),
+                });
+            }
+        }
+    }
+    for (b, name) in buffs.iter().zip(simdef.buffs.keys()) {
+        if let Some(ri) = b.tick_objective.and_then(|t| t.per) {
+            if resources[ri].units.is_some() {
+                return Err(PlanError {
+                    what: format!(
+                        "buff `{name}` tick_objective is `per` unit pool `{}`: a pool \
+                         of discrete recharging units has no continuous amount",
+                        resources[ri].name
+                    ),
+                });
+            }
+        }
+    }
+
     let mut condition_expected = BTreeMap::new();
     for (i, b) in buffs.iter().enumerate() {
         if b.ev_uptime == EvUptime::Expected {
@@ -2941,6 +2992,7 @@ mod tests {
             "mana".to_string(),
             ResourceDef {
                 initial: None,
+                units: None,
                 extra: Default::default(),
                 max: "max_mana".into(),
                 regen_per_sec: "mana_regen".into(),

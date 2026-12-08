@@ -18,6 +18,24 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `ResourceDef::units` (`"rune": { "max": "6", "regen_per_sec": "(1 +
+  haste / 100) / 10", "units": { "concurrent": 3 } }`, default absent): a
+  pool of discrete recharging units, a death knight's runes. The sim word
+  reads the full units; each spent unit recharges on its own clock at
+  `regen_per_sec` (progress per second) when fewer than `concurrent`
+  recharge, else waits for a slot; a rate change rescales every
+  recharge's time left; a starved cast waits for the k-th completion;
+  the pool is capped while every unit is full. `initial` units start
+  full, the rest recharging or waiting. Fails closed on `concurrent: 0`,
+  an unknown key, a `gain` into the pool or a `tick_objective` `per` it
+  (compile), and on a fractional `max`, `initial` or cost and a `max`
+  that changes (run, naming the resource). Pinned by
+  `tests/resource_units.rs` (two spent together come back together:
+  spends at 0, 1, 2, 10, 20, 21 vs 0, 1, 2, 10, 11, 12, 20, 21, 22 with
+  six at once; doubled rate at 4 brings the pair back at 7 vs 10; full
+  units traced 4, 2, 0, 0, 1, 0; capped 15 s vs 5 s; Expected mode the
+  same). `ResourceDef`, `CompiledResource` gain public fields;
+  `UnitsDef` is new. Configs without it are byte-identical.
 - `extend_buff` effect (`{ "extend_buff": { "buff": "dawnlight",
   "by": 0.3 } }`, on actions, segments and procs): pushes every live
   instance's expiry out by `by` seconds without reapplying (no
