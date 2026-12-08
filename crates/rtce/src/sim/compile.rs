@@ -50,6 +50,9 @@ enum ObjectiveReads {
     /// Resource `max`/`regen_per_sec`: folded at every state-change
     /// refold, outside any one field's evaluation instant.
     RefoldTime,
+    /// An `extend_buff` effect's `by`: evaluated where the effect runs,
+    /// which may be a proc's, with no action world to read it in.
+    Extension,
 }
 
 impl SimProgram {
@@ -190,6 +193,10 @@ fn compile_sim(
                 ObjectiveReads::RefoldTime => Some(
                     "a resource's `max`/`regen_per_sec` is folded at every state change, \
                      outside any one evaluation instant",
+                ),
+                ObjectiveReads::Extension => Some(
+                    "an `extend_buff` `by` is evaluated where its effect runs, outside any \
+                     action's world",
                 ),
             };
             if let (true, Some(reason)) = (reads_objectives, reason) {
@@ -610,16 +617,20 @@ pub enum CompiledEffect {
 }
 
 /// One compiled [`crate::simdef::EffectDef::ExtendBuff`]: the buff it
-/// extends and its validated extension. Indexed by
+/// extends and its extension. Indexed by
 /// [`CompiledEffect::ExtendBuff`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct CompiledExtension {
     /// Index into [`SimPlan::buffs`] of the buff extended.
     pub buff: usize,
-    /// Seconds added to every live instance's expiry: finite, `>= 0` (a
-    /// `-0.0` is stored as `0.0`).
-    pub by: f64,
+    /// Seconds added to every live instance's expiry: a validated
+    /// literal (finite, `>= 0`; a `-0.0` is stored as `0.0`) or an
+    /// expression checked where it is evaluated.
+    pub by: CompiledValue,
+    /// The effect's owner (`action `x``, `action `x` segment 1`, `proc
+    /// `p``), for a run error.
+    pub owner: String,
 }
 
 /// One compiled [`crate::simdef::EffectDef::DelayedCast`]: the action it
@@ -2179,15 +2190,26 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
     }
 
     let mut extensions: Vec<CompiledExtension> = Vec::new();
-    let mut extension = |x: &crate::simdef::ExtendBuff| -> CompiledEffect {
-        extensions.push(CompiledExtension {
-            buff: buff_index(&x.buff),
-            // `-0.0 + 0.0` is `0.0`: the stored extension is never
-            // negative zero.
-            by: x.by + 0.0,
-        });
-        CompiledEffect::ExtendBuff(extensions.len() - 1)
-    };
+    let mut extension =
+        |x: &crate::simdef::ExtendBuff, owner: String| -> Result<CompiledEffect, PlanError> {
+            let by = match &x.by {
+                // `-0.0 + 0.0` is `0.0`: the stored extension is never
+                // negative zero.
+                NumOrExpr::Num(n) => CompiledValue::Const(n + 0.0),
+                NumOrExpr::Expr(src) => CompiledValue::Expr(compile_sim(
+                    src,
+                    &syms,
+                    || format!("{owner}: `extend_buff` of `{}` `by`", x.buff),
+                    ObjectiveReads::Extension,
+                )?),
+            };
+            extensions.push(CompiledExtension {
+                buff: buff_index(&x.buff),
+                by,
+                owner,
+            });
+            Ok(CompiledEffect::ExtendBuff(extensions.len() - 1))
+        };
     let mut actions = Vec::new();
     for (name, a) in &simdef.actions {
         let cast_time = match &a.cast_time {
@@ -2217,16 +2239,20 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             let effects = seg
                 .effects
                 .iter()
-                .map(|e| match e {
-                    EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
-                    EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
-                    EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
-                    EffectDef::ExtendBuff(x) => extension(x),
-                    EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
-                        unreachable!("free casts on a segment rejected above")
-                    }
+                .map(|e| {
+                    Ok(match e {
+                        EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
+                        EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
+                        EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
+                        EffectDef::ExtendBuff(x) => {
+                            extension(x, format!("action `{name}` segment {i}"))?
+                        }
+                        EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
+                            unreachable!("free casts on a segment rejected above")
+                        }
+                    })
                 })
-                .collect();
+                .collect::<Result<_, PlanError>>()?;
             segments.push(CompiledSegment {
                 duration,
                 damage,
@@ -2271,16 +2297,18 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         } else {
             a.effects
                 .iter()
-                .map(|e| match e {
-                    EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
-                    EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
-                    EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
-                    EffectDef::ExtendBuff(x) => extension(x),
-                    EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
-                        unreachable!("free casts on an action rejected above")
-                    }
+                .map(|e| {
+                    Ok(match e {
+                        EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
+                        EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
+                        EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
+                        EffectDef::ExtendBuff(x) => extension(x, format!("action `{name}`"))?,
+                        EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
+                            unreachable!("free casts on an action rejected above")
+                        }
+                    })
                 })
-                .collect()
+                .collect::<Result<_, PlanError>>()?
         };
         actions.push(CompiledAction {
             name: name.clone(),
@@ -2477,23 +2505,25 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         } else {
             p.effects
                 .iter()
-                .map(|e| match e {
-                    EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
-                    EffectDef::CastAction(a) => CompiledEffect::CastAction(action_index(a)),
-                    EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
-                    EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
-                    EffectDef::ExtendBuff(x) => extension(x),
-                    EffectDef::DelayedCast(d) => {
-                        delayed_casts.push(CompiledDelayedCast {
-                            action: action_index(&d.action),
-                            // `-0.0 + 0.0` is `0.0`: the stored delay is
-                            // never negative zero.
-                            after: d.after + 0.0,
-                        });
-                        CompiledEffect::DelayedCast(delayed_casts.len() - 1)
-                    }
+                .map(|e| {
+                    Ok(match e {
+                        EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
+                        EffectDef::CastAction(a) => CompiledEffect::CastAction(action_index(a)),
+                        EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
+                        EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
+                        EffectDef::ExtendBuff(x) => extension(x, format!("proc `{name}`"))?,
+                        EffectDef::DelayedCast(d) => {
+                            delayed_casts.push(CompiledDelayedCast {
+                                action: action_index(&d.action),
+                                // `-0.0 + 0.0` is `0.0`: the stored delay is
+                                // never negative zero.
+                                after: d.after + 0.0,
+                            });
+                            CompiledEffect::DelayedCast(delayed_casts.len() - 1)
+                        }
+                    })
                 })
-                .collect()
+                .collect::<Result<_, PlanError>>()?
         };
         let mut expected_buffs: Vec<usize> = effects
             .iter()
@@ -2969,14 +2999,16 @@ fn check_extension(
             ),
         });
     }
-    if !x.by.is_finite() || x.by < 0.0 {
-        return Err(PlanError {
-            what: format!(
-                "{owner}: `extend_buff` of `{}` has `by: {}`; it must be a finite \
-                 number >= 0 (seconds added to its expiry)",
-                x.buff, x.by
-            ),
-        });
+    if let NumOrExpr::Num(by) = x.by {
+        if !by.is_finite() || by < 0.0 {
+            return Err(PlanError {
+                what: format!(
+                    "{owner}: `extend_buff` of `{}` has `by: {by}`; it must be a finite \
+                     number >= 0 (seconds added to its expiry)",
+                    x.buff
+                ),
+            });
+        }
     }
     Ok(())
 }
