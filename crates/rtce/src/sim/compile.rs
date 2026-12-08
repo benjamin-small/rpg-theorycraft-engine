@@ -680,6 +680,18 @@ pub struct CompiledSwing {
     /// Index into [`SimPlan::buffs`] of the buff gating this swing
     /// ([`crate::simdef::SwingDef::buff`]), if any.
     pub buff: Option<usize>,
+    /// The attack that takes a swing's place at a chance
+    /// ([`crate::simdef::SwingDef::replace`]), if any.
+    pub replace: Option<CompiledSwingReplace>,
+}
+
+/// A compiled [`crate::simdef::SwingReplace`].
+#[derive(Debug)]
+pub struct CompiledSwingReplace {
+    /// Index into [`SimPlan::actions`] of the replacement.
+    pub action: usize,
+    /// The chance a swing is replaced, evaluated live.
+    pub chance: CompiledValue,
 }
 
 /// One compiled [`crate::simdef::ProcDef`].
@@ -2641,12 +2653,37 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 Some(i)
             }
         };
+        let replace = match &w.replace {
+            None => None,
+            Some(r) => {
+                let names: Vec<&str> = simdef.actions.keys().map(String::as_str).collect();
+                let Some(i) = names.iter().position(|n| *n == r.action) else {
+                    let hint = match crate::config_keys::nearest(&r.action, &names) {
+                        Some(best) => format!(" — did you mean `{best}`?"),
+                        None => String::new(),
+                    };
+                    return Err(fail(format!("unknown action `{}`{hint}", r.action)));
+                };
+                if !simdef.actions[&r.action].segments.is_empty() {
+                    return Err(fail(format!(
+                        "replacement `{}` is segmented, and a swing free-casts it (free \
+                         casts of segmented actions are out of scope)",
+                        r.action
+                    )));
+                }
+                let chance = compile_value(&r.chance, &syms, || {
+                    format!("swing `{name}` replace chance")
+                })?;
+                Some(CompiledSwingReplace { action: i, chance })
+            }
+        };
         swings.push(CompiledSwing {
             name: name.clone(),
             action,
             period,
             start: w.start + 0.0,
             buff,
+            replace,
         });
     }
 

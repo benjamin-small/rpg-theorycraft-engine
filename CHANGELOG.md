@@ -127,6 +127,21 @@ until then, per semver's "anything goes" pre-1.0 clause).
   in a 3.5 s window, 60 with the swings excluded; 70 from 350 of ticks;
   a removal paying 40 early; two windows paying 20 each). SimulationCraft's
   Execution Sentence.
+- `SwingDef::replace` (`"swings": { "mh": { "action": "melee",
+  "period": "3.6 / (1 + haste / 100)", "replace": { "action":
+  "dual_threat", "chance": "0.3" } } }`, default absent): another attack
+  takes a swing's place at a chance, SimulationCraft's Dual Threat. At
+  each swing the chance (an expression, finite and in `[0, 1]`, else a
+  run error) is rolled on the swing's own random stream; on a success
+  the swing free-casts the replacement instead of its action, never
+  both. Monte Carlo only (`Mode::Expected` refuses it, naming the
+  swing). Fails closed on an unknown (did-you-mean) or segmented
+  replacement. Pinned by `tests/swing_replace.rs` (chance 1: kicks at 0,
+  2, 4, 900 vs 300; a chance reading a buff up 0.5 → 3 replaces only the
+  swing at 2, 500; chance 0.3 over 1000 swings: exclusive, 255–345
+  kicks on three seeds; a chance-0 replacement leaves sampled crits
+  unchanged). `CompiledSwing` gains `replace` (`CompiledSwingReplace`).
+  Configs without it are byte-identical.
 - `SwingDef::buff` (`"swings": { "beast": { "action": "beast_melee",
   "period": "2 / (1 + haste / 100)", "buff": "dire_beast" } }`, default
   absent): a buff-gated swing, a summoned pet's melee. The swing is idle
