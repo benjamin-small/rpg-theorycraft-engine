@@ -118,6 +118,12 @@ mechanic, via `max_stacks` (default `1`; `0` = unbounded) and
   expiry clock, reset by each application (ARPG charges).
 - `add_independent` — each instance carries its own duration; at the cap
   the earliest-expiring one is evicted (stacking ailments).
+- `add_async` — asynchronous stacks (SimulationCraft's term; WoW's
+  Judgment debuff): instances as `add_independent`, but `remove_stack`
+  spends a stack WITHOUT ending any window. The count is `instances −
+  spent`; each expiry still drops it by one, and when it reaches 0 the
+  buff ends whole, its remaining timers cleared. A snapshot
+  `tick_objective` is a compile error.
 - `strongest` — the incoming instance replaces the incumbent only when its
   magnitude is STRICTLY higher; a losing reapplication changes neither the
   rate nor the expiry.

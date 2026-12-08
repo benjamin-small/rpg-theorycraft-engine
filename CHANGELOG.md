@@ -28,7 +28,8 @@ until then, per semver's "anything goes" pre-1.0 clause).
   expression reads, as it does a proc removal (that message now says
   "removed or extended"). Pinned by `tests/extend_buff.rs` (800 vs 700
   at `by: 0`; independent instances all move, uptime 5.5/8 vs 4.5/8;
-  a proc chain 1400 in EV and Monte Carlo vs 900). SimulationCraft's
+  a proc chain 1400 in EV and Monte Carlo vs 900); a unit test pins
+  one live `BuffExpire` after repeated extensions. SimulationCraft's
   Endless Gleam (Dawnlight +0.3 s per Final Verdict).
 - `BuffDef::gather` (`"gather": { "fraction": 0.2, "exclude": ["melee"] }`,
   default absent): damage gathered while the buff is up — every action
@@ -84,6 +85,24 @@ until then, per semver's "anything goes" pre-1.0 clause).
   at 5.5; procs at crit 100: 3 shards; EV 250). `BuffDef`,
   `CompiledBuff` gain a `periodic` field; `PeriodicDef` and
   `CompiledPeriodic` are new. Configs without it are byte-identical.
+- `on_reapply: "add_async"` (`ReapplyPolicy::AddAsync`): asynchronous
+  stacks, SimulationCraft's term (WoW Retribution's Judgment debuff).
+  Applications add instances with their own expiry, as
+  `add_independent`, but a `remove_stack` SPENDS a stack without ending
+  any window: the live count is `instances − spent`, and it is what
+  `stacks.<buff>`, the per-stack fold, a live `tick_objective`,
+  `avg_stacks`, the trace and the cap read. Each expiry drops the count
+  by one; when it reaches 0 (spends or expiries) the buff ends whole,
+  its remaining timers cleared and `spent` reset, as `remove_buff`
+  does. At the cap the earliest-expiring window is evicted for the new
+  one, as `add_independent`. Fails closed at compile with a snapshot
+  `tick_objective` (naming the buff); `ev_uptime: expected` and `bank`
+  reject it like every stacking policy. Pinned by
+  `tests/async_stacks.rs` (2 per application, 18 s: stacks 2, 1, 3, 1
+  at 18, 0 at 23, tick 500 vs `add_independent`'s 2 at 18 and 550;
+  both spent → ends at 2, the t=18 timers never fire; the cap at 3
+  ends the buff at 12 vs 13; `remove_buff` resets `spent`). Configs
+  without it are unchanged.
 - `SimDef::swings` (`"swings": { "mh": { "action": "melee", "period":
   "3.6 / (1 + haste / 100)", "start": 0.0 } }`, default empty): swing
   timers, a melee auto-attack's clock. Each free-casts its action every

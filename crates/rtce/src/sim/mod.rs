@@ -66,7 +66,8 @@
 //!   ones it is the last to fall off, not the next.
 //! - `casts.<action>` — number of times `<action>` has been cast so far.
 //! - `stacks.<buff>` — `<buff>`'s live instance count as an `f64` (`0`
-//!   when inactive). The counted companion to `buff.<buff>`; see
+//!   when inactive); under `on_reapply: add_async`, `instances − spent`
+//!   (see [`crate::simdef::ReapplyPolicy::AddAsync`]). The counted companion to `buff.<buff>`; see
 //!   [`crate::simdef::BuffDef`] for what a stack count scales.
 //! - `react.<buff>` — `<buff>`'s stack count as the PLAYER perceives it:
 //!   a stack gain shows only after a sampled reaction time
