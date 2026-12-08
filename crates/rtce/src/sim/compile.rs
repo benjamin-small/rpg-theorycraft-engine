@@ -531,6 +531,9 @@ pub struct CompiledPeriodic {
     pub partial: bool,
     /// One clock per instance ([`crate::simdef::PeriodicDef::per_instance`]).
     pub per_instance: bool,
+    /// Seconds to a clock's first tick ([`crate::simdef::PeriodicDef::first`]),
+    /// evaluated at the clock's start; `None` is one period.
+    pub first: Option<CompiledValue>,
 }
 
 /// One compiled [`crate::simdef::BankDef`]: the deposit objective
@@ -2410,6 +2413,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         format!("buff `{name}` periodic period")
                     })?,
                     partial: pd.partial,
+                    first: pd
+                        .first
+                        .as_ref()
+                        .map(|f| {
+                            compile_value(f, &syms, || format!("buff `{name}` periodic first"))
+                        })
+                        .transpose()?,
                 })
             }
         };
