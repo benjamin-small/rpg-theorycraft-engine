@@ -9,7 +9,7 @@ use crate::expr::{compile as compile_expr, Program, Symbols};
 use crate::plan::{Plan, PlanError};
 use crate::simdef::{
     EffectDef, EvUptime, EventOrder, Measure, NumOrExpr, ProcRolls, ReapplyPolicy, Rotation,
-    SimDef, Trigger,
+    SimDef, SwingHold, Trigger,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -406,6 +406,8 @@ pub struct CompiledAction {
     pub travel: f64,
     /// [`crate::simdef::ActionDef::free_cast_procs`].
     pub free_cast_procs: bool,
+    /// [`crate::simdef::ActionDef::swing_hold`].
+    pub swing_hold: Option<SwingHold>,
     /// The compiled segments, in order; empty for an unsegmented action.
     /// See [`crate::simdef::ActionDef::segments`].
     pub segments: Vec<CompiledSegment>,
@@ -1575,6 +1577,25 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             }
             _ => {}
         }
+        match action.swing_hold {
+            Some(SwingHold::Push) if action.cast_time.is_none() => {
+                return Err(PlanError {
+                    what: format!(
+                        "action `{name}`: `swing_hold: push` needs a `cast_time` to push \
+                         the swings by"
+                    ),
+                });
+            }
+            Some(SwingHold::Skip) if action.segments.is_empty() => {
+                return Err(PlanError {
+                    what: format!(
+                        "action `{name}`: `swing_hold: skip` needs `segments` (a channel \
+                         to skip the swings in)"
+                    ),
+                });
+            }
+            _ => {}
+        }
         if let Some(t) = action.travel {
             if !t.is_finite() || t < 0.0 {
                 return Err(PlanError {
@@ -2274,6 +2295,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             crit_rolls: a.crit_rolls.unwrap_or(simdef.defaults.proc_rolls),
             travel: a.travel.unwrap_or(0.0),
             free_cast_procs: a.free_cast_procs,
+            swing_hold: a.swing_hold,
             segments,
         });
     }
@@ -3022,6 +3044,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1.0 / base_aps".into()),
@@ -3044,6 +3067,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -4032,6 +4056,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),

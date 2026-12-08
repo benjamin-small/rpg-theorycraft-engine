@@ -1358,6 +1358,37 @@ pub struct ActionDef {
     ///   error): an expected-value roll from a free cast is not modeled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub free_cast_procs: bool,
+    /// How a ROTATION cast of this action holds the [`SimDef::swings`]
+    /// timers: SimulationCraft delays a melee class's auto-attacks around
+    /// its cast-time spells and channels (a Demon Hunter's The Hunt
+    /// pushes the swings back; a swing due during Eye Beam is lost). See
+    /// [`SwingHold`] for the two holds.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`): the cast leaves every swing alone, exactly as
+    /// before this field existed (a Warrior keeps swinging through
+    /// Bladestorm).
+    ///
+    /// # Evaluation instant
+    ///
+    /// Read at `sim::compile`. `push` acts once, at the cast's start,
+    /// after its `cast_time` is evaluated; `skip` is checked at each
+    /// swing's landing while the channel is in flight.
+    ///
+    /// # Interactions
+    ///
+    /// - `push` needs a `cast_time` and `skip` needs `segments` (a
+    ///   compile error naming the action otherwise).
+    /// - Only rotation casts hold: a proc's free cast of the action and
+    ///   an in-cast ([`Rule::while_casting`]) cast never do.
+    /// - A cancelled channel ([`Rule::interrupt`]) stops holding at the
+    ///   cancel; [`SimDefaults::channel_lag`] after a channel holds
+    ///   nothing.
+    /// - Buff-gated swings ([`SwingDef::buff`]) are held like any other
+    ///   while running; an idle one has nothing to hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swing_hold: Option<SwingHold>,
     /// Buffs this action applies when its cast COMPLETES — one
     /// application per entry, in list order.
     ///
@@ -1568,8 +1599,32 @@ impl ActionDef {
         "crit_rolls",
         "travel",
         "free_cast_procs",
+        "swing_hold",
         "segments",
     ];
+}
+
+/// How a rotation cast holds the swing timers
+/// ([`ActionDef::swing_hold`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwingHold {
+    /// At the cast's start, every pending swing lands `cast_time`
+    /// seconds later than it would have; its period is unchanged (a
+    /// later haste change rescales the pushed swing as usual). A cast
+    /// time of `0` pushes nothing.
+    Push,
+    /// A swing coming due while this channel is in flight — from its
+    /// start up to, but not at, its LAST landing — does not land: no
+    /// free cast, no procs. The swing's clock restarts at its due time,
+    /// the next swing one period (evaluated then) later. A swing due at
+    /// a non-last segment's landing is lost; one due at the last
+    /// landing lands.
+    ///
+    /// This is the general "auto attacks held back during a channel"
+    /// mechanism (Eye Beam, Fists of Fury): a model that delays swings
+    /// through a channel uses it rather than a channel-specific rule.
+    Skip,
 }
 
 /// One segment of a segmented [`ActionDef`]: a landing with its own
