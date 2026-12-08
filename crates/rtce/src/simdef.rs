@@ -3396,6 +3396,39 @@ pub enum EffectDef {
     /// - A snapshot DoT's removed instance ticks nothing after this
     ///   instant; the others tick on.
     RemoveStack(String),
+    /// End ONE chosen live instance of an `add_independent` buff NOW,
+    /// picked by its [`RemoveInstance::rank`] in expiry order: `1` the
+    /// one that would expire first (exactly [`EffectDef::RemoveStack`]),
+    /// `2` the second, … ; `-1` the one that would expire last, `-2` the
+    /// one before it, … (ties in application order). SimulationCraft's
+    /// pet dismissals that skip pets (Army of the Dead dismissing every
+    /// other live lesser ghoul) need this.
+    ///
+    /// # Default
+    ///
+    /// None; the entry names its buff and rank explicitly. A rank past
+    /// the live instances (or a buff that is not up) is a no-op; on the
+    /// last instance it ends the buff exactly as
+    /// [`EffectDef::RemoveBuff`] does.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Where the effect sits in its list, as for
+    /// [`EffectDef::RemoveStack`]: the rank is read against the instances
+    /// live at that instant, so two entries in one list see the first's
+    /// removal. One state change; the others keep their own expiries,
+    /// and a per-instance periodic clock (see `PeriodicDef::per_instance`)
+    /// stops with its instance.
+    ///
+    /// # Interactions
+    ///
+    /// - Every [`EffectDef::RemoveStack`] rule applies (EV's proc-removal
+    ///   guard, no `ev_uptime: expected` target).
+    /// - Fail-closed at compile unless the buff is
+    ///   `on_reapply: "add_independent"`: under a shared expiry or spent
+    ///   async stacks no instance has a rank of its own. `rank: 0` is a
+    ///   compile error too.
+    RemoveInstance(RemoveInstance),
     /// Push every live instance of a buff's expiry out by
     /// [`ExtendBuff::by`] seconds NOW, without reapplying it — a DoT that
     /// a later hit lengthens (SimulationCraft's Endless Gleam: each
@@ -3480,6 +3513,45 @@ pub struct ExtendBuff {
     pub by: NumOrExpr,
 }
 
+/// The payload of [`EffectDef::RemoveInstance`]: which buff, and which
+/// of its instances.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveInstance {
+    /// The buff losing an instance.
+    ///
+    /// # Default
+    ///
+    /// Required (no default).
+    ///
+    /// # Evaluation instant
+    ///
+    /// Resolved at `sim::compile`: an unknown buff, or one that is not
+    /// `on_reapply: "add_independent"`, is a compile error naming the
+    /// owner.
+    ///
+    /// # Interactions
+    ///
+    /// See [`EffectDef::RemoveInstance`].
+    pub buff: String,
+    /// Which instance, in expiry order: `1` the earliest-expiring, `2`
+    /// the next; `-1` the latest-expiring, `-2` the one before.
+    ///
+    /// # Default
+    ///
+    /// Required (no default).
+    ///
+    /// # Evaluation instant
+    ///
+    /// Read against the live instances when the effect runs; `0` is a
+    /// compile error naming the owner.
+    ///
+    /// # Interactions
+    ///
+    /// See [`EffectDef::RemoveInstance`].
+    pub rank: i64,
+}
+
 impl PartialEq for ExtendBuff {
     fn eq(&self, other: &Self) -> bool {
         self.buff == other.buff
@@ -3562,6 +3634,7 @@ impl<'de> Deserialize<'de> for EffectDef {
             "cast_action",
             "remove_buff",
             "remove_stack",
+            "remove_instance",
             "delayed_cast",
             "extend_buff",
         ];
@@ -3571,7 +3644,7 @@ impl<'de> Deserialize<'de> for EffectDef {
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str(
                     "an effect entry: `{ \"apply_buff\": … }`, `{ \"cast_action\": … }`, \
-                     `{ \"remove_buff\": … }`, `{ \"remove_stack\": … }`, `{ \"delayed_cast\": … }` or `{ \"extend_buff\": … }`",
+                     `{ \"remove_buff\": … }`, `{ \"remove_stack\": … }`, `{ \"remove_instance\": … }`, `{ \"delayed_cast\": … }` or `{ \"extend_buff\": … }`",
                 )
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -3586,6 +3659,7 @@ impl<'de> Deserialize<'de> for EffectDef {
                         "cast_action" => EffectDef::CastAction(map.next_value()?),
                         "remove_buff" => EffectDef::RemoveBuff(map.next_value()?),
                         "remove_stack" => EffectDef::RemoveStack(map.next_value()?),
+                        "remove_instance" => EffectDef::RemoveInstance(map.next_value()?),
                         "delayed_cast" => EffectDef::DelayedCast(map.next_value()?),
                         "extend_buff" => EffectDef::ExtendBuff(map.next_value()?),
                         _ if key.starts_with('_') => {
@@ -3603,8 +3677,8 @@ impl<'de> Deserialize<'de> for EffectDef {
                     if effect.is_some() {
                         return Err(A::Error::custom(
                             "an effect entry takes exactly one of `apply_buff`, \
-                             `cast_action`, `remove_buff`, `remove_stack`, `delayed_cast` or \
-                             `extend_buff`, got more than one",
+                             `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, \
+                             `delayed_cast` or `extend_buff`, got more than one",
                         ));
                     }
                     effect = Some(parsed);
@@ -3612,7 +3686,8 @@ impl<'de> Deserialize<'de> for EffectDef {
                 effect.ok_or_else(|| {
                     A::Error::custom(
                         "an effect entry needs exactly one of `apply_buff`, `cast_action`, \
-                         `remove_buff`, `remove_stack`, `delayed_cast` or `extend_buff`",
+                         `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast` or \
+                         `extend_buff`",
                     )
                 })
             }
@@ -4598,7 +4673,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string().contains(
-                "an effect entry needs exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `delayed_cast` or `extend_buff`"
+                "an effect entry needs exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast` or `extend_buff`"
             ),
             "got: {e}"
         );
@@ -4613,7 +4688,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string()
-                .contains("an effect entry takes exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `delayed_cast` or `extend_buff`, got more than one"),
+                .contains("an effect entry takes exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast` or `extend_buff`, got more than one"),
             "got: {e}"
         );
     }

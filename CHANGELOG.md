@@ -48,6 +48,18 @@ until then, per semver's "anything goes" pre-1.0 clause).
   units traced 4, 2, 0, 0, 1, 0; capped 15 s vs 5 s; Expected mode the
   same). `ResourceDef`, `CompiledResource` gain public fields;
   `UnitsDef` is new. Configs without it are byte-identical.
+- `EffectDef::RemoveInstance` (`{ "remove_instance": { "buff":
+  "lesser_ghoul", "rank": -1 } }`): end ONE chosen instance of an
+  `add_independent` buff, by its rank in expiry order — `1` the
+  earliest-expiring (exactly `remove_stack`), `2` the next, `-1` the
+  latest, `-2` the one before; ties in application order. A rank past
+  the live instances is a no-op; the last instance ends the buff as
+  `remove_buff` does; a per-instance periodic clock stops with its
+  instance. Other policies and `rank: 0` fail closed at compile, naming
+  the owner. SimulationCraft's Army of the Dead dismissing every other
+  live lesser ghoul needs it. Pinned by `tests/remove_instance.rs`
+  (four 10 s instances from 0..3, cut at 4: rank 2 → expiries 10, 12,
+  13 and 6 pulses not 8; rank -1 → 10, 11, 12; rank 1 = remove_stack).
 - `PeriodicDef::first` (`"periodic": { "action": "magus_bolt", "period":
   "2 / haste", "first": 1.0 }`, default absent = one period): seconds
   from a clock's start to its first tick, read once at the start (the

@@ -3403,6 +3403,9 @@ impl<'a> Sim<'a, '_> {
                 CompiledEffect::ApplyBuff(bi) => self.apply_buff(bi, Some(world), false)?,
                 CompiledEffect::RemoveBuff(bi) => self.remove_buff(bi)?,
                 CompiledEffect::RemoveStack(bi) => self.remove_stack(bi)?,
+                CompiledEffect::RemoveInstance { buff, rank } => {
+                    self.remove_instance(buff, rank)?
+                }
                 CompiledEffect::ExtendBuff(ei) => self.extend_buff(ei)?,
                 // `sim::compile` rejects a `cast_action` effect on an
                 // action (an action free-casting an action reopens the
@@ -3479,6 +3482,50 @@ impl<'a> Sim<'a, '_> {
             return self.refresh_after_change();
         }
         let (i, _) = self.earliest_expiry(bi).expect("two or more instances");
+        self.end_instance(bi, i)
+    }
+
+    /// End the live instance of `bi` whose expiry-order rank is `rank`
+    /// — the [`crate::simdef::EffectDef::RemoveInstance`] effect: `1`
+    /// the one that would expire first, `-1` the last, ties in
+    /// application order (instances are kept in application order and
+    /// the sort is stable). A rank past the live instances is a no-op;
+    /// on the last instance this IS [`Sim::remove_buff`]. `sim::compile`
+    /// admits only `add_independent` buffs and a nonzero rank.
+    fn remove_instance(&mut self, bi: usize, rank: i64) -> Result<(), PlanError> {
+        debug_assert!(
+            !self.ev_expected[bi],
+            "sim::compile rejects removing an `ev_uptime: expected` buff"
+        );
+        let n = self.buffs[bi].instances.len();
+        let pos = match usize::try_from(rank.unsigned_abs()) {
+            Ok(k) if (1..=n).contains(&k) => {
+                if rank > 0 {
+                    k - 1
+                } else {
+                    n - k
+                }
+            }
+            _ => return Ok(()),
+        };
+        if n == 1 {
+            return self.remove_buff(bi);
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            let inst = &self.buffs[bi].instances;
+            inst[a]
+                .expire_at
+                .partial_cmp(&inst[b].expire_at)
+                .expect("expiries are finite (see Sim::schedule)")
+        });
+        self.end_instance(bi, order[pos])
+    }
+
+    /// End instance `i` of `bi`, which has two or more: one state change;
+    /// the generation bump stales the pending `BuffExpire`, and a fresh
+    /// one is scheduled at the survivors' earliest expiry.
+    fn end_instance(&mut self, bi: usize, i: usize) -> Result<(), PlanError> {
         self.flush_before_change();
         self.flush_stacks(bi);
         self.buffs[bi].instances.remove(i);
@@ -6407,6 +6454,9 @@ impl<'a> Sim<'a, '_> {
                 CompiledEffect::CastAction(ai) => self.free_cast(ai, FreeBy::Proc(pi))?,
                 CompiledEffect::RemoveBuff(bi) => self.remove_buff(bi)?,
                 CompiledEffect::RemoveStack(bi) => self.remove_stack(bi)?,
+                CompiledEffect::RemoveInstance { buff, rank } => {
+                    self.remove_instance(buff, rank)?
+                }
                 CompiledEffect::ExtendBuff(ei) => self.extend_buff(ei)?,
                 CompiledEffect::DelayedCast(di) => {
                     let d = sim_plan.delayed_casts[di];
