@@ -1131,6 +1131,14 @@ struct BuffInstance {
     /// does not tick at all — [`Sim::snapshot_total`] is the sole reader
     /// and only a snapshot buff reaches it.
     snapshot_rate: f64,
+    /// This instance's serial within its buff: what a per-instance
+    /// periodic tick ([`crate::simdef::PeriodicDef::per_instance`]) names
+    /// to find it. Unique for the run.
+    id: u64,
+    /// A per-instance periodic clock's last tick (or its start), and the
+    /// period its pending tick was scheduled with. Unused otherwise.
+    tick_last: f64,
+    tick_period: f64,
 }
 
 /// Salt naming the sampled-tick side streams ([`Pcg32::split`]); buff
@@ -1363,6 +1371,8 @@ struct BuffRt {
     /// otherwise): the tick clock's generation, bumped when the window
     /// closes, staling the pending [`Event::PeriodicTick`].
     periodic_generation: u64,
+    /// The last instance id handed out ([`BuffInstance::id`]).
+    next_instance_id: u64,
     /// The last tick's instant (or the clock's start).
     periodic_last: f64,
     /// The period the pending tick was scheduled with.
@@ -1938,6 +1948,7 @@ impl<'a> Sim<'a, '_> {
                     age_generation: 0,
                     age_scheduled: None,
                     periodic_generation: 0,
+                    next_instance_id: 0,
                     periodic_last: 0.0,
                     periodic_period: 0.0,
                     bank: 0.0,
@@ -2891,9 +2902,14 @@ impl<'a> Sim<'a, '_> {
         self.buffs[bi].generation += 1;
         let generation = self.buffs[bi].generation;
 
+        self.buffs[bi].next_instance_id += 1;
+        let fresh_id = self.buffs[bi].next_instance_id;
         let fresh = BuffInstance {
             expire_at,
             snapshot_rate: incoming_rate,
+            id: fresh_id,
+            tick_last: now,
+            tick_period: 0.0,
         };
         match policy {
             // One instance, its expiry reset — the binary buff.
@@ -3020,8 +3036,12 @@ impl<'a> Sim<'a, '_> {
         }
         // A periodic buff's tick clock starts with its window (0 → 1),
         // its period read against the world that now has it up.
-        if before == 0 && self.sim_plan.buffs[bi].periodic.is_some() {
-            self.schedule_periodic_tick(bi)?;
+        match self.sim_plan.buffs[bi].periodic.as_ref() {
+            // Each instance its own clock: `add_independent` always pushed
+            // `fresh`.
+            Some(pd) if pd.per_instance => self.schedule_instance_tick(bi, fresh_id)?,
+            Some(_) if before == 0 => self.schedule_periodic_tick(bi)?,
+            _ => {}
         }
         if self.sim_plan.buffs[bi].bank.is_some() {
             return Ok(());
@@ -3543,7 +3563,23 @@ impl<'a> Sim<'a, '_> {
         // tick first, while it is still up. Should that tick re-apply the
         // buff (a new generation, its own expiry scheduled), this sweep
         // is stale; otherwise recount what expires.
-        if expiring == self.buffs[bi].instances.len() && self.sim_plan.buffs[bi].periodic.is_some()
+        let per_instance = self.sim_plan.buffs[bi]
+            .periodic
+            .as_ref()
+            .is_some_and(|pd| pd.per_instance);
+        if per_instance && expiring > 0 {
+            // Each expiring instance pays its own partial tick, while up.
+            self.instance_partial_ticks(bi)?;
+            if self.buffs[bi].instances.is_empty() || self.buffs[bi].generation != generation {
+                return Ok(());
+            }
+            expiring = self.buffs[bi]
+                .instances
+                .iter()
+                .filter(|i| i.expire_at <= now)
+                .count();
+        } else if expiring == self.buffs[bi].instances.len()
+            && self.sim_plan.buffs[bi].periodic.is_some()
         {
             self.periodic_partial_tick(bi)?;
             if self.buffs[bi].instances.is_empty() || self.buffs[bi].generation != generation {
@@ -6689,6 +6725,21 @@ impl<'a> Sim<'a, '_> {
     /// still open) schedule the next tick. Returns whether anything
     /// happened (a stale tick decides nothing).
     fn periodic_tick(&mut self, bi: usize, generation: u64) -> Result<bool, PlanError> {
+        let pd = self.sim_plan.buffs[bi]
+            .periodic
+            .as_ref()
+            .expect("only a periodic buff schedules a PeriodicTick");
+        if pd.per_instance {
+            // `generation` is the instance's id: gone means stale.
+            if !self.buffs[bi].instances.iter().any(|i| i.id == generation) {
+                return Ok(false);
+            }
+            self.free_cast(pd.action, FreeBy::Periodic(bi))?;
+            if self.buffs[bi].instances.iter().any(|i| i.id == generation) {
+                self.schedule_instance_tick(bi, generation)?;
+            }
+            return Ok(true);
+        }
         if self.buffs[bi].instances.is_empty() || self.buffs[bi].periodic_generation != generation {
             return Ok(false);
         }
@@ -6703,6 +6754,52 @@ impl<'a> Sim<'a, '_> {
             self.schedule_periodic_tick(bi)?;
         }
         Ok(true)
+    }
+
+    /// Schedule instance `id` of per-instance periodic buff `bi`'s next
+    /// tick one period (evaluated now) from now.
+    fn schedule_instance_tick(&mut self, bi: usize, id: u64) -> Result<(), PlanError> {
+        let period = self.periodic_period(bi)?;
+        let now = self.time;
+        if let Some(inst) = self.buffs[bi].instances.iter_mut().find(|i| i.id == id) {
+            inst.tick_last = now;
+            inst.tick_period = period;
+        }
+        self.schedule(
+            now + period,
+            Event::PeriodicTick {
+                buff: bi,
+                generation: id,
+            },
+        )
+    }
+
+    /// Every instance of per-instance periodic buff `bi` expiring now pays
+    /// its partial last tick (when `partial`), one at a time, each while
+    /// it is still up. A tick's own effects may change the instance list,
+    /// so each pass looks the next one up afresh; an instance is paid once
+    /// (its clock then reads `now`).
+    fn instance_partial_ticks(&mut self, bi: usize) -> Result<(), PlanError> {
+        let pd = self.sim_plan.buffs[bi]
+            .periodic
+            .as_ref()
+            .expect("a per-instance periodic buff");
+        if !pd.partial {
+            return Ok(());
+        }
+        let now = self.time;
+        while let Some(inst) = self.buffs[bi]
+            .instances
+            .iter_mut()
+            .find(|i| i.expire_at <= now && i.tick_last < now)
+        {
+            let share = (now - inst.tick_last) / inst.tick_period;
+            inst.tick_last = now;
+            if share > 1e-9 {
+                self.free_cast_scaled(pd.action, FreeBy::Periodic(bi), share.min(1.0))?;
+            }
+        }
+        Ok(())
     }
 
     /// Periodic buff `bi`'s window is closing by expiry now: pay its

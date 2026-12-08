@@ -2737,6 +2737,32 @@ pub struct PeriodicDef {
     /// Whether an expiry pays a partial last tick (see the type docs).
     #[serde(default)]
     pub partial: bool,
+    /// One clock PER INSTANCE instead of one per buff: every instance of
+    /// an `add_independent` buff ticks on its own clock, a summoned pet
+    /// each of whose attacks is a tick, several alive at once.
+    ///
+    /// # Default
+    ///
+    /// `false`: one clock per buff (see the type docs), unchanged.
+    ///
+    /// # Evaluation instants
+    ///
+    /// Each instance's clock starts at ITS application (first tick one
+    /// `period` later, `period` read then, with the instance up), runs
+    /// on its own (`period` read again after each of its ticks) and stops
+    /// when that instance ends: expiry, [`EffectDef::RemoveStack`],
+    /// [`EffectDef::RemoveBuff`], or eviction at `max_stacks`. With
+    /// `partial`, each instance's EXPIRY pays its own partial last tick,
+    /// `(now − its last tick) / its period`, while it is still up; a
+    /// removal or an eviction pays none.
+    ///
+    /// # Interactions
+    ///
+    /// Requires `on_reapply: "add_independent"` (a compile error
+    /// otherwise): only that policy gives each application its own
+    /// window. Every other rule of the type docs applies per instance.
+    #[serde(default)]
+    pub per_instance: bool,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this buff.
@@ -2746,7 +2772,8 @@ pub struct PeriodicDef {
 
 impl PeriodicDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["action", "period", "partial"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
+        &["action", "period", "partial", "per_instance"];
 }
 
 /// A rolling damage bank on a buff ([`BuffDef::bank`]): hits deposit

@@ -520,6 +520,8 @@ pub struct CompiledPeriodic {
     pub period: CompiledValue,
     /// Whether an expiry pays a partial last tick.
     pub partial: bool,
+    /// One clock per instance ([`crate::simdef::PeriodicDef::per_instance`]).
+    pub per_instance: bool,
 }
 
 /// One compiled [`crate::simdef::BankDef`]: the deposit objective
@@ -2344,7 +2346,15 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                             .into(),
                     ));
                 }
+                if pd.per_instance && b.on_reapply != ReapplyPolicy::AddIndependent {
+                    return Err(fail(
+                        "`per_instance` needs `on_reapply: \"add_independent\"` (one \
+                         window per application)"
+                            .into(),
+                    ));
+                }
                 Some(CompiledPeriodic {
+                    per_instance: pd.per_instance,
                     action,
                     period: compile_value(&pd.period, &syms, || {
                         format!("buff `{name}` periodic period")
