@@ -34,6 +34,7 @@ impl<'a> SimEvent<'a> {
             | SimEventKind::SegmentStarted { .. }
             | SimEventKind::CastLanded { damage: None, .. }
             | SimEventKind::CastCancelled { .. }
+            | SimEventKind::CastChained { .. }
             | SimEventKind::ProcFired { .. } => (player, None),
             SimEventKind::BuffChanged { cast_id, .. }
             | SimEventKind::ExpectedBuffChanged { cast_id, .. } => (cast_id.and(player), None),
@@ -94,6 +95,14 @@ pub enum SimEventKind<'a> {
     CastCancelled {
         cast_id: u64,
         segments_landed: u32,
+        replacement: &'a str,
+    },
+    /// A rotation rule's chain cut a segmented cast after this many
+    /// landings; the replacement carries the unlanded segments.
+    CastChained {
+        cast_id: u64,
+        segments_landed: u32,
+        segments_carried: u32,
         replacement: &'a str,
     },
     /// A proc fired from a landing, immediately before its effects execute.

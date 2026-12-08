@@ -1652,6 +1652,10 @@ struct Sim<'a, 'sink> {
     /// idle / unsegmented). Incremented at each landing BEFORE that
     /// landing's measure; feeds the reserved sim word `segments_done`.
     segments_done: u32,
+    /// Segments a chain ([`crate::simdef::Rule::chain`]) carries into
+    /// the cast it is about to begin: set by [`Sim::try_chain`], taken
+    /// by [`Sim::begin_cast`], `0` otherwise.
+    chain_carry: u32,
     /// Index (into [`SimPlan::rules`]) of the rotation rule that started
     /// the in-flight cast — or, between casts, the most recent one. Set
     /// immediately BEFORE every rotation [`Sim::begin_cast`] (by
@@ -1847,6 +1851,7 @@ impl<'a> Sim<'a, '_> {
             gcd_ready_at: 0.0,
             segments_total: 0,
             segments_done: 0,
+            chain_carry: 0,
             cast_rule: None,
             pending_snapshot: None,
             impact_deposits: Vec::new(),
@@ -4411,6 +4416,102 @@ impl<'a> Sim<'a, '_> {
         Ok(Some((cd_ready, afford?)))
     }
 
+    /// The definition index of landing `i` of `action`'s in-flight cast:
+    /// `i` itself, or the LAST segment for a segment a chain carried in
+    /// ([`crate::simdef::Rule::chain`]).
+    fn segment_def(&self, action: usize, i: usize) -> usize {
+        i.min(self.sim_plan.actions[action].segments.len() - 1)
+    }
+
+    /// The chain check ([`crate::simdef::Rule::chain`]), run by
+    /// [`Sim::land_segment`] at each NON-LAST boundary of `action`'s
+    /// in-flight cast, after that landing's whole transaction and before
+    /// the player-cancel check. Returns `true` if the cast was cut and a
+    /// chained cast began (the caller must then stop).
+    ///
+    /// - Only if the cast's starting rule chains, and — at a boundary
+    ///   with more than one segment left — its `chain_if` holds here
+    ///   (the last boundary needs none). Never at the horizon instant.
+    /// - The rotation is scanned as a decision would, in rank order down
+    ///   to the chain set's lowest rule, through
+    ///   [`Sim::rule_gates_with`] (`when` → cooldown → cost, cost with
+    ///   both segment words 0, under the GCD lock). If the first
+    ///   eligible rule casts an action of the chain set, that action
+    ///   begins at once under the set's rule naming it, carrying the
+    ///   unlanded segments; any other action means no chain.
+    /// - The cut cast ends as a cancel does, but counts no `cancelled`.
+    ///
+    /// Draws no RNG: EV and Monte Carlo apply the same rule.
+    fn try_chain(&mut self, action: usize) -> Result<bool, PlanError> {
+        let Some(ridx) = self.cast_rule else {
+            return Ok(false);
+        };
+        let sim_plan = self.sim_plan;
+        let rule = &sim_plan.rules[ridx];
+        debug_assert_eq!(rule.action, action, "the in-flight cast is its rule's");
+        let now = self.time;
+        if !rule.chain || now >= self.duration {
+            return Ok(false);
+        }
+        let carry = self.segments_total - self.segments_done;
+        self.refresh_time_varying_slots();
+        if carry > 1 {
+            let Some(gate) = &rule.chain_if else {
+                return Ok(false);
+            };
+            if gate.reads_objectives {
+                self.fill_objective_slots(ObjectiveWorld::Plain, "at a segment boundary")?;
+            }
+            if gate.eval(&self.scratch.slots) == 0.0 {
+                return Ok(false);
+            }
+        }
+        let last = *rule
+            .chain_set
+            .last()
+            .expect("a chaining rule has a chain set");
+        for wi in 0..=last {
+            let Some((cd_ready, afford)) =
+                self.rule_gates_with(wi, now, "at a segment boundary", true, GcdLock::Holds)?
+            else {
+                continue;
+            };
+            if !gates_pass_now(cd_ready, afford, now) {
+                continue;
+            }
+            // The decision's pick must cast an action of the chain set
+            // (by action, not rule: a lower-ranked line casting the same
+            // channel counts); the recast is owned by the set's rule
+            // naming it. Otherwise no chain: the pick waits for the
+            // decision at the cast's end.
+            let act = sim_plan.rules[wi].action;
+            let Some(&owner) = rule
+                .chain_set
+                .iter()
+                .find(|&&c| sim_plan.rules[c].action == act)
+            else {
+                return Ok(false);
+            };
+            if let Some(cast_id) = self.traced_cast_id() {
+                self.emit(SimEventKind::CastChained {
+                    cast_id,
+                    segments_landed: self.segments_done,
+                    segments_carried: carry,
+                    replacement: &sim_plan.actions[act].name,
+                });
+            }
+            self.mid_cast = false;
+            self.in_flight = None;
+            self.segments_done = 0;
+            self.segments_total = 0;
+            self.chain_carry = carry;
+            self.cast_rule = Some(owner);
+            self.begin_cast(act)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// The player-cancel check (slice 5, spec §5.3), run by
     /// [`Sim::land_segment`] at each NON-LAST segment boundary of
     /// `action`'s in-flight cast — after that landing's whole transaction
@@ -4629,7 +4730,10 @@ impl<'a> Sim<'a, '_> {
         // cast. Segment 0 starts now.
         let Some(cast_time) = sim_plan.actions[action].cast_time.as_ref() else {
             self.mid_cast = true;
-            self.segments_total = self.sim_plan.actions[action].segments.len() as u32;
+            // A chained cast also lands the cut cast's unlanded segments,
+            // as copies of its own last one (`Sim::segment_def`).
+            self.segments_total = self.sim_plan.actions[action].segments.len() as u32
+                + std::mem::take(&mut self.chain_carry);
             self.segments_done = 0;
             if !self.start_segment(action, 0)? {
                 self.land_segment(action, 0)?;
@@ -4694,7 +4798,7 @@ impl<'a> Sim<'a, '_> {
         let now = self.time;
         self.refresh_time_varying_slots();
         let sim_plan = self.sim_plan;
-        let seg = &sim_plan.actions[action].segments[segment];
+        let seg = &sim_plan.actions[action].segments[self.segment_def(action, segment)];
         if seg.duration.reads_objectives() {
             self.fill_objective_slots(
                 ObjectiveWorld::Part(action, Part::Segment(segment)),
@@ -4747,7 +4851,9 @@ impl<'a> Sim<'a, '_> {
     ///
     /// [`SimDefaults::interrupt_before_landing`]: crate::simdef::SimDefaults::interrupt_before_landing
     fn land_segment(&mut self, action: usize, segment: usize) -> Result<(), PlanError> {
-        let n = self.sim_plan.actions[action].segments.len();
+        // The in-flight cast's count, carried segments included (the
+        // last landing resets `segments_total`, so read it first).
+        let n = self.segments_total as usize;
         let before = self.sim_plan.interrupt_before_landing;
         let mut segment = segment;
         loop {
@@ -4766,7 +4872,10 @@ impl<'a> Sim<'a, '_> {
                 self.cast_rule = None;
                 return Ok(());
             }
-            if (!before && self.try_cancel(action)?) || self.start_segment(action, next)? {
+            if self.try_chain(action)?
+                || (!before && self.try_cancel(action)?)
+                || self.start_segment(action, next)?
+            {
                 return Ok(());
             }
             segment = next;
@@ -4804,10 +4913,7 @@ impl<'a> Sim<'a, '_> {
         let now = self.time;
         let (first, last) = match part {
             Part::Whole => (true, true),
-            Part::Segment(i) => (
-                i == 0,
-                i + 1 == self.sim_plan.actions[action].segments.len(),
-            ),
+            Part::Segment(i) => (i == 0, i + 1 == self.segments_total as usize),
         };
         // A `cast_start` snapshot captured at this part's start, if any —
         // taken FIRST, so nothing later in this transaction (a proc's
@@ -5080,7 +5186,7 @@ impl<'a> Sim<'a, '_> {
         let a = &self.sim_plan.actions[action];
         match part {
             Part::Whole => a.damage.as_ref(),
-            Part::Segment(i) => a.segments[i].damage.as_ref(),
+            Part::Segment(i) => a.segments[self.segment_def(action, i)].damage.as_ref(),
         }
     }
 
@@ -5089,7 +5195,7 @@ impl<'a> Sim<'a, '_> {
         let a = &self.sim_plan.actions[action];
         match part {
             Part::Whole => &a.effects,
-            Part::Segment(i) => &a.segments[i].effects,
+            Part::Segment(i) => &a.segments[self.segment_def(action, i)].effects,
         }
     }
 
@@ -5099,7 +5205,7 @@ impl<'a> Sim<'a, '_> {
         let a = &self.sim_plan.actions[action];
         match part {
             Part::Whole => a.measure,
-            Part::Segment(i) => a.segments[i].measure,
+            Part::Segment(i) => a.segments[self.segment_def(action, i)].measure,
         }
     }
 
@@ -5185,7 +5291,7 @@ impl<'a> Sim<'a, '_> {
         let runs_action_effects = match part {
             Part::Whole => false,
             Part::Segment(i) => {
-                i + 1 == self.sim_plan.actions[action].segments.len()
+                i + 1 == self.segments_total as usize
                     && !self.sim_plan.actions[action].effects.is_empty()
             }
         };
@@ -7009,6 +7115,9 @@ mod tests {
                 interrupt_if: None,
                 interrupt_immediate: false,
                 while_casting: false,
+                chain: false,
+                chain_if: None,
+                chain_group: None,
                 extra: Default::default(),
                 action: "filler".into(),
                 when: None,
@@ -7136,6 +7245,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -7220,6 +7332,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "spender".into(),
                     when: None,
@@ -7279,6 +7394,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "nova".into(),
                     when: None,
@@ -7374,6 +7492,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "spender".into(),
                         when: None,
@@ -7383,6 +7504,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "generator".into(),
                         when: None,
@@ -7448,6 +7572,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "beam".into(),
                     when: None,
@@ -7627,6 +7754,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "charge_gen".into(),
                     when: None,
@@ -7636,6 +7766,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -7718,6 +7851,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -7829,6 +7965,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "spender".into(),
                     when: None,
@@ -7984,6 +8123,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "empower".into(),
                         when: None,
@@ -7993,6 +8135,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -8096,6 +8241,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "a".into(),
                     when: Some("buff.x == 1".into()),
@@ -8176,6 +8324,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "instant_nop".into(),
                     when: None,
@@ -8338,6 +8489,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "empower".into(),
                         when: None,
@@ -8347,6 +8501,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -8435,6 +8592,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -8532,6 +8692,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -8684,6 +8847,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -8813,6 +8979,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -9151,6 +9320,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -9268,6 +9440,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "spam".into(),
                         when: None,
@@ -9372,6 +9547,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "trigger".into(),
                     when: None,
@@ -9446,6 +9624,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -9521,6 +9702,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -9747,6 +9931,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -9911,6 +10098,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "strike".into(),
                     when: None,
@@ -10555,6 +10745,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -10674,6 +10867,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "spend".into(),
                     when: None,
@@ -11022,6 +11218,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "charge_gen".into(),
                         when: None,
@@ -11031,6 +11230,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "nuke".into(),
                         when: Some("stacks.charge >= 3".into()),
@@ -11040,6 +11242,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -11179,6 +11384,9 @@ mod tests {
                 interrupt_if: None,
                 interrupt_immediate: false,
                 while_casting: false,
+                chain: false,
+                chain_if: None,
+                chain_group: None,
                 extra: Default::default(),
                 action: action.into(),
                 when: Some("time >= 2".into()),
@@ -11191,6 +11399,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "charge_gen".into(),
                         when: None,
@@ -11202,6 +11413,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -11616,6 +11830,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "opener".into(),
                         when: None,
@@ -11625,6 +11842,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -12556,6 +12776,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: action.into(),
                     when: None,
@@ -13788,6 +14011,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "a".into(),
                         when: Some("casts.a == casts.b".into()),
@@ -13797,6 +14023,9 @@ mod tests {
                         interrupt_if: None,
                         interrupt_immediate: false,
                         while_casting: false,
+                        chain: false,
+                        chain_if: None,
+                        chain_group: None,
                         extra: Default::default(),
                         action: "b".into(),
                         when: None,
@@ -14377,6 +14606,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -17299,6 +17531,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "venom".into(),
                     when: None,
@@ -17523,6 +17758,9 @@ mod tests {
                             interrupt_if: None,
                             interrupt_immediate: false,
                             while_casting: false,
+                            chain: false,
+                            chain_if: None,
+                            chain_group: None,
                             extra: Default::default(),
                             action: "venom".into(),
                             when: None,
@@ -17532,6 +17770,9 @@ mod tests {
                             interrupt_if: None,
                             interrupt_immediate: false,
                             while_casting: false,
+                            chain: false,
+                            chain_if: None,
+                            chain_group: None,
                             extra: Default::default(),
                             action: "filler".into(),
                             when: None,
@@ -17643,6 +17884,9 @@ mod tests {
                     interrupt_if: None,
                     interrupt_immediate: false,
                     while_casting: false,
+                    chain: false,
+                    chain_if: None,
+                    chain_group: None,
                     extra: Default::default(),
                     action: "shout".into(),
                     when: None,
@@ -19446,6 +19690,306 @@ mod tests {
                     "seed {seed}: pooled mean of {per_iter:?}"
                 );
             }
+        }
+
+        // ==============================================================
+        // Channel chains (`chain`, `chain_if`, `chain_group`).
+        //
+        // Shared fixture: `drip` = `[0.25 → 100, 1.0 → 100, 1.0 → 300]`
+        // (2.25 s per cast), `fast` = `[0.25 → 50] × 3`, `jab` as above,
+        // EV. A chained cast lands its own segments, then the cut cast's
+        // unlanded ones, each a copy of its own LAST segment.
+        // ==============================================================
+
+        const DRIP: &str = r#"{ "segments": [
+            { "duration": 0.25, "damage": { "stats": { "dmg": 100 } } },
+            { "duration": 1.0, "damage": { "stats": { "dmg": 100 } } },
+            { "duration": 1.0, "damage": { "stats": { "dmg": 300 } } } ] }"#;
+        const FAST: &str = r#"{ "segments": [
+            { "duration": 0.25, "damage": { "stats": { "dmg": 50 } } },
+            { "duration": 0.25, "damage": { "stats": { "dmg": 50 } } },
+            { "duration": 0.25, "damage": { "stats": { "dmg": 50 } } } ] }"#;
+
+        fn chain_simdef() -> String {
+            format!(
+                r#"{{ "actions": {{ "drip": {DRIP}, "fast": {FAST}, "jab": {JAB} }},
+                      "damage_objective": "hit" }}"#
+            )
+        }
+
+        // --------------------------------------------------------------
+        // `chain: true`, weight 5:
+        //   drip A 0: lands 0.25, 1.25 (one segment left) → CHAINED;
+        //   drip B 1.25, 3 + 1 segments: 1.5, 2.5, 3.5 (one left) →
+        //     CHAINED;
+        //   drip C 3.5, 3 + 1: 3.75, 4.75; 5.75 is past the horizon.
+        //   200 + (100 + 100 + 300) + 200 = 900, casts 3, cancelled 0.
+        // Without (the contrast): A 0.25, 1.25, 2.25; B 2.5, 3.5, 4.5;
+        //   C 4.75 → 500 + 500 + 100 = 1100, casts 3.
+        // --------------------------------------------------------------
+        #[test]
+        fn a_chain_recasts_at_the_last_boundary_and_carries_the_rest() {
+            let def = chain_simdef();
+            let r = cancel_ev(&def, r#"[ { "action": "drip", "chain": true } ]"#, 5.0);
+            assert_total(&r, 900.0, "chain");
+            assert_eq!(r.actions["drip"].casts, 3);
+            assert_eq!(r.actions["drip"].cancelled, 0);
+            let r = cancel_ev(&def, r#"[ { "action": "drip" } ]"#, 5.0);
+            assert_total(&r, 1100.0, "no chain");
+            assert_eq!(r.actions["drip"].casts, 3);
+        }
+
+        // --------------------------------------------------------------
+        // The chain needs the rule eligible: `when: "casts.drip < 2"`,
+        // jab below, weight 5:
+        //   drip A 0: 0.25 (casts 1), 1.25 → CHAINED;
+        //   drip B 1.25, 4 segments: 1.5 (casts 2), 2.5, 3.5 — `when`
+        //     now false, no chain — and the CARRIED copy of the last
+        //     segment, 4.5 (300);
+        //   jab 4.5–4.75.
+        //   200 + (100 + 100 + 300 + 300) + 50 = 1050, drip casts 2.
+        // --------------------------------------------------------------
+        #[test]
+        fn a_carried_segment_is_a_copy_of_the_last_and_the_chain_needs_its_gates() {
+            let def = chain_simdef();
+            let r = cancel_ev(
+                &def,
+                r#"[ { "action": "drip", "when": "casts.drip < 2", "chain": true },
+                     { "action": "jab" } ]"#,
+                5.0,
+            );
+            assert_total(&r, 1050.0, "gated chain");
+            assert_eq!(r.actions["drip"].casts, 2);
+            assert_eq!(r.actions["jab"].casts, 1);
+        }
+
+        // --------------------------------------------------------------
+        // `chain_if` also chains at an EARLIER boundary, carrying every
+        // unlanded segment. `chain_if: "casts.drip == 2"`, weight 4.5:
+        //   drip A 0: 0.25 (casts 1; `chain_if` false), 1.25 → CHAINED
+        //     (the last boundary needs no `chain_if`);
+        //   drip B 1.25, 4 segments: 1.5 (casts 2, three left) →
+        //     CHAINED early;
+        //   drip C 1.5, 3 + 3: 1.75, 2.75, 3.75; 4.75 is past 4.5.
+        //   200 + 100 + (100 + 100 + 300) = 800.
+        // Without `chain_if` (plain chain): A 0.25, 1.25; B 1.5, 2.5,
+        //   3.5; C 3.75 → 200 + 500 + 100 = 800 too, so the contrast
+        //   is the unchained 1000 (A 500; B 2.5, 3.5, 4.5 → 500).
+        // --------------------------------------------------------------
+        #[test]
+        fn chain_if_chains_early_and_carries_every_unlanded_segment() {
+            let def = chain_simdef();
+            let r = cancel_ev(
+                &def,
+                r#"[ { "action": "drip", "chain": true, "chain_if": "casts.drip == 2" } ]"#,
+                4.5,
+            );
+            assert_total(&r, 800.0, "chain_if");
+            assert_eq!(r.actions["drip"].casts, 3);
+            let r = cancel_ev(&def, r#"[ { "action": "drip" } ]"#, 4.5);
+            assert_total(&r, 1000.0, "no chain");
+        }
+
+        // --------------------------------------------------------------
+        // `chain_if` is read at each boundary: `segments_remain >= 2`
+        // lets it act at any non-last boundary with two left. Weight
+        // 2: drip A 0: 0.25 (two left) → CHAINED early, carrying 2;
+        //   drip B 0.25, 5 segments: 0.5 (four left) → CHAINED, carrying
+        //   4; drip C 0.5, 7: 0.75 → CHAINED ... every 0.25 s a fresh
+        //   first segment: 8 landings × 100 = 800, casts 8.
+        // --------------------------------------------------------------
+        #[test]
+        fn chain_if_reads_the_boundarys_segment_words() {
+            let def = chain_simdef();
+            let r = cancel_ev(
+                &def,
+                r#"[ { "action": "drip", "chain": true, "chain_if": "segments_remain >= 2" } ]"#,
+                2.0,
+            );
+            assert_total(&r, 800.0, "every boundary");
+            assert_eq!(r.actions["drip"].casts, 8);
+        }
+
+        // --------------------------------------------------------------
+        // `chain_group`: a chain may begin any rule of the group. Rules
+        // `[fast (when "casts.drip >= 1 and casts.fast == 0"), drip]`,
+        // both `chain`, weight 3:
+        //   drip A 0 (fast not yet eligible): 0.25, 1.25 → the scan's
+        //     first eligible rule is fast, in the group → CHAINED;
+        //   fast B 1.25, 3 + 1: 1.5, 1.75, 2.0 → fast's `when` is now
+        //     false, drip → CHAINED;
+        //   drip C 2.0, 3 + 1: 2.25; 3.25 is past the horizon.
+        //   200 + 150 + 100 = 450, drip casts 2, fast casts 1.
+        // Without the group fast is outside drip's set, so it blocks
+        //   the chain at 1.25: A 0.25, 1.25, 2.25 (500); fast 2.5,
+        //   2.75, 3.0 (150) → 650, drip casts 1.
+        // --------------------------------------------------------------
+        #[test]
+        fn a_chain_group_chains_into_any_of_its_rules() {
+            let def = chain_simdef();
+            let rules = |group: &str| {
+                format!(
+                    r#"[ {{ "action": "fast", "when": "and(casts.drip >= 1, casts.fast == 0)",
+                            "chain": true {group} }},
+                         {{ "action": "drip", "chain": true {group} }} ]"#
+                )
+            };
+            let r = cancel_ev(&def, &rules(r#", "chain_group": "g""#), 3.0);
+            assert_total(&r, 450.0, "group");
+            assert_eq!(r.actions["drip"].casts, 2);
+            assert_eq!(r.actions["fast"].casts, 1);
+            let r = cancel_ev(&def, &rules(""), 3.0);
+            assert_total(&r, 650.0, "no group");
+            assert_eq!(r.actions["drip"].casts, 1);
+            assert_eq!(r.actions["fast"].casts, 1);
+        }
+
+        // --------------------------------------------------------------
+        // The chain passes the rule's COOLDOWN gate too: drip with
+        // `cooldown: 2` (armed at cast start), `chain`, weight 5:
+        //   A 0 (ready 2): 0.25, 1.25 — not ready, no chain — 2.25;
+        //   B 2.25 (ready 4.25): 2.5, 3.5 — not ready — 4.5;
+        //   C 4.5: 4.75 → 500 + 500 + 100 = 1100, the unchained
+        //   timeline (a chain ignoring the cooldown would be 900).
+        // --------------------------------------------------------------
+        #[test]
+        fn a_chain_waits_for_the_cooldown() {
+            let drip = DRIP.replacen('{', r#"{ "cooldown": 2.0,"#, 1);
+            let def =
+                format!(r#"{{ "actions": {{ "drip": {drip} }}, "damage_objective": "hit" }}"#);
+            let r = cancel_ev(&def, r#"[ { "action": "drip", "chain": true } ]"#, 5.0);
+            assert_total(&r, 1100.0, "cooldown");
+            assert_eq!(r.actions["drip"].casts, 3);
+        }
+
+        // --------------------------------------------------------------
+        // A boundary AT the horizon does not chain (the chained cast
+        // could not begin there). `zip` = `[0 → 50, 1.0 → 50]` (its first
+        // segment instant), grouped above drip with `when: "casts.drip
+        // >= 1"`, weight 1.25: drip A 0.25, 1.25 = the horizon, one
+        // left — no chain → 200, zip casts 0. (Chaining there would land
+        // zip's instant segment at the horizon → 250.)
+        // --------------------------------------------------------------
+        #[test]
+        fn no_chain_begins_a_cast_at_the_horizon() {
+            let zip = r#"{ "segments": [
+                { "duration": 0, "damage": { "stats": { "dmg": 50 } } },
+                { "duration": 1.0, "damage": { "stats": { "dmg": 50 } } } ] }"#;
+            let def = format!(
+                r#"{{ "actions": {{ "drip": {DRIP}, "zip": {zip} }}, "damage_objective": "hit" }}"#
+            );
+            let r = cancel_ev(
+                &def,
+                r#"[ { "action": "zip", "when": "casts.drip >= 1", "chain": true, "chain_group": "g" },
+                     { "action": "drip", "chain": true, "chain_group": "g" } ]"#,
+                1.25,
+            );
+            assert_total(&r, 200.0, "horizon");
+            assert_eq!(r.actions["zip"].casts, 0);
+        }
+
+        // --------------------------------------------------------------
+        // A higher eligible rule outside the chain set means no chain:
+        // the decision would pick it. Rules `[jab, drip chain]`, weight 5:
+        //   jab 0–0.25 (ready 2);
+        //   drip A 0.25: 0.5, 1.5 — jab not ready, drip next → CHAINED;
+        //   drip B 1.5, 4 segments: 1.75, 2.75, 3.75 — jab ready → no
+        //     chain — and the carried copy, 4.75 (300);
+        //   jab 4.75–5.0 (the horizon).
+        //   50 + 200 + (100 + 100 + 300 + 300) + 50 = 1100. (Chaining
+        //   past the ready jab: B cut at 3.75, C 4.0, 5.0 → 950.)
+        // --------------------------------------------------------------
+        #[test]
+        fn a_ready_higher_rule_blocks_the_chain() {
+            let def = chain_simdef();
+            let r = cancel_ev(
+                &def,
+                r#"[ { "action": "jab" }, { "action": "drip", "chain": true } ]"#,
+                5.0,
+            );
+            assert_total(&r, 1100.0, "jab first");
+            assert_eq!(r.actions["drip"].casts, 2);
+            assert_eq!(r.actions["jab"].casts, 2);
+        }
+
+        // --------------------------------------------------------------
+        // The decision is matched by ACTION: a higher line casting the
+        // same channel chains it, and the recast stays the chaining
+        // rule's. Rules `[drip (when "casts.drip == 1"), drip chain]`,
+        // weight 5:
+        //   drip A 0 (rule 1; rule 0 false at casts 0): 0.25 (casts 1),
+        //     1.25 → rule 0 is first eligible, casting drip → CHAINED,
+        //     owned by rule 1;
+        //   drip B 1.25: 1.5, 2.5, 3.5 → rule 1 → CHAINED;
+        //   drip C 3.5: 3.75, 4.75 → 900, the plain-chain timeline.
+        // Matched by rule, rule 0 would block it: A 0.25, 1.25, 2.25;
+        //   B (rule 0) 2.5, 3.5, 4.5; C 4.75 → 1100. Owned by rule 0, B
+        //   would not chain at 3.5: B 2.5, 3.5, 4.5 (the copy) → 1000.
+        // --------------------------------------------------------------
+        #[test]
+        fn the_chain_matches_the_decision_by_action() {
+            let def = chain_simdef();
+            let r = cancel_ev(
+                &def,
+                r#"[ { "action": "drip", "when": "casts.drip == 1" },
+                     { "action": "drip", "chain": true } ]"#,
+                5.0,
+            );
+            assert_total(&r, 900.0, "same action higher");
+            assert_eq!(r.actions["drip"].casts, 3);
+        }
+
+        // Monte Carlo draws nothing for a chain: the 900 timeline.
+        #[test]
+        fn monte_carlo_chains_like_ev() {
+            let def = chain_simdef();
+            let r = cancel_run(
+                &def,
+                r#"[ { "action": "drip", "chain": true } ]"#,
+                5.0,
+                Mode::MonteCarlo {
+                    iterations: 3,
+                    seed: 1,
+                },
+            )
+            .unwrap();
+            assert_total(&r, 900.0, "mc chain");
+            assert_eq!(r.actions["drip"].casts, 3);
+        }
+
+        /// The compile error for `rules_json` over the chain fixture.
+        fn chain_error(rules_json: &str) -> String {
+            let plan = seg_plan();
+            let simdef: SimDef = serde_json::from_str(&chain_simdef()).unwrap();
+            let rotation: Rotation =
+                serde_json::from_str(&format!(r#"{{ "rules": {rules_json} }}"#)).unwrap();
+            sim_compile(&plan, &simdef, &rotation).unwrap_err().what
+        }
+
+        #[test]
+        fn chain_fields_fail_closed() {
+            let e = chain_error(r#"[ { "action": "jab", "chain": true } ]"#);
+            assert!(
+                e.contains("rotation rule 0 (action `jab`): `chain` needs an action with at least 2 segments"),
+                "{e}"
+            );
+            let e = chain_error(r#"[ { "action": "drip", "chain_if": "1" } ]"#);
+            assert!(
+                e.contains("rotation rule 0 (action `drip`): `chain_if` needs `chain: true`"),
+                "{e}"
+            );
+            let e = chain_error(r#"[ { "action": "drip", "chain_group": "g" } ]"#);
+            assert!(
+                e.contains("rotation rule 0 (action `drip`): `chain_group` needs `chain: true`"),
+                "{e}"
+            );
+            let e = chain_error(r#"[ { "action": "drip", "chain": true, "interrupt": true } ]"#);
+            assert!(
+                e.contains("rotation rule 0 (action `drip`): `chain` and `interrupt` together are not supported"),
+                "{e}"
+            );
+            let e = chain_error(r#"[ { "action": "drip", "chain": true, "chain_if": "nope" } ]"#);
+            assert!(e.contains("chain_if"), "{e}");
         }
     }
 
