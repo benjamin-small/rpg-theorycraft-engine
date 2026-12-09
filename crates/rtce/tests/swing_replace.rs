@@ -286,3 +286,22 @@ fn a_skipped_swing_rolls_no_replacement() {
     assert_eq!(times(&casts, "kick"), [0.0, 2.0, 4.0, 6.0]);
     assert_eq!(r.total.total_damage, 1200.0);
 }
+
+/// A chance outside [0, 1] is a run error naming the swing and the
+/// instant: `1.5 * buff.frenzy` (frenzy up 0.5 → 3) is 0 at the swing
+/// at 0 and 1.5 at the swing at 2; `-buff.frenzy` is -1 there. Contrast
+/// `buff.frenzy` (1 at 2): the run succeeds.
+#[test]
+fn a_chance_outside_zero_to_one_fails_the_run() {
+    let rot = r#"{ "rules": [ { "action": "frenzy" } ] }"#;
+    for (chance, value) in [("1.5 * buff.frenzy", "1.5"), ("-buff.frenzy", "-1")] {
+        let def = fight(&format!(
+            r#", "replace": {{ "action": "kick", "chance": "{chance}" }}"#
+        ));
+        let e = run_mode(&def, rot, 5.0, mc(7)).unwrap_err();
+        assert!(e.contains("swing `mh`"), "{e}");
+        assert!(e.contains(&format!("evaluated to {value} at t=2 ")), "{e}");
+    }
+    let def = fight(r#", "replace": { "action": "kick", "chance": "buff.frenzy" }"#);
+    assert!(run_mode(&def, rot, 5.0, mc(7)).is_ok());
+}
