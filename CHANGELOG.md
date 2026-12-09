@@ -36,6 +36,20 @@ until then, per semver's "anything goes" pre-1.0 clause).
   units traced 4, 2, 0, 0, 1, 0; capped 15 s vs 5 s; Expected mode the
   same). `ResourceDef`, `CompiledResource` gain public fields;
   `UnitsDef` is new. Configs without it are byte-identical.
+- `PeriodicDef::per_instance` (`"periodic": { "action": "pet_melee",
+  "period": "2 / (1 + haste / 100)", "per_instance": true }`, default
+  `false`): one tick clock per instance of an `add_independent` buff, a
+  summoned pet each of whose attacks is a tick, several alive at once.
+  Each clock starts at its instance's application, reads `period` after
+  each of its own ticks, and stops when that instance ends (expiry,
+  `remove_stack`, `remove_buff`, eviction at the cap); with `partial`
+  each EXPIRY pays its own partial tick, a removal or eviction none.
+  Fails closed on any other `on_reapply` (compile). Pinned by
+  `tests/periodic_per_instance.rs` (pets at 0 and 1 for 5 s, period 2:
+  2, 3, 4, 5, 5, 6 = 500 vs one shared clock's 2, 4, 6 = 300; a removal
+  at 3.5: 350; an eviction at one stack: 250; Expected mode 500).
+  `PeriodicDef`, `CompiledPeriodic` gain a public field. Configs without
+  it are byte-identical.
 - `extend_buff` effect (`{ "extend_buff": { "buff": "dawnlight",
   "by": 0.3 } }`, on actions, segments and procs): pushes every live
   instance's expiry out by `by` seconds without reapplying (no
