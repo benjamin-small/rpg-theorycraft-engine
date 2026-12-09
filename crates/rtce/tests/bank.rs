@@ -530,3 +530,108 @@ fn impact_scale_fails_closed() {
         );
     }
 }
+
+/// `lob` (1s cast, no travel, 100s cooldown) deposits into `ignite`
+/// (duration 3, period 1, `tick` the bank's extra keys); `zap` adds a
+/// stack of `m`, which lasts `m_secs`.
+fn ticked(m_secs: &str, tick: &str) -> String {
+    format!(
+        r#"{{ "actions": {{
+                "lob": {{ "cast_time": "1", "cooldown": 100, "damage": {{ "stats": {{}} }} }},
+                "zap": {{ "cast_time": "0", "cooldown": 100,
+                          "effects": [ {{ "apply_buff": "m" }} ] }} }},
+             "buffs": {{ "ignite": {{ "duration": 3,
+                                     "bank": {{ "objective": "dep", "period": 1 {tick} }} }},
+                         "m": {{ "duration": {m_secs} }} }},
+             "damage_objective": "hit" }}"#
+    )
+}
+
+const TICK_SCALE: &str = r#", "tick_scale": "1 + stacks.m""#;
+
+/// lob lands at 1 (hit 10, deposit 5: ticks at 2, 3, 4 of 5/3 from the
+/// bank); zap at 1 adds `m` until 3.5. Each tick pays its share of the
+/// bank × `tick_scale` read AT the tick: 2 and 3 see `m` (× 2, 10/3),
+/// 4 does not (× 1, 5/3): 25/3 in all, while the bank still drains
+/// 5/3 a tick. Contrasts: `m` up through every tick (10s) pays 10/3
+/// each, 10 in all; no `tick_scale` pays the unscaled 5/3 each.
+#[test]
+fn tick_scale_scales_each_tick_at_the_tick() {
+    let (r, ticks) = bank_ticks(&ticked("2.5", TICK_SCALE), LOB_ZAP);
+    assert_eq!(r.actions["zap"].casts, 1);
+    let (hi, lo) = (10.0 / 3.0, 5.0 / 3.0);
+    assert_ticks(&ticks, &[(2.0, hi), (3.0, hi), (4.0, lo)]);
+    assert!(close(r.buffs["ignite"].damage, 25.0 / 3.0));
+    assert!(close(r.total.total_damage, 10.0 + 25.0 / 3.0));
+
+    let (r, ticks) = bank_ticks(&ticked("10", TICK_SCALE), LOB_ZAP);
+    assert_ticks(&ticks, &[(2.0, hi), (3.0, hi), (4.0, hi)]);
+    assert!(close(r.buffs["ignite"].damage, 10.0));
+
+    let (r, ticks) = bank_ticks(&ticked("2.5", ""), LOB_ZAP);
+    assert_ticks(&ticks, &[(2.0, lo), (3.0, lo), (4.0, lo)]);
+    assert!(close(r.buffs["ignite"].damage, 5.0));
+}
+
+/// A scale of 0 deals nothing that tick but still drains it: with
+/// `stacks.m` up to 3.5, `1 - stacks.m` pays 0 at 2 and 3, then the
+/// last third (5/3) at 4.
+#[test]
+fn a_zero_tick_scale_drains_without_dealing() {
+    let (r, ticks) = bank_ticks(&ticked("2.5", r#", "tick_scale": "1 - stacks.m""#), LOB_ZAP);
+    assert_ticks(&ticks, &[(4.0, 5.0 / 3.0)]);
+    assert!(close(r.buffs["ignite"].damage, 5.0 / 3.0));
+}
+
+/// `tick_scale` fails closed: an expression that does not compile
+/// (naming the buff and the key), and a tick value that is negative or
+/// not finite (a run error naming the buff, the key and the tick time):
+/// `m` is gone by the first tick at 2, so `stacks.m - 1` reads -1 and
+/// `1 / stacks.m` infinity there. Contrast: `1 + stacks.m` runs (above).
+#[test]
+fn tick_scale_fails_closed() {
+    let e = try_compile(&ticked("0.5", r#", "tick_scale": "1 + nope""#), LOB_ZAP).unwrap_err();
+    assert!(e.contains("ignite") && e.contains("tick_scale"), "got: {e}");
+    for scale in ["stacks.m - 1", "1 / stacks.m"] {
+        let (plan, sp) = try_compile(
+            &ticked("0.5", &format!(r#", "tick_scale": "{scale}""#)),
+            LOB_ZAP,
+        )
+        .unwrap();
+        let e = sim::run(&plan, &sp, &build(0.5, 0.0), &scenario(20.0), mc(1, 1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("ignite") && e.contains("tick_scale") && e.contains("t=2"),
+            "{scale}: {e}"
+        );
+    }
+}
+
+/// The tick reads time-varying state as of the tick: with `m` up from 1
+/// to 11, `buff_remaining.m` is 9, 8, 7 at the ticks at 2, 3, 4, so they
+/// pay 5/3 × 9, × 8, × 7 = 40 in all.
+#[test]
+fn tick_scale_reads_time_varying_state_at_the_tick() {
+    let (r, ticks) = bank_ticks(
+        &ticked("10", r#", "tick_scale": "buff_remaining.m""#),
+        LOB_ZAP,
+    );
+    let t = 5.0 / 3.0;
+    assert_ticks(&ticks, &[(2.0, 9.0 * t), (3.0, 8.0 * t), (4.0, 7.0 * t)]);
+    assert!(close(r.buffs["ignite"].damage, 40.0));
+}
+
+/// `tick_scale` may read objectives, measured at the tick:
+/// `objective.dep / 5` is
+/// 1 (dep = 10 × 0.5), so the ticks are the unscaled 5/3 each.
+#[test]
+fn tick_scale_reads_objectives_at_the_tick() {
+    let (r, ticks) = bank_ticks(
+        &ticked("10", r#", "tick_scale": "objective.dep / 5""#),
+        LOB_ZAP,
+    );
+    let t = 5.0 / 3.0;
+    assert_ticks(&ticks, &[(2.0, t), (3.0, t), (4.0, t)]);
+    assert!(close(r.buffs["ignite"].damage, 5.0));
+}
