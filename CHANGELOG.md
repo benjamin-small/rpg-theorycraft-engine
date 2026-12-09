@@ -48,6 +48,18 @@ until then, per semver's "anything goes" pre-1.0 clause).
   units traced 4, 2, 0, 0, 1, 0; capped 15 s vs 5 s; Expected mode the
   same). `ResourceDef`, `CompiledResource` gain public fields;
   `UnitsDef` is new. Configs without it are byte-identical.
+- `PeriodicDef::first` (`"periodic": { "action": "magus_bolt", "period":
+  "2 / haste", "first": 1.0 }`, default absent = one period): seconds
+  from a clock's start to its first tick, read once at the start (the
+  buff, or with `per_instance` the instance, already up); later ticks
+  are one `period` apart. Finite and `>= 0` or a run error naming the
+  buff and the instant; `0` ticks at the start instant after the
+  application's transaction. With `partial`, an expiry before the first
+  tick pays `(now − start) / first`. A summoned pet whose first attack or
+  spell comes off-phase from its swing. Pinned by `tests/periodic_first.rs`
+  (5 s, period 2, first 0.5: 0.5, 2.5, 4.5 and a quarter at 5 = 325 vs
+  250; per instance 650 vs 500; first 0: 350; first 8: 62.5). Configs
+  that compiled before are unchanged.
 - `PeriodicDef::per_instance` (`"periodic": { "action": "pet_melee",
   "period": "2 / (1 + haste / 100)", "per_instance": true }`, default
   `false`): one tick clock per instance of an `add_independent` buff, a

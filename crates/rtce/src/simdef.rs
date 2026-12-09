@@ -2818,6 +2818,34 @@ pub struct PeriodicDef {
     /// window. Every other rule of the type docs applies per instance.
     #[serde(default)]
     pub per_instance: bool,
+    /// Seconds from a clock's start to its FIRST tick, when that differs
+    /// from the period: a summoned pet whose first attack comes sooner
+    /// (or later) than its swing, a guardian that waits before its first
+    /// spell.
+    ///
+    /// # Default
+    ///
+    /// Absent: the first tick is one `period` in, unchanged.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Read once, when the clock starts (with the buff — or, with
+    /// `per_instance`, the instance — already up), like the first
+    /// `period`; every later tick is one `period` after the one before.
+    /// It must be finite and `>= 0` (a run error naming the buff and the
+    /// instant otherwise). `0` ticks at the start instant, after the
+    /// application's transaction, as a `delayed_cast` with `after: 0`
+    /// does.
+    ///
+    /// # Interactions
+    ///
+    /// - With `partial`, an expiry before the first tick pays the share
+    ///   of the FIRST interval elapsed, `(now − start) / first`: the
+    ///   pending tick's interval, as the type docs say.
+    /// - A reapplication that keeps a shared clock running does not
+    ///   restart it, so `first` applies only to a clock's start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<NumOrExpr>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this buff.
@@ -2828,7 +2856,7 @@ pub struct PeriodicDef {
 impl PeriodicDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
     pub(crate) const KNOWN_KEYS: &'static [&'static str] =
-        &["action", "period", "partial", "per_instance"];
+        &["action", "period", "partial", "per_instance", "first"];
 }
 
 /// A rolling damage bank on a buff ([`BuffDef::bank`]): hits deposit

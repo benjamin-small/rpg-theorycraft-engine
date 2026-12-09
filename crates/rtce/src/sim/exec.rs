@@ -3041,8 +3041,8 @@ impl<'a> Sim<'a, '_> {
         match self.sim_plan.buffs[bi].periodic.as_ref() {
             // Each instance its own clock: `add_independent` always pushed
             // `fresh`.
-            Some(pd) if pd.per_instance => self.schedule_instance_tick(bi, fresh_id)?,
-            Some(_) if before == 0 => self.schedule_periodic_tick(bi)?,
+            Some(pd) if pd.per_instance => self.schedule_instance_tick(bi, fresh_id, true)?,
+            Some(_) if before == 0 => self.schedule_periodic_tick(bi, true)?,
             _ => {}
         }
         if self.sim_plan.buffs[bi].bank.is_some() {
@@ -6759,10 +6759,39 @@ impl<'a> Sim<'a, '_> {
         Ok(p)
     }
 
+    /// The interval to periodic buff `bi`'s next tick, evaluated now: its
+    /// `first` when the clock is `start`ing and it has one (finite and
+    /// `>= 0`, else a run error naming the buff and the instant), else
+    /// its period.
+    fn periodic_interval(&mut self, bi: usize, start: bool) -> Result<f64, PlanError> {
+        let sim_plan = self.sim_plan;
+        let pd = sim_plan.buffs[bi]
+            .periodic
+            .as_ref()
+            .expect("only a periodic buff has a tick period");
+        let Some(first) = pd.first.as_ref().filter(|_| start) else {
+            return self.periodic_period(bi);
+        };
+        let now = self.time;
+        self.refresh_time_varying_slots();
+        self.fill_for_action_values(pd.action, [first], "at a periodic clock's start")?;
+        let f = first.eval(&self.scratch.slots);
+        if !(f.is_finite() && f >= 0.0) {
+            return Err(PlanError {
+                what: format!(
+                    "buff `{}` periodic: first evaluated to {f} at t={now} (must be finite and >= 0)",
+                    sim_plan.buffs[bi].name
+                ),
+            });
+        }
+        Ok(f)
+    }
+
     /// Schedule periodic buff `bi`'s next tick one period (evaluated now)
-    /// from now, on its current clock generation.
-    fn schedule_periodic_tick(&mut self, bi: usize) -> Result<(), PlanError> {
-        let period = self.periodic_period(bi)?;
+    /// from now, on its current clock generation; at the clock's `start`,
+    /// its `first` instead when it has one.
+    fn schedule_periodic_tick(&mut self, bi: usize, start: bool) -> Result<(), PlanError> {
+        let period = self.periodic_interval(bi, start)?;
         let now = self.time;
         let b = &mut self.buffs[bi];
         b.periodic_last = now;
@@ -6793,7 +6822,7 @@ impl<'a> Sim<'a, '_> {
             }
             self.free_cast(pd.action, FreeBy::Periodic(bi))?;
             if self.buffs[bi].instances.iter().any(|i| i.id == generation) {
-                self.schedule_instance_tick(bi, generation)?;
+                self.schedule_instance_tick(bi, generation, false)?;
             }
             return Ok(true);
         }
@@ -6808,15 +6837,16 @@ impl<'a> Sim<'a, '_> {
         self.free_cast(action, FreeBy::Periodic(bi))?;
         if !self.buffs[bi].instances.is_empty() && self.buffs[bi].periodic_generation == generation
         {
-            self.schedule_periodic_tick(bi)?;
+            self.schedule_periodic_tick(bi, false)?;
         }
         Ok(true)
     }
 
     /// Schedule instance `id` of per-instance periodic buff `bi`'s next
-    /// tick one period (evaluated now) from now.
-    fn schedule_instance_tick(&mut self, bi: usize, id: u64) -> Result<(), PlanError> {
-        let period = self.periodic_period(bi)?;
+    /// tick one period (evaluated now) from now; at the instance's
+    /// `start`, its `first` instead when it has one.
+    fn schedule_instance_tick(&mut self, bi: usize, id: u64, start: bool) -> Result<(), PlanError> {
+        let period = self.periodic_interval(bi, start)?;
         let now = self.time;
         if let Some(inst) = self.buffs[bi].instances.iter_mut().find(|i| i.id == id) {
             inst.tick_last = now;
