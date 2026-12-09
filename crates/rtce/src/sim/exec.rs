@@ -273,7 +273,9 @@ use crate::build::BuildState;
 use crate::plan::{EvalScratch, Plan, PlanError};
 use crate::rng::{mix_seed, Pcg32};
 use crate::scenario::{Phase, Scenario};
-use crate::simdef::{EvUptime, EventOrder, Measure, ProcRolls, ReactGains, ReapplyPolicy, Trigger};
+use crate::simdef::{
+    EvUptime, EventOrder, Measure, ProcRolls, ReactGains, ReapplyPolicy, SwingHold, Trigger,
+};
 
 /// Execution fidelity for [`run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4995,7 +4997,11 @@ impl<'a> Sim<'a, '_> {
             }
             self.mid_cast = true;
             self.in_flight = Some((action, now + ct));
-            self.schedule(now + ct, Event::CastComplete { action })
+            self.schedule(now + ct, Event::CastComplete { action })?;
+            if self.sim_plan.actions[action].swing_hold == Some(SwingHold::Push) && !self.in_cast {
+                self.push_swings(ct)?;
+            }
+            Ok(())
         }
     }
 
@@ -6620,7 +6626,9 @@ impl<'a> Sim<'a, '_> {
                 return Ok(false);
             }
         }
-        self.free_cast(self.sim_plan.swings[si].action, FreeBy::Swing(si))?;
+        if !self.channel_skips_swings() {
+            self.free_cast(self.sim_plan.swings[si].action, FreeBy::Swing(si))?;
+        }
         let period = self.swing_period(si)?;
         let next = self.time + period;
         let rt = &mut self.swings[si];
@@ -6634,6 +6642,38 @@ impl<'a> Sim<'a, '_> {
             },
         )?;
         Ok(true)
+    }
+
+    /// Whether a `skip` channel ([`SwingHold::Skip`]) is in flight now,
+    /// short of its last landing: a swing due now does not land.
+    fn channel_skips_swings(&self) -> bool {
+        let Some((action, lands_at)) = self.in_flight else {
+            return false;
+        };
+        self.sim_plan.actions[action].swing_hold == Some(SwingHold::Skip)
+            && (lands_at > self.time || self.segments_done + 1 < self.segments_total)
+    }
+
+    /// A `push` cast ([`SwingHold::Push`]) began now: every pending swing
+    /// lands `by` seconds later, its period unchanged.
+    fn push_swings(&mut self, by: f64) -> Result<(), PlanError> {
+        for si in 0..self.swings.len() {
+            let rt = &mut self.swings[si];
+            if !rt.active {
+                continue;
+            }
+            rt.next_at += by;
+            rt.generation += 1;
+            let (next, generation) = (rt.next_at, rt.generation);
+            self.schedule(
+                next,
+                Event::Swing {
+                    swing: si,
+                    generation,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// Whether buff `b` gates a swing on: an instance expiring AFTER now
@@ -7342,6 +7382,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -7460,6 +7501,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -7581,6 +7623,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -7643,6 +7686,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -7722,6 +7766,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -7744,6 +7789,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -7822,6 +7868,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -7944,6 +7991,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -7963,6 +8011,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -8102,6 +8151,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8217,6 +8267,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8317,6 +8368,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -8336,6 +8388,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8493,6 +8546,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8579,6 +8633,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -8686,6 +8741,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -8705,6 +8761,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8844,6 +8901,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8926,6 +8984,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9099,6 +9158,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9231,6 +9291,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9539,6 +9600,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9659,6 +9721,7 @@ mod tests {
                         crit_rolls: None,
                         travel: None,
                         free_cast_procs: false,
+                        swing_hold: None,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("1".into()),
@@ -9764,6 +9827,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9783,6 +9847,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -9876,6 +9941,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9954,6 +10020,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10115,6 +10182,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10137,6 +10205,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -10284,6 +10353,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10968,6 +11038,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -11091,6 +11162,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -11481,6 +11553,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -11649,6 +11722,7 @@ mod tests {
                         crit_rolls: None,
                         travel: None,
                         free_cast_procs: false,
+                        swing_hold: None,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("0".into()),
@@ -12026,6 +12100,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -12047,6 +12122,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -13095,6 +13171,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some(cast_time.into()),
@@ -13122,6 +13199,7 @@ mod tests {
                 crit_rolls: None,
                 travel: None,
                 free_cast_procs: false,
+                swing_hold: None,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some(cast_time.into()),
@@ -14804,6 +14882,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -14826,6 +14905,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -17768,6 +17848,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -17991,6 +18072,7 @@ mod tests {
                         crit_rolls: None,
                         travel: None,
                         free_cast_procs: false,
+                        swing_hold: None,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("1".into()),
@@ -18141,6 +18223,7 @@ mod tests {
                     crit_rolls: None,
                     travel: None,
                     free_cast_procs: false,
+                    swing_hold: None,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),

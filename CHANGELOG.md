@@ -50,6 +50,20 @@ until then, per semver's "anything goes" pre-1.0 clause).
   at 3.5: 350; an eviction at one stack: 250; Expected mode 500).
   `PeriodicDef`, `CompiledPeriodic` gain a public field. Configs without
   it are byte-identical.
+- `ActionDef::swing_hold` (`"swing_hold": "push"` or `"skip"`, default
+  absent): how a rotation cast holds the `swings` timers. `push` (needs
+  a `cast_time`) delays every pending swing by the cast time at the
+  cast's start, its period unchanged; `skip` (needs `segments`) makes a
+  swing coming due while the channel is in flight, short of its last
+  landing, not land (no free cast, no procs), its clock restarting one
+  period from the due time. Free casts and in-cast casts never hold; a
+  cancel ends the hold. Both modes. Fails closed on the wrong cast shape
+  (compile, naming the action). Pinned by `tests/swing_hold.rs` (a
+  1.5 s push at 0 moves 0.5, 2.5, 4.5, 6.5 to 2, 4, 6: 300 vs 400; a
+  0–3 s skip channel loses 0.5 and 2.5: 200 vs 400; a swing due at a
+  non-last landing is lost, one at the last landing lands).
+  SimulationCraft's Demon Hunter: The Hunt pushes the autos, a swing due
+  during Eye Beam is lost.
 - `extend_buff` effect (`{ "extend_buff": { "buff": "dawnlight",
   "by": 0.3 } }`, on actions, segments and procs): pushes every live
   instance's expiry out by `by` seconds without reapplying (no
