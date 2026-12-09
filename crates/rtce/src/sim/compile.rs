@@ -610,6 +610,15 @@ pub enum CompiledEffect {
     /// End one live instance of the buff at this index in
     /// `SimPlan::buffs` (see [`crate::simdef::EffectDef::RemoveStack`]).
     RemoveStack(usize),
+    /// End the live instance of the buff at index `buff` in
+    /// `SimPlan::buffs` whose expiry-order rank is `rank` (see
+    /// [`crate::simdef::EffectDef::RemoveInstance`]).
+    RemoveInstance {
+        /// The buff's index in `SimPlan::buffs`.
+        buff: usize,
+        /// `1` the earliest-expiring, `-1` the latest; never `0`.
+        rank: i64,
+    },
     /// Schedule the free cast at this index in
     /// [`SimPlan::delayed_casts`] (see
     /// [`crate::simdef::EffectDef::DelayedCast`]).
@@ -998,6 +1007,7 @@ impl<'a> SimSymbols<'a> {
             effects.iter().any(|e| match e {
                 EffectDef::RemoveBuff(x) | EffectDef::RemoveStack(x) => x == b,
                 EffectDef::ExtendBuff(x) => x.buff == b,
+                EffectDef::RemoveInstance(x) => x.buff == b,
                 _ => false,
             })
         };
@@ -1659,6 +1669,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     EffectDef::ExtendBuff(x) => {
                         check_extension(&format!("action `{name}` segment {i}"), x, simdef)?;
                     }
+                    EffectDef::RemoveInstance(x) => {
+                        check_instance_removal(&format!("action `{name}` segment {i}"), x, simdef)?;
+                    }
                 }
             }
         }
@@ -1713,6 +1726,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 }
                 EffectDef::ExtendBuff(x) => {
                     check_extension(&format!("action `{name}`"), x, simdef)?;
+                }
+                EffectDef::RemoveInstance(x) => {
+                    check_instance_removal(&format!("action `{name}`"), x, simdef)?;
                 }
             }
         }
@@ -1931,6 +1947,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 EffectDef::ExtendBuff(x) => {
                     check_extension(&format!("proc `{name}`"), x, simdef)?;
                 }
+                EffectDef::RemoveInstance(x) => {
+                    check_instance_removal(&format!("proc `{name}`"), x, simdef)?;
+                }
                 EffectDef::CastAction(a) => {
                     if !simdef.actions.contains_key(a) {
                         return Err(PlanError {
@@ -2051,6 +2070,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             effects.iter().any(|e| match e {
                 EffectDef::RemoveBuff(x) | EffectDef::RemoveStack(x) => x == name,
                 EffectDef::ExtendBuff(x) => x.buff == *name,
+                EffectDef::RemoveInstance(x) => x.buff == *name,
                 _ => false,
             })
         };
@@ -2247,6 +2267,10 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                         EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
                         EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
+                        EffectDef::RemoveInstance(x) => CompiledEffect::RemoveInstance {
+                            buff: buff_index(&x.buff),
+                            rank: x.rank,
+                        },
                         EffectDef::ExtendBuff(x) => {
                             extension(x, format!("action `{name}` segment {i}"))?
                         }
@@ -2305,6 +2329,10 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         EffectDef::ApplyBuff(b) => CompiledEffect::ApplyBuff(buff_index(b)),
                         EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
                         EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
+                        EffectDef::RemoveInstance(x) => CompiledEffect::RemoveInstance {
+                            buff: buff_index(&x.buff),
+                            rank: x.rank,
+                        },
                         EffectDef::ExtendBuff(x) => extension(x, format!("action `{name}`"))?,
                         EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                             unreachable!("free casts on an action rejected above")
@@ -2521,6 +2549,10 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         EffectDef::CastAction(a) => CompiledEffect::CastAction(action_index(a)),
                         EffectDef::RemoveBuff(b) => CompiledEffect::RemoveBuff(buff_index(b)),
                         EffectDef::RemoveStack(b) => CompiledEffect::RemoveStack(buff_index(b)),
+                        EffectDef::RemoveInstance(x) => CompiledEffect::RemoveInstance {
+                            buff: buff_index(&x.buff),
+                            rank: x.rank,
+                        },
                         EffectDef::ExtendBuff(x) => extension(x, format!("proc `{name}`"))?,
                         EffectDef::DelayedCast(d) => {
                             delayed_casts.push(CompiledDelayedCast {
@@ -2896,6 +2928,7 @@ fn validate_bank(
     let names_it = |e: &EffectDef| match e {
         EffectDef::ApplyBuff(b) | EffectDef::RemoveBuff(b) | EffectDef::RemoveStack(b) => b == name,
         EffectDef::ExtendBuff(x) => x.buff == *name,
+        EffectDef::RemoveInstance(x) => x.buff == *name,
         _ => false,
     };
     let mut users: Vec<(String, &'static str)> = Vec::new();
@@ -2988,6 +3021,7 @@ fn effect_key(e: &EffectDef) -> &'static str {
         EffectDef::CastAction(_) => "cast_action",
         EffectDef::RemoveBuff(_) => "remove_buff",
         EffectDef::RemoveStack(_) => "remove_stack",
+        EffectDef::RemoveInstance(_) => "remove_instance",
         EffectDef::DelayedCast(_) => "delayed_cast",
         EffectDef::ExtendBuff(_) => "extend_buff",
     }
@@ -3019,6 +3053,41 @@ fn check_extension(
                 ),
             });
         }
+    }
+    Ok(())
+}
+
+/// Validate an [`crate::simdef::EffectDef::RemoveInstance`] entry of
+/// `owner`: its buff must exist and be `add_independent` (the only
+/// policy whose instances each have an expiry of their own), and its
+/// rank must not be `0`.
+fn check_instance_removal(
+    owner: &str,
+    x: &crate::simdef::RemoveInstance,
+    simdef: &SimDef,
+) -> Result<(), PlanError> {
+    let Some(b) = simdef.buffs.get(&x.buff) else {
+        return Err(PlanError {
+            what: format!("{owner}: unknown buff `{}` in effects", x.buff),
+        });
+    };
+    if b.on_reapply != ReapplyPolicy::AddIndependent {
+        return Err(PlanError {
+            what: format!(
+                "{owner}: `remove_instance` of `{}` needs `on_reapply: \"add_independent\"` \
+                 (got {:?}): only independent instances have an expiry order of their own",
+                x.buff, b.on_reapply
+            ),
+        });
+    }
+    if x.rank == 0 {
+        return Err(PlanError {
+            what: format!(
+                "{owner}: `remove_instance` of `{}` has `rank: 0`; use 1 for the \
+                 earliest-expiring instance or -1 for the latest",
+                x.buff
+            ),
+        });
     }
     Ok(())
 }
