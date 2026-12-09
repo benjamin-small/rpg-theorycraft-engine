@@ -2980,6 +2980,40 @@ pub struct BankDef {
     ///   Several deposits waiting for one impact are made in buff order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact_scale: Option<String>,
+    /// Scales each TICK's payout by this expression read at the tick:
+    /// SimulationCraft's residual DoTs (Burning Blades), whose banked
+    /// amount is fixed at the deposit but whose tick multipliers (a
+    /// buff that doubles a percent bonus, say) are read as each tick
+    /// lands. Written `"tick_scale": "(1 + 0.05 * stacks.exergy)"`.
+    ///
+    /// # Default
+    ///
+    /// Absent: every tick pays its share of the bank unscaled — the
+    /// behavior before this field existed, byte-identical.
+    ///
+    /// # Evaluation instant
+    ///
+    /// An expression with a proc `chance`'s symbols and legality,
+    /// compiled at `sim::compile` (a parse or name error is a compile
+    /// error naming the buff). Evaluated at each tick, against the live
+    /// world at that instant, after the tick's share is taken out of the
+    /// bank: the tick credits `share × value` (to this buff's damage,
+    /// the totals, any gathering buff and the trace). The value must be
+    /// finite and `>= 0` (else a run error naming the buff and the
+    /// tick's time); `0` deals nothing that tick.
+    ///
+    /// # Interactions
+    ///
+    /// - The bank drains exactly as without it: `bank / n` a tick. Only
+    ///   the credited amount changes, so a tick never pays out what a
+    ///   later tick was owed.
+    /// - Deposits are unaffected; with [`BankDef::impact_scale`] the
+    ///   deposit is rescaled at the impact and then each tick again by
+    ///   this.
+    /// - A tick past the horizon never happens, so it is never
+    ///   evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_scale: Option<String>,
     /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
     /// "Unknown keys").
     #[serde(flatten)]
@@ -2988,7 +3022,8 @@ pub struct BankDef {
 
 impl BankDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["objective", "period", "impact_scale"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
+        &["objective", "period", "impact_scale", "tick_scale"];
 }
 
 /// A buff that gathers damage ([`BuffDef::gather`]): while it is up,

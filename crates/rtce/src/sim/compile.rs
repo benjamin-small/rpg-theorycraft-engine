@@ -549,6 +549,9 @@ pub struct CompiledBank {
     /// Index into [`SimPlan::impact_scales`] of the compiled
     /// [`crate::simdef::BankDef::impact_scale`], if set.
     pub impact_scale: Option<usize>,
+    /// Index into [`SimPlan::tick_scales`] of the compiled
+    /// [`crate::simdef::BankDef::tick_scale`], if set.
+    pub tick_scale: Option<usize>,
 }
 
 /// One compiled [`crate::simdef::TickObjective`]: the objective RESOLVED
@@ -870,6 +873,9 @@ pub struct SimPlan {
     /// Every bank's compiled [`crate::simdef::BankDef::impact_scale`], in
     /// buff order. Indexed by [`CompiledBank::impact_scale`].
     pub impact_scales: Vec<SimProgram>,
+    /// Every bank's compiled [`crate::simdef::BankDef::tick_scale`], in
+    /// buff order. Indexed by [`CompiledBank::tick_scale`].
+    pub tick_scales: Vec<SimProgram>,
     /// Condition name → index into [`SimPlan::buffs`] of the
     /// [`EvUptime::Expected`] buff that drives it. [`compile`] guarantees
     /// at most one driver per such condition.
@@ -2373,6 +2379,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
 
     let mut buffs = Vec::new();
     let mut impact_scales = Vec::new();
+    let mut tick_scales = Vec::new();
     for (name, b) in &simdef.buffs {
         let tick_objective = b.tick_objective.as_ref().map(|t| CompiledTick {
             objective: objective_names
@@ -2475,6 +2482,18 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 Some(impact_scales.len() - 1)
             }
         };
+        let tick_scale = match b.bank.as_ref().and_then(|k| k.tick_scale.as_ref()) {
+            None => None,
+            Some(src) => {
+                tick_scales.push(compile_sim(
+                    src,
+                    &syms,
+                    || format!("buff `{name}` bank tick_scale"),
+                    ObjectiveReads::Legal,
+                )?);
+                Some(tick_scales.len() - 1)
+            }
+        };
         buffs.push(CompiledBuff {
             name: name.clone(),
             duration,
@@ -2492,6 +2511,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     .expect("bank objective validated above"),
                 period: k.period,
                 impact_scale,
+                tick_scale,
             }),
             gather: b.gather.as_ref().map(|g| CompiledGather {
                 fraction: g.fraction,
@@ -2904,6 +2924,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         extensions,
         swings,
         impact_scales,
+        tick_scales,
         rules,
         damage_objective,
         event_order: simdef.defaults.event_order,

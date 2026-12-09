@@ -3149,15 +3149,37 @@ impl<'a> Sim<'a, '_> {
             return Ok(());
         }
         let now = self.time;
-        let period = self.sim_plan.buffs[bi]
+        let bank = self.sim_plan.buffs[bi]
             .bank
-            .expect("only a bank buff schedules a BankTick")
-            .period;
+            .expect("only a bank buff schedules a BankTick");
+        let period = bank.period;
         let b = &mut self.buffs[bi];
         let k = b.bank_next;
         let n = b.bank_last - k + 1;
-        let paid = if n == 1 { b.bank } else { b.bank / n as f64 };
-        b.bank -= paid;
+        let share = if n == 1 { b.bank } else { b.bank / n as f64 };
+        b.bank -= share;
+        let paid = match bank.tick_scale {
+            None => share,
+            Some(si) => {
+                self.refresh_time_varying_slots();
+                let prog = &self.sim_plan.tick_scales[si];
+                if prog.reads_objectives {
+                    self.fill_objective_slots(ObjectiveWorld::Plain, "at a bank tick_scale")?;
+                }
+                let scale = self.sim_plan.tick_scales[si].eval(&self.scratch.slots);
+                if !(scale.is_finite() && scale >= 0.0) {
+                    return Err(PlanError {
+                        what: format!(
+                            "buff `{}`: bank tick_scale evaluated to {scale} at a tick (t={now}); \
+                             it must be finite and >= 0",
+                            self.sim_plan.buffs[bi].name
+                        ),
+                    });
+                }
+                share * scale
+            }
+        };
+        let b = &mut self.buffs[bi];
         b.damage += paid;
         b.bank_next += 1;
         self.total_damage += paid;

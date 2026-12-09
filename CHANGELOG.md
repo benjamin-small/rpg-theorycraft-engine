@@ -30,6 +30,16 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `BankDef::tick_scale`: an expression read at each bank tick that
+  scales what the tick credits (the bank still drains `bank / n`), with
+  a proc `chance`'s symbols (objectives allowed); a negative or
+  non-finite value is a run error naming the buff and the tick's time,
+  `0` deals nothing that tick. Absent, ticks are unscaled as before.
+  Pinned by `tests/bank.rs` (`1 + stacks.m` with `m` up to 3.5: ticks
+  10/3, 10/3, 5/3, 25/3 in all, against 10 with `m` up throughout and 5
+  without the key; `buff_remaining.m` 9, 8, 7 × 5/3 = 40; a 0 scale
+  drains without dealing). SimulationCraft's residual DoTs (Burning
+  Blades) read their tick multipliers at the tick.
 - `ResourceDef::units` (`"rune": { "max": "6", "regen_per_sec": "(1 +
   haste / 100) / 10", "units": { "concurrent": 3 } }`, default absent): a
   pool of discrete recharging units, a death knight's runes. The sim word
