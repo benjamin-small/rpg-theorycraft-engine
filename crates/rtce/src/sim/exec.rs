@@ -598,6 +598,15 @@ fn run_internal<'a>(
                     ),
                 });
             }
+            if let Some(w) = sim_plan.swings.iter().find(|w| w.replace.is_some()) {
+                return Err(PlanError {
+                    what: format!(
+                        "swing `{}` has `replace`, which Mode::Expected does not model: \
+                         run it in Mode::MonteCarlo",
+                        w.name
+                    ),
+                });
+            }
             if let Some(a) = sim_plan.actions.iter().find(|a| a.travel > 0.0) {
                 return Err(PlanError {
                     what: format!(
@@ -1153,6 +1162,10 @@ const REACT_STREAM_SALT: u64 = 0x7265_6163_745F_746D; // "react_tm"
 
 /// Salt naming the channel-lag side stream ([`Pcg32::split`]).
 const LAG_STREAM_SALT: u64 = 0x6368_616E_5F6C_6167; // "chan_lag"
+/// Salt for a swing's replacement rolls
+/// ([`crate::simdef::SwingDef::replace`]): swing `si`'s stream is
+/// `split(REPLACE_STREAM_SALT ^ si)`.
+const REPLACE_STREAM_SALT: u64 = 0x7377_6E67_5F72_706C; // "swng_rpl"
 
 /// One reaction delay ([`crate::simdef::ReactionDef`]): `max(0,
 /// Normal(mean, stddev)) + Exponential(tail)` drawn from `rng` (Monte
@@ -1762,6 +1775,10 @@ struct Sim<'a, 'sink> {
     active_buff_set: Vec<usize>,
     procs: Vec<ProcRt>,
     swings: Vec<SwingRt>,
+    /// Each swing's own random stream for its replacement roll
+    /// ([`crate::simdef::SwingDef::replace`]); `None` without one, or in
+    /// Expected mode.
+    swing_replace_rng: Vec<Option<Pcg32>>,
 
     current_phase: usize,
     phase_damage: Vec<f64>,
@@ -1978,6 +1995,17 @@ impl<'a> Sim<'a, '_> {
                     period: None,
                     generation: 0,
                     active: w.buff.is_none(),
+                })
+                .collect(),
+            swing_replace_rng: sim_plan
+                .swings
+                .iter()
+                .enumerate()
+                .map(|(si, w)| {
+                    w.replace
+                        .as_ref()
+                        .and(rng.as_ref())
+                        .map(|r| r.split(REPLACE_STREAM_SALT ^ si as u64))
                 })
                 .collect(),
             current_phase: 0,
@@ -6693,8 +6721,10 @@ impl<'a> Sim<'a, '_> {
                 return Ok(false);
             }
         }
+        // A skipped swing rolls nothing, its replacement included.
         if !self.channel_skips_swings() {
-            self.free_cast(self.sim_plan.swings[si].action, FreeBy::Swing(si))?;
+            let action = self.swing_action(si)?;
+            self.free_cast(action, FreeBy::Swing(si))?;
         }
         let period = self.swing_period(si)?;
         let next = self.time + period;
@@ -6741,6 +6771,38 @@ impl<'a> Sim<'a, '_> {
             )?;
         }
         Ok(())
+    }
+
+    /// The action swing `si` free-casts now: its own, or its replacement
+    /// when the replacement's chance (evaluated now, finite and in
+    /// `[0, 1]`) wins the roll on the swing's own stream.
+    fn swing_action(&mut self, si: usize) -> Result<usize, PlanError> {
+        let sim_plan = self.sim_plan;
+        let w = &sim_plan.swings[si];
+        let Some(r) = &w.replace else {
+            return Ok(w.action);
+        };
+        let now = self.time;
+        self.refresh_time_varying_slots();
+        self.fill_for_action_values(r.action, [&r.chance], "at a swing")?;
+        let p = r.chance.eval(&self.scratch.slots);
+        if !(p.is_finite() && (0.0..=1.0).contains(&p)) {
+            return Err(PlanError {
+                what: format!(
+                    "swing `{}`: replace chance evaluated to {p} at t={now} (must be finite \
+                     and in [0, 1])",
+                    w.name
+                ),
+            });
+        }
+        let rng = self.swing_replace_rng[si]
+            .as_mut()
+            .expect("Expected mode refuses a replaced swing, so Monte Carlo has its stream");
+        Ok(if rng.next_f64() < p {
+            r.action
+        } else {
+            w.action
+        })
     }
 
     /// Whether buff `b` gates a swing on: an instance expiring AFTER now

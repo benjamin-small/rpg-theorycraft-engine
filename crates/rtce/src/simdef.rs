@@ -3089,6 +3089,8 @@ impl GatherDef {
 ///   the rotation may cast it too.
 /// - With [`SwingDef::buff`] the clock runs only while that buff is up
 ///   (a summoned pet's melee): see the field.
+/// - With [`SwingDef::replace`] another attack takes a swing's place at
+///   a chance: see the field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwingDef {
     /// The action free-cast at each swing.
@@ -3139,6 +3141,40 @@ pub struct SwingDef {
     ///   down there too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buff: Option<String>,
+    /// Another attack that takes a swing's place at a chance:
+    /// SimulationCraft's Dual Threat (30% of a Windwalker's auto attacks
+    /// kick instead).
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`): every swing free-casts [`SwingDef::action`],
+    /// exactly as before this field existed — a config naming none runs
+    /// byte-identically (it draws nothing).
+    ///
+    /// # Evaluation instant
+    ///
+    /// At each swing's landing, before anything is cast: the chance is
+    /// evaluated against the live world (it must be finite and in
+    /// `[0, 1]`, else a run error naming the swing and the instant) and
+    /// rolled on the swing's own random stream. On a success the swing
+    /// free-casts [`SwingReplace::action`] INSTEAD of its own action
+    /// (exclusively: one of the two, never both or neither); the next
+    /// swing is scheduled as usual.
+    ///
+    /// # Interactions
+    ///
+    /// - The replacement is a free cast triggered by the swing, under the
+    ///   same rules as the swing's own action: its `gain`, damage and
+    ///   effects, and its hit procs with
+    ///   [`ActionDef::free_cast_procs`].
+    /// - It must name an action of the [`SimDef`] (a compile error with a
+    ///   did-you-mean otherwise) that is unsegmented (a compile error).
+    /// - Monte Carlo only: `Mode::Expected` refuses a swing with a
+    ///   replacement, naming it.
+    /// - The roll has its own random stream per swing, so adding a
+    ///   replacement leaves every other draw of the run unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<SwingReplace>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this swing.
@@ -3148,7 +3184,20 @@ pub struct SwingDef {
 
 impl SwingDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["action", "period", "start", "buff"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
+        &["action", "period", "start", "buff", "replace"];
+}
+
+/// The payload of [`SwingDef::replace`]: which attack takes the swing's
+/// place, and how often.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwingReplace {
+    /// The action free-cast instead of the swing's own.
+    pub action: String,
+    /// The chance, in `[0, 1]`, that a swing is replaced; an expression
+    /// over stats, conditions and sim state, read at each swing.
+    pub chance: NumOrExpr,
 }
 
 /// What event a [`ProcDef`] rolls its chance against.
