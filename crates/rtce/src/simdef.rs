@@ -1047,6 +1047,25 @@ pub struct ResourceDef {
     /// amount as for any pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial: Option<String>,
+    /// Make the pool a set of DISCRETE RECHARGING UNITS — a World of
+    /// Warcraft death knight's runes — instead of a continuous one. See
+    /// [`UnitsDef`] for the semantics.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`) = a continuous pool with linear regen, unchanged
+    /// and byte-identical for every config without it.
+    ///
+    /// # Interactions
+    ///
+    /// With it, `max` is the number of units (a whole number, fixed for
+    /// the run), `regen_per_sec` is the rate ONE recharging unit
+    /// progresses at (the reciprocal of its recharge time), `initial` is
+    /// a whole number of full units, and every cost on the pool must be
+    /// a whole number. Nothing may `gain` into the pool, and no
+    /// `tick_objective` may be `per` it (compile errors).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<UnitsDef>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this resource.
@@ -1058,7 +1077,54 @@ impl ResourceDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
     /// Staleness here only degrades the did-you-mean, never
     /// correctness — see `config_keys`' module docs ("Staleness").
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["max", "regen_per_sec", "initial"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
+        &["max", "regen_per_sec", "initial", "units"];
+}
+
+/// A pool of discrete recharging units ([`ResourceDef::units`]): `max`
+/// units, each either FULL, RECHARGING (with its own progress toward
+/// full) or WAITING to start, at most [`UnitsDef::concurrent`] recharging
+/// at once. A death knight's six runes, three recharging at a time:
+/// spending two at once brings both back together, which no continuous
+/// pool can do.
+///
+/// # Semantics
+///
+/// - The pool's sim word (`<resource>`) reads the FULL units, a whole
+///   number. A cost is paid from full units only.
+/// - Each unit spent starts recharging at progress 0 when fewer than
+///   `concurrent` recharge; otherwise it waits. When a recharge completes
+///   the unit is full again and the longest-waiting unit starts.
+/// - Every recharging unit progresses at the pool's `regen_per_sec`
+///   (units of progress per second), cached at the same fold points as a
+///   continuous pool's regen: a rate change rescales the time left on
+///   every recharge in flight (double the rate, half the time left).
+/// - A cast starved of units waits until enough recharges complete (the
+///   `k`-th completion at the current rate), as it waits on linear regen.
+/// - The pool is CAPPED while every unit is full (`time_capped`).
+/// - `initial` units start full; the rest start recharging (up to
+///   `concurrent`, at progress 0) or waiting.
+///
+/// # Fail closed
+///
+/// `concurrent` must be at least 1 (compile). `max` and `initial` must be
+/// whole numbers and `max` may not change during the run; a cost must be
+/// a whole number (run errors naming the resource). A `gain` into the
+/// pool, and a `tick_objective` `per` it, are compile errors. Unknown
+/// keys fail closed at `sim::compile`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnitsDef {
+    /// How many units recharge at once. No default: name it.
+    pub concurrent: u32,
+    /// Unknown keys collected at parse; anything not `_`-prefixed fails
+    /// closed at `sim::compile`, naming the resource.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl UnitsDef {
+    /// The declared field names, for `sim::compile`'s unknown-key walk.
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["concurrent"];
 }
 
 /// One action the rotation can cast: timing, resource cost/gain, and an
