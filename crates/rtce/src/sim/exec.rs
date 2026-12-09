@@ -3505,19 +3505,36 @@ impl<'a> Sim<'a, '_> {
     /// the pending `BuffExpire`, and a fresh one is scheduled at the new
     /// earliest expiry (the one-live-expiry invariant).
     fn extend_buff(&mut self, ei: usize) -> Result<(), PlanError> {
-        let x = self.sim_plan.extensions[ei];
+        let sim_plan = self.sim_plan;
+        let x = &sim_plan.extensions[ei];
         let bi = x.buff;
         debug_assert!(
             !self.ev_expected[bi],
             "sim::compile rejects extending an `ev_uptime: expected` buff"
         );
-        if self.buffs[bi].instances.is_empty() || x.by == 0.0 {
+        let by = match &x.by {
+            CompiledValue::Const(by) => *by,
+            value => {
+                // The slot tail is fresh here: every effect list runs after
+                // its caller's refresh (`begin_cast`, `start_segment`,
+                // `roll_procs_*`), and every effect that changes state
+                // refreshes after itself; `eval_field` asserts it.
+                let now = self.time;
+                self.eval_quantity(value, || {
+                    format!(
+                        "{}: `extend_buff` of `{}` `by` at t={now}",
+                        x.owner, sim_plan.buffs[bi].name
+                    )
+                })?
+            }
+        };
+        if self.buffs[bi].instances.is_empty() || by == 0.0 {
             return Ok(());
         }
         self.flush_before_change();
         self.flush_stacks(bi);
         for inst in &mut self.buffs[bi].instances {
-            inst.expire_at += x.by;
+            inst.expire_at += by;
         }
         self.buffs[bi].generation += 1;
         let generation = self.buffs[bi].generation;

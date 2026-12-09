@@ -73,7 +73,7 @@ fn run(simdef: &str, rotation: &str, seconds: f64) -> (sim::SimReport, Vec<(Buff
 /// `mark` (one cast) at 0 and `lengthen` (one cast) at 1; `strike` then
 /// casts at 2..7 in an 8 s fight. The charge (2.5 s) is up 0 → 2.5;
 /// `lengthen` adds `by`.
-fn def(by: f64) -> String {
+fn def(by: impl std::fmt::Display) -> String {
     format!(
         r#"{{ "defaults": {{ "gcd": 1 }}, "actions": {{
             "mark": {{ "cast_time": "0", "cooldown": 100,
@@ -316,7 +316,95 @@ fn an_extend_buff_entry_parses_and_round_trips() {
         e,
         EffectDef::ExtendBuff(ExtendBuff {
             buff: "charge".into(),
-            by: 0.3
+            by: 0.3.into()
+        })
+    );
+    let back: EffectDef = serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
+    assert_eq!(back, e);
+}
+
+/// `by` may be an expression, evaluated where the effect runs:
+/// `lengthen` fires at 1, so `"0.25 + time"` adds 1.25 s — the literal
+/// 1.25 pin exactly (800, uptime 3.75 / 8). Contrast `"0.25 + 2 *
+/// time"`: 2.25 s, the charge runs 0 → 4.75 — strikes at 2, 3 and 4
+/// doubled, 900, uptime 4.75 / 8.
+#[test]
+fn an_expression_extension_is_evaluated_where_the_effect_runs() {
+    let (r, changes) = run(&def(r#""0.25 + time""#), ROT, 8.0);
+    assert_eq!(r.total.total_damage, 800.0);
+    assert!((r.buffs["charge"].uptime - 3.75 / 8.0).abs() < 1e-12);
+    assert_eq!(changes[1], (BuffChange::Extended, 1));
+    let (r, _) = run(&def(r#""0.25 + 2 * time""#), ROT, 8.0);
+    assert_eq!(r.total.total_damage, 900.0);
+    assert!((r.buffs["charge"].uptime - 4.75 / 8.0).abs() < 1e-12);
+}
+
+/// `by` reads the state as of the effect, not as of the cast's rule
+/// check: `mark` also applies `other`; `lengthen` first removes it, then
+/// extends by `1.25 * (1 - buff.other)` — 1.25 s, the literal pin (800).
+/// Read stale, `buff.other` would still be 1: no extension, 700.
+#[test]
+fn an_expression_extension_reads_an_earlier_effects_state() {
+    let simdef = def(r#""1.25 * (1 - buff.other)""#)
+        .replace(
+            r#""effects": [ { "apply_buff": "charge" } ]"#,
+            r#""effects": [ { "apply_buff": "charge" }, { "apply_buff": "other" } ]"#,
+        )
+        .replace(
+            r#""effects": [ { "extend_buff""#,
+            r#""effects": [ { "remove_buff": "other" }, { "extend_buff""#,
+        )
+        .replace(
+            r#""buffs": { "charge""#,
+            r#""buffs": { "other": { "duration": 100 }, "charge""#,
+        );
+    for want in [
+        r#"{ "apply_buff": "other" }"#,
+        r#"{ "remove_buff": "other" }, { "extend_buff""#,
+        r#""other": { "duration": 100 }"#,
+    ] {
+        assert!(simdef.contains(want), "{want}: {simdef}");
+    }
+    let (r, changes) = run(&simdef, ROT, 8.0);
+    assert_eq!(r.total.total_damage, 800.0);
+    assert!((r.buffs["charge"].uptime - 3.75 / 8.0).abs() < 1e-12);
+    assert_eq!(changes[1], (BuffChange::Extended, 1));
+}
+
+/// An expression's value fails closed where it is evaluated: negative
+/// at 1 (`time - 5` = -4) is a run error naming the effect's owner and
+/// the instant; an `objective.<name>` read is a compile error (no
+/// action world to read it in); an unknown symbol a compile error.
+#[test]
+fn an_expression_extension_fails_closed() {
+    let (plan, sp) = try_compile(&def(r#""time - 5""#), ROT).unwrap();
+    let e = sim::run(&plan, &sp, &build(), &scenario(8.0), sim::Mode::Expected).unwrap_err();
+    assert!(
+        e.what
+            .contains("action `lengthen`: `extend_buff` of `charge` `by` at t=1: evaluated to -4"),
+        "{}",
+        e.what
+    );
+    let e = try_compile(&def(r#""objective.hit""#), ROT).unwrap_err();
+    assert!(
+        e.contains("an `objective.<name>` read is not allowed"),
+        "{e}"
+    );
+    let e = try_compile(&def(r#""tiem""#), ROT).unwrap_err();
+    assert!(e.contains("tiem"), "{e}");
+}
+
+/// An expression entry round-trips as config too, compared as text.
+#[test]
+fn an_expression_extend_buff_entry_round_trips() {
+    let e: EffectDef =
+        serde_json::from_str(r#"{ "extend_buff": { "buff": "charge", "by": "0.1 * time" } }"#)
+            .unwrap();
+    assert_eq!(
+        e,
+        EffectDef::ExtendBuff(ExtendBuff {
+            buff: "charge".into(),
+            by: "0.1 * time".into()
         })
     );
     let back: EffectDef = serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();

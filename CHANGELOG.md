@@ -8,6 +8,18 @@ until then, per semver's "anything goes" pre-1.0 clause).
 ## [Unreleased]
 
 ### Changed
+- `extend_buff`'s `by` takes an expression as well as a number
+  (`"by": "0.1 * time"`): evaluated every time the effect runs, where it
+  sits in its list (whether or not the buff is up), with a proc
+  `chance`'s symbols; a non-finite or negative value is a run error
+  naming the owner, the buff and the instant, and an `objective.<name>`
+  read is a compile error. A literal is validated at compile exactly as
+  before. `ExtendBuff::by` is now a `NumOrExpr` (Rust callers write
+  `0.3.into()`); equality compares a literal bitwise and an expression
+  as text. Pinned by `tests/extend_buff.rs` (`"0.25 + time"` at 1 is the
+  literal 1.25 pin, 800; `"0.25 + 2 * time"` 900; `time - 5` fails at
+  t=1). SimulationCraft's Demonic (Metamorphosis extended by Eye Beam's
+  hasted channel time).
 - `free_cast_procs` chains: a hit proc that considers a flagged action
   may now `cast_action` or `delayed_cast` (it was a compile error), and
   a flagged target rolls its own hit procs in turn. Only a CYCLE fails

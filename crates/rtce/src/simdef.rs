@@ -3407,8 +3407,8 @@ pub enum EffectDef {
 
 /// The payload of [`EffectDef::ExtendBuff`]: which buff, and by how much.
 ///
-/// Equality compares `by` bitwise (`f64::to_bits`), as
-/// [`DelayedCast`]'s `after`.
+/// Equality compares a literal `by` bitwise (`f64::to_bits`), as
+/// [`DelayedCast`]'s `after`, and an expression as text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtendBuff {
@@ -3427,7 +3427,9 @@ pub struct ExtendBuff {
     ///
     /// See [`EffectDef::ExtendBuff`].
     pub buff: String,
-    /// Seconds added to every live instance's expiry.
+    /// Seconds added to every live instance's expiry: a literal or an
+    /// expression (SimulationCraft's Demonic extends Metamorphosis by
+    /// Eye Beam's hasted channel time).
     ///
     /// # Default
     ///
@@ -3435,19 +3437,29 @@ pub struct ExtendBuff {
     ///
     /// # Evaluation instant
     ///
-    /// A bare literal, checked at `sim::compile`: it must be finite and
+    /// A literal is checked at `sim::compile`: it must be finite and
     /// `>= 0` (`-0.0` counts as `0`; `0` is a no-op), or the compile
-    /// fails naming the owner. A shortening is not supported.
+    /// fails naming the owner. An expression (a proc `chance`'s symbols,
+    /// but no `objective.<name>` read: a compile error) is evaluated
+    /// every time the effect runs, where it sits in its list (whether or
+    /// not the buff is up); a non-finite or negative value is a run error
+    /// naming the owner, the buff and the instant. A shortening is not
+    /// supported.
     ///
     /// # Interactions
     ///
     /// See [`EffectDef::ExtendBuff`].
-    pub by: f64,
+    pub by: NumOrExpr,
 }
 
 impl PartialEq for ExtendBuff {
     fn eq(&self, other: &Self) -> bool {
-        self.buff == other.buff && self.by.to_bits() == other.by.to_bits()
+        self.buff == other.buff
+            && match (&self.by, &other.by) {
+                (NumOrExpr::Num(a), NumOrExpr::Num(b)) => a.to_bits() == b.to_bits(),
+                (NumOrExpr::Expr(a), NumOrExpr::Expr(b)) => a == b,
+                _ => false,
+            }
     }
 }
 impl Eq for ExtendBuff {}
