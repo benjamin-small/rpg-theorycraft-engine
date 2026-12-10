@@ -365,6 +365,16 @@ const PER_HIT_ROLL_LIMIT: f64 = 10_000.0;
 /// answer to compute in the first place.
 const INSTANT_CHAIN_LIMIT: u32 = 10_000;
 
+/// Hard bound on chains ([`Sim::try_chain`]) at ONE instant before the
+/// sim fails closed. A chained cast whose first segment is instant lands
+/// it inline and reaches its next boundary at the same time; a gate still
+/// true there chains again, by recursion, with time never advancing —
+/// a config with no finite answer, like [`INSTANT_CHAIN_LIMIT`]'s. Small,
+/// unlike that one, because each chain here nests a stack frame where that
+/// limit counts loop turns: a real rotation chains at most once or twice
+/// an instant.
+const CHAIN_AT_ONE_INSTANT_LIMIT: u32 = 64;
+
 /// Hard bound on events processed at the fight horizon (`t == duration`)
 /// before [`Sim::run_loop`]'s drain fails closed rather than hang — the
 /// same fail-closed shape as [`INSTANT_CHAIN_LIMIT`], deliberately a
@@ -1712,6 +1722,9 @@ struct Sim<'a, 'sink> {
     /// the cast it is about to begin: set by [`Sim::try_chain`], taken
     /// by [`Sim::begin_cast`], `0` otherwise.
     chain_carry: u32,
+    /// The time of the latest chain and how many chains have begun at it
+    /// ([`CHAIN_AT_ONE_INSTANT_LIMIT`]).
+    chain_instant: (f64, u32),
     /// Index (into [`SimPlan::rules`]) of the rotation rule that started
     /// the in-flight cast — or, between casts, the most recent one. Set
     /// immediately BEFORE every rotation [`Sim::begin_cast`] (by
@@ -1912,6 +1925,7 @@ impl<'a> Sim<'a, '_> {
             segments_total: 0,
             segments_done: 0,
             chain_carry: 0,
+            chain_instant: (f64::NAN, 0),
             cast_rule: None,
             pending_snapshot: None,
             impact_deposits: Vec::new(),
@@ -4848,9 +4862,10 @@ impl<'a> Sim<'a, '_> {
     /// the player-cancel check. Returns `true` if the cast was cut and a
     /// chained cast began (the caller must then stop).
     ///
-    /// - Only if the cast's starting rule chains, and — at a boundary
-    ///   with more than one segment left — its `chain_if` holds here
-    ///   (the last boundary needs none). Never at the horizon instant.
+    /// - Only if the cast's starting rule chains (`chain` or
+    ///   `chain_if`), and its `chain_if` holds here — except at the
+    ///   boundary with one segment left of a `chain: true` rule, which
+    ///   needs none. Never at the horizon instant.
     /// - The rotation is scanned as a decision would, in rank order down
     ///   to the chain set's lowest rule, through
     ///   [`Sim::rule_gates_with`] (`when` → cooldown → cost, cost with
@@ -4869,12 +4884,15 @@ impl<'a> Sim<'a, '_> {
         let rule = &sim_plan.rules[ridx];
         debug_assert_eq!(rule.action, action, "the in-flight cast is its rule's");
         let now = self.time;
-        if !rule.chain || now >= self.duration {
+        if !(rule.chain || rule.chain_if.is_some()) || now >= self.duration {
             return Ok(false);
         }
         let carry = self.segments_total - self.segments_done;
         self.refresh_time_varying_slots();
-        if carry > 1 {
+        // `chain: true` chains at the last boundary without `chain_if`;
+        // every other boundary — and every boundary of a `chain_if`
+        // alone — needs it truthy.
+        if carry > 1 || !rule.chain {
             let Some(gate) = &rule.chain_if else {
                 return Ok(false);
             };
@@ -4911,6 +4929,21 @@ impl<'a> Sim<'a, '_> {
             else {
                 return Ok(false);
             };
+            let (at, n) = self.chain_instant;
+            let n = if at == now { n + 1 } else { 1 };
+            if n > CHAIN_AT_ONE_INSTANT_LIMIT {
+                return Err(PlanError {
+                    what: format!(
+                        "chain livelock: action `{}` at t={now} — the chained cast \
+                         opens with an instant segment and its chain_if still holds \
+                         at the next boundary, so {CHAIN_AT_ONE_INSTANT_LIMIT} chains \
+                         began without time advancing; gate the chain on something \
+                         the cast changes, or open it with a timed segment",
+                        sim_plan.actions[act].name
+                    ),
+                });
+            }
+            self.chain_instant = (now, n);
             if let Some(cast_id) = self.traced_cast_id() {
                 self.emit(SimEventKind::CastChained {
                     cast_id,
@@ -20592,6 +20625,197 @@ mod tests {
             assert_eq!(r.actions["drip"].casts, 3);
         }
 
+        // ==============================================================
+        // `chain_if` WITHOUT `chain` — SimulationCraft's `early_chain_if`
+        // on a channel with no `chain=1`: the cast chains at ANY non-last
+        // boundary where `chain_if` holds, the one-left boundary
+        // included, and nowhere else.
+        //
+        // Fixture: `tick` = `[0.5 → 1, 0.5 → 10, 0.5 → 100]`, `tock` =
+        // `[0.5 → 1000] × 3`, EV — every total's digits count the
+        // landings of each segment kind.
+        // ==============================================================
+
+        const TICK: &str = r#"{ "segments": [
+            { "duration": 0.5, "damage": { "stats": { "dmg": 1 } } },
+            { "duration": 0.5, "damage": { "stats": { "dmg": 10 } } },
+            { "duration": 0.5, "damage": { "stats": { "dmg": 100 } } } ] }"#;
+        const TOCK: &str = r#"{ "segments": [
+            { "duration": 0.5, "damage": { "stats": { "dmg": 1000 } } },
+            { "duration": 0.5, "damage": { "stats": { "dmg": 1000 } } },
+            { "duration": 0.5, "damage": { "stats": { "dmg": 1000 } } } ] }"#;
+
+        fn tick_simdef() -> String {
+            format!(
+                r#"{{ "actions": {{ "tick": {TICK}, "tock": {TOCK} }},
+                      "damage_objective": "hit" }}"#
+            )
+        }
+
+        // --------------------------------------------------------------
+        // The Disintegrate shape: `chain_if: "and(segments_remain <= 1,
+        // casts.tick <= 1)"` alone — chain at the penultimate tick only
+        // while the condition holds.
+        //   tick A 0: 1 @0.5 (two left: false), 10 @1.0 (one left,
+        //     casts 1: true) → CHAINED, carrying 1;
+        //   tick B 1.0, 3 + 1 segments: 1 @1.5, 10 @2.0, 100 @2.5 (one
+        //     left, casts 2: false — no chain), the carried 100 @3.0;
+        //   tick C 3.0: 1 @3.5.
+        //   Weight 2: 1 + 10 + 1 + 10 = 22, casts 2 (unchained: 1, 10,
+        //     100, 1 = 112).
+        //   Weight 3.5: 11 + 211 + 1 = 223, casts 3, cancelled 0. With
+        //     `chain: true` too, B chains at 2.5 unconditionally: 11 +
+        //     111 + (1 @3.0, 10 @3.5) = 133.
+        // --------------------------------------------------------------
+        #[test]
+        fn chain_if_alone_chains_at_the_one_left_boundary_only_where_it_holds() {
+            let def = tick_simdef();
+            let gate = r#""chain_if": "and(segments_remain <= 1, casts.tick <= 1)""#;
+            let alone = format!(r#"[ {{ "action": "tick", {gate} }} ]"#);
+            let r = cancel_ev(&def, &alone, 2.0);
+            assert_total(&r, 22.0, "chained at one left");
+            assert_eq!(r.actions["tick"].casts, 2);
+            let r = cancel_ev(&def, r#"[ { "action": "tick" } ]"#, 2.0);
+            assert_total(&r, 112.0, "unchained");
+            let r = cancel_ev(&def, &alone, 3.5);
+            assert_total(&r, 223.0, "falsy at B's one-left boundary");
+            assert_eq!(r.actions["tick"].casts, 3);
+            assert_eq!(r.actions["tick"].cancelled, 0);
+            let r = cancel_ev(
+                &def,
+                &format!(r#"[ {{ "action": "tick", "chain": true, {gate} }} ]"#),
+                3.5,
+            );
+            assert_total(&r, 133.0, "chain: true chains B unconditionally");
+            assert_eq!(r.actions["tick"].casts, 3);
+            let r = cancel_run(
+                &def,
+                &alone,
+                3.5,
+                Mode::MonteCarlo {
+                    iterations: 3,
+                    seed: 1,
+                },
+            )
+            .unwrap();
+            assert_total(&r, 223.0, "mc chain_if alone");
+        }
+
+        // --------------------------------------------------------------
+        // An EARLIER boundary chains too, carrying every unlanded
+        // segment; the last boundary chains only if `chain_if` holds.
+        // `chain_if: "casts.tick == 1"` alone, weight 3:
+        //   tick A 0: 1 @0.5 (casts 1, two left) → CHAINED, carrying 2;
+        //   tick B 0.5, 3 + 2 segments: 1 @1.0 (casts 2), 10 @1.5,
+        //     100 @2.0, 100 @2.5 (one left, false), 100 @3.0.
+        //   1 + 311 = 312, casts 2.
+        // With `chain: true` too, B chains at 2.5: 1 + 211 + (1 @3.0)
+        //   = 213, casts 3. Unchained: 111 + 111 = 222.
+        // --------------------------------------------------------------
+        #[test]
+        fn chain_if_alone_chains_early_and_lands_the_rest_when_falsy() {
+            let def = tick_simdef();
+            let r = cancel_ev(
+                &def,
+                r#"[ { "action": "tick", "chain_if": "casts.tick == 1" } ]"#,
+                3.0,
+            );
+            assert_total(&r, 312.0, "chain_if alone");
+            assert_eq!(r.actions["tick"].casts, 2);
+            let r = cancel_ev(
+                &def,
+                r#"[ { "action": "tick", "chain": true, "chain_if": "casts.tick == 1" } ]"#,
+                3.0,
+            );
+            assert_total(&r, 213.0, "chain + chain_if");
+            assert_eq!(r.actions["tick"].casts, 3);
+            let r = cancel_ev(&def, r#"[ { "action": "tick" } ]"#, 3.0);
+            assert_total(&r, 222.0, "unchained");
+        }
+
+        // --------------------------------------------------------------
+        // `chain_group` works with `chain_if` alone. Rules `[tock (when
+        // "and(casts.tick >= 1, casts.tock == 0)"), tick]`, both
+        // `chain_if: "segments_remain <= 1"`, weight 2:
+        //   tick A 0: 1 @0.5, 10 @1.0 (one left) → the scan's first
+        //     eligible rule is tock, in the group → CHAINED into tock,
+        //     carrying 1;
+        //   tock B 1.0: 1000 @1.5, 1000 @2.0.  2011, tock casts 1.
+        // Without the group tock blocks the chain: tick 100 @1.5, tock
+        //   1000 @2.0 → 1111.
+        // --------------------------------------------------------------
+        #[test]
+        fn a_chain_group_chains_with_chain_if_alone() {
+            let def = tick_simdef();
+            let rules = |group: &str| {
+                format!(
+                    r#"[ {{ "action": "tock", "when": "and(casts.tick >= 1, casts.tock == 0)",
+                            "chain_if": "segments_remain <= 1" {group} }},
+                         {{ "action": "tick", "chain_if": "segments_remain <= 1" {group} }} ]"#
+                )
+            };
+            let r = cancel_ev(&def, &rules(r#", "chain_group": "g""#), 2.0);
+            assert_total(&r, 2011.0, "group");
+            assert_eq!(r.actions["tock"].casts, 1);
+            let r = cancel_ev(&def, &rules(""), 2.0);
+            assert_total(&r, 1111.0, "no group");
+        }
+
+        // --------------------------------------------------------------
+        // A chain whose replacement opens with an instant segment lands
+        // that segment inline and reaches its next boundary at the same
+        // instant; a `chain_if` still true there chains again, without
+        // time ever advancing (PR #92 review). It fails closed, naming
+        // the action and the time, instead of recursing until the stack
+        // overflows. `pulse`: an instant 1, then 10 after 1 s.
+        // --------------------------------------------------------------
+        #[test]
+        fn instant_chain_recasts_fail_closed() {
+            let def = r#"{ "actions": { "pulse": { "segments": [
+                    { "duration": 0, "damage": { "stats": { "dmg": 1 } } },
+                    { "duration": 1, "damage": { "stats": { "dmg": 10 } } } ] } },
+                  "damage_objective": "hit" }"#;
+            let e = cancel_run(
+                def,
+                r#"[ { "action": "pulse", "chain_if": "1" } ]"#,
+                3.0,
+                Mode::Expected,
+            )
+            .unwrap_err()
+            .what;
+            assert!(e.contains("chain livelock: action `pulse` at t=0"), "{e}");
+            // One chain at an instant is fine: `chain_if` true only for
+            // the first cast chains once at t=0, then the chained cast
+            // lands its 10 and the carried 10 at 1.0 and 2.0, and a
+            // third cast lands 1 at 2.0 and 10 at 3.0. 1 + 1 + 10 + 10 +
+            // 1 + 10 = 33.
+            let r = cancel_ev(
+                def,
+                r#"[ { "action": "pulse", "chain_if": "casts.pulse == 1" } ]"#,
+                3.0,
+            );
+            assert_total(&r, 33.0, "one chain at an instant");
+        }
+
+        // --------------------------------------------------------------
+        // The livelock count is per instant: a chain at each of many
+        // DIFFERENT times never trips it. `beam`: two 1 s segments of 1,
+        // `chain_if: "1"`, 200 s. Every landing at 1.0 .. 199.0 is a
+        // boundary that chains (carrying the rest), so 199 chains at 199
+        // instants, far past CHAIN_AT_ONE_INSTANT_LIMIT; one landing a
+        // second, 1.0 .. 200.0: total 200, casts 200.
+        // --------------------------------------------------------------
+        #[test]
+        fn chains_at_many_instants_never_trip_the_livelock_limit() {
+            let def = r#"{ "actions": { "beam": { "segments": [
+                    { "duration": 1, "damage": { "stats": { "dmg": 1 } } },
+                    { "duration": 1, "damage": { "stats": { "dmg": 1 } } } ] } },
+                  "damage_objective": "hit" }"#;
+            let r = cancel_ev(def, r#"[ { "action": "beam", "chain_if": "1" } ]"#, 200.0);
+            assert_total(&r, 200.0, "a chain a second for 200 s");
+            assert_eq!(r.actions["beam"].casts, 200);
+        }
+
         /// The compile error for `rules_json` over the chain fixture.
         fn chain_error(rules_json: &str) -> String {
             let plan = seg_plan();
@@ -20608,14 +20832,27 @@ mod tests {
                 e.contains("rotation rule 0 (action `jab`): `chain` needs an action with at least 2 segments"),
                 "{e}"
             );
-            let e = chain_error(r#"[ { "action": "drip", "chain_if": "1" } ]"#);
+            let e = chain_error(r#"[ { "action": "jab", "chain_if": "1" } ]"#);
             assert!(
-                e.contains("rotation rule 0 (action `drip`): `chain_if` needs `chain: true`"),
+                e.contains("rotation rule 0 (action `jab`): `chain_if` needs an action with at least 2 segments"),
                 "{e}"
             );
             let e = chain_error(r#"[ { "action": "drip", "chain_group": "g" } ]"#);
             assert!(
-                e.contains("rotation rule 0 (action `drip`): `chain_group` needs `chain: true`"),
+                e.contains(
+                    "rotation rule 0 (action `drip`): `chain_group` needs `chain: true` or `chain_if`"
+                ),
+                "{e}"
+            );
+            let e = chain_error(r#"[ { "action": "drip", "chain_if": "1", "interrupt": true } ]"#);
+            assert!(
+                e.contains("rotation rule 0 (action `drip`): `chain_if` and `interrupt` together are not supported"),
+                "{e}"
+            );
+            let e =
+                chain_error(r#"[ { "action": "drip", "chain_if": "1", "interrupt_if": "1" } ]"#);
+            assert!(
+                e.contains("rotation rule 0 (action `drip`): `chain_if` and `interrupt` together are not supported"),
                 "{e}"
             );
             let e = chain_error(r#"[ { "action": "drip", "chain": true, "interrupt": true } ]"#);

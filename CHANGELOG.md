@@ -81,6 +81,21 @@ until then, per semver's "anything goes" pre-1.0 clause).
   unit is filled before a recharge: 12 vs 20; a gain of two: 11; a full
   pool stays 6; `overflow.rune` reads the units refused, a gain of two
   into one spent: 1). Configs that compiled before are unchanged.
+- `Rule::chain_if` without `Rule::chain` (it was a compile error):
+  SimulationCraft's `early_chain_if` on a channel with no `chain=1`. The
+  cast chains at ANY non-last boundary where `chain_if` is truthy, the
+  one-segment-left boundary included, and nowhere else; where it is
+  falsy the cast continues to its last landing. Everything else is a
+  `chain`'s (scan, carried segments, segment words, `chain_group` —
+  now allowed with `chain_if` alone — never at the horizon, no RNG
+  draw, `cancelled` unchanged); `chain_if` alone with `interrupt` /
+  `interrupt_if`, or on an action of fewer than 2 segments, is a
+  positioned compile error. `chain` + `chain_if` is unchanged. Pinned by
+  the `segments` tests in `sim::exec` (`tick` = `[0.5 → 1, 10, 100]`:
+  `and(segments_remain <= 1, casts.tick <= 1)` 22 at 2 s vs unchained
+  112, 223 at 3.5 s vs 133 with `chain: true`; `casts.tick == 1` 312 vs
+  213 with `chain` vs 222 unchained; a `chain_group` 2011 vs 1111).
+  Devastation's Disintegrate under Mass Disintegrate.
 - `BankDef::tick_scale`: an expression read at each bank tick that
   scales what the tick credits (the bank still drains `bank / n`), with
   a proc `chance`'s symbols (objectives allowed); a negative or
