@@ -847,6 +847,10 @@ pub struct SimPlan {
     /// in [`SimPlan::resources`] order), right after the proc clocks and
     /// before [`SimPlan::objective_base`].
     pub spent_base: usize,
+    /// First slot of the `overflow.<resource>` range (one slot per
+    /// resource, in [`SimPlan::resources`] order), right after the
+    /// `spent.<resource>` range and before [`SimPlan::objective_base`].
+    pub overflow_base: usize,
     /// Resources, compiled, in name-sorted order — also their bare
     /// identifier's sim-slot order (`sim_base + 2 + i`).
     pub resources: Vec<CompiledResource>,
@@ -952,6 +956,8 @@ struct SimSymbols<'a> {
     since_base: usize,
     /// First slot of the `spent.<resource>` range (one per resource).
     spent_base: usize,
+    /// First slot of the `overflow.<resource>` range (one per resource).
+    overflow_base: usize,
     objective_names: Vec<&'a str>,
     objective_base: usize,
     resource_names: Vec<&'a str>,
@@ -1008,7 +1014,10 @@ impl<'a> SimSymbols<'a> {
         // What the last cast spent, one slot per resource, after the
         // proc clocks: a config without resources keeps its layout.
         let spent_base = since_base + 2 * proc_names.len();
-        let objective_base = spent_base + simdef.resources.len();
+        // What the last gain into each resource lost to its cap, one slot
+        // per resource, after `spent.*`.
+        let overflow_base = spent_base + simdef.resources.len();
+        let objective_base = overflow_base + simdef.resources.len();
         let mut forbidden = BTreeMap::new();
         for (name, b) in &simdef.buffs {
             if b.ev_uptime == EvUptime::Expected {
@@ -1079,6 +1088,7 @@ impl<'a> SimSymbols<'a> {
             proc_names,
             since_base,
             spent_base,
+            overflow_base,
             objective_base,
             objective_names: plan.objective_names(),
             resource_names,
@@ -1224,6 +1234,14 @@ impl Symbols for SimSymbols<'_> {
                 .iter()
                 .position(|r| *r == rest)
                 .map(|i| (self.spent_base + i) as u16);
+        }
+        // A name that starts `overflow.` but names no resource falls
+        // through to the plan's own stats and conditions.
+        if let Some(i) = name
+            .strip_prefix("overflow.")
+            .and_then(|rest| self.resource_names.iter().position(|r| *r == rest))
+        {
+            return Some((self.overflow_base + i) as u16);
         }
         if let Some(rest) = name.strip_prefix("react.") {
             if !self.reaction {
@@ -2915,6 +2933,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         objective_base: syms.objective_base,
         since_base: syms.since_base,
         spent_base: syms.spent_base,
+        overflow_base: syms.overflow_base,
         slot_width: syms.slot_width(),
         resources,
         actions,
@@ -3427,10 +3446,12 @@ mod tests {
         // + gcd_remaining, cast_remaining, casting.*(2), prev_gcd.*(2)
         //   = 24 (in-cast actions),
         // + since_roll.*(1), since_fire.*(1) = 26 (proc clocks),
-        // + spent.*(1) = 27 (what the last cast spent, last)
+        // + spent.*(1) = 27 (what the last cast spent),
+        // + overflow.*(1) = 28 (what the last gain lost to the cap, last)
         assert_eq!(sp.since_base, sp.sim_base + 24);
         assert_eq!(sp.spent_base, sp.sim_base + 26);
-        assert_eq!(sp.slot_width, sp.sim_base + 27 + 2); // + 2 objective slots (slice 6)
+        assert_eq!(sp.overflow_base, sp.sim_base + 27);
+        assert_eq!(sp.slot_width, sp.sim_base + 28 + 2); // + 2 objective slots (slice 6)
     }
 
     #[test]

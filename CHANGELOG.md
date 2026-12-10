@@ -30,6 +30,20 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- Sim word `overflow.<resource>`: what the most recent gain naming the
+  resource lost to its cap (`amount + gain - max`, at least 0), stamped
+  as the gain is applied by every action whose `gain` names it, rotation
+  cast or free cast, whatever the amount; a gain into another resource
+  leaves it, and it reads 0 before the first. The gaining cast's damage,
+  effects and later procs read it. Pinned by `tests/overflow.rs` (+2
+  against a cap of 3: 0, 10, 20, 20, 20 vs the pool's 20, 30, 30, 30,
+  30; a free cast's +1 read by a later proc, coil at 2 only; an energy
+  gain keeps cp's 1; Expected mode the same). SimulationCraft's Feral
+  Druid: a combo point generated over the cap (Coiled to Spring,
+  Overflowing Power). Only the gain's own loss counts: a cap lowered
+  at the same instant is not overflow. A name `overflow.<x>` with no
+  resource `<x>` stays a stat or condition. Configs that don't read it
+  are unchanged.
 - `BankDef::tick_scale`: an expression read at each bank tick that
   scales what the tick credits (the bank still drains `bank / n`), with
   a proc `chance`'s symbols (objectives allowed); a negative or

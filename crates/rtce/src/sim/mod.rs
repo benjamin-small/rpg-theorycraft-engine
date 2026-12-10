@@ -55,6 +55,16 @@
 //!   and never stamp it. A finisher that spends every combo point reads
 //!   it at its landing for its damage, the durations of the buffs it
 //!   applies, its gains and its procs; the pool itself is already paid.
+//! - `overflow.<resource>` — what the most recent gain naming
+//!   `<resource>` lost to its cap (`amount + gain − max`, at least `0`),
+//!   stamped as the gain is applied by every action whose `gain` names
+//!   the resource, rotation cast or free cast alike, whatever the amount;
+//!   a gain into another resource leaves it, and it reads `0` before the
+//!   first. The gaining cast's damage, effects and later procs (procs
+//!   roll in name order) read it: a combo point generated over the cap.
+//!   Only the gain's own loss counts (a cap lowered at the same instant
+//!   is not overflow), and `overflow.<x>` with no resource `<x>` is
+//!   left to the plan's stats and conditions.
 //! - each resource, by its bare name — the resource's current amount.
 //! - `cooldown.<action>` — seconds remaining before `<action>` is off
 //!   cooldown (`0` = ready).
@@ -395,7 +405,7 @@
 //!   segments_done, segments_remain, gcd_remaining, cast_remaining,
 //!   casting.<action>…, prev_gcd.<action>…, react.<buff>…,
 //!   since_roll.<proc>…, since_fire.<proc>…, spent.<resource>…,
-//!   objective.<name>… ]
+//!   overflow.<resource>…, objective.<name>… ]
 //! ```
 //!
 //! The `react.<buff>…` range exists only when

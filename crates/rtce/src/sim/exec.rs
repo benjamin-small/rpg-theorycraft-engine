@@ -1060,6 +1060,9 @@ struct ResourceRt {
     /// resource (`spent.<resource>`): `0.0` when its cost names none of
     /// it, and before the first cast.
     spent: f64,
+    /// What the most recent gain naming this resource lost to its cap
+    /// (`overflow.<resource>`): `0.0` before the first.
+    overflow: f64,
     /// A unit pool's ([`crate::simdef::UnitsDef`]) recharging units, as
     /// the progress each still needs to be full (in `(0, 1]`, ascending:
     /// the next to complete first). Empty, and never used, for a
@@ -1931,6 +1934,7 @@ impl<'a> Sim<'a, '_> {
                     tracked: false,
                     integral: 0.0,
                     spent: 0.0,
+                    overflow: 0.0,
                     lanes: Vec::with_capacity(sim_plan.resources[ri].units.unwrap_or(0) as usize),
                     waiting: 0,
                     units_max: 0.0,
@@ -4236,7 +4240,12 @@ impl<'a> Sim<'a, '_> {
         for (ri, amt) in gains {
             self.settle_resource(ri, now);
             let max = self.resource_max[ri];
-            self.resources[ri].amount = (self.resources[ri].amount + amt).min(max);
+            // `overflow.<resource>`: what the cap cut off THIS gain. A cap
+            // lowered at this instant may leave the pool above it; that
+            // excess is the cap's cut, not the gain's.
+            let total = self.resources[ri].amount.min(max) + amt;
+            self.resources[ri].overflow = (total - max).max(0.0);
+            self.resources[ri].amount = total.min(max);
             self.trace_resource(ri, ResourceChange::Gain, self.traced_cast_id());
         }
         Ok(())
@@ -4310,6 +4319,7 @@ impl<'a> Sim<'a, '_> {
         // `spent.<resource>`.
         for (ri, r) in self.resources.iter().enumerate() {
             self.scratch.slots[sim_plan.spent_base + ri] = r.spent;
+            self.scratch.slots[sim_plan.overflow_base + ri] = r.overflow;
         }
         // `react.<buff>`, for the tracked buffs only (no other slot of
         // the range is ever read).
