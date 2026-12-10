@@ -58,12 +58,25 @@ fn run(
           "procs": {{ {procs} }},
           "damage_objective": "hit" }}"#
     );
-    let plan = plan::compile(&game()).unwrap();
-    let simdef: SimDef = serde_json::from_str(&def).map_err(|e| e.to_string())?;
+    run_def(&game(), &def, r#"{ "dmg": 0.0 }"#, rules, secs, mode)
+}
+
+/// One run of `def` (a SimDef) under `game`, the build's stats being
+/// `stats`, with `rules`, for `secs`.
+fn run_def(
+    game: &GameDef,
+    def: &str,
+    stats: &str,
+    rules: &str,
+    secs: f64,
+    mode: sim::Mode,
+) -> Result<Seen, String> {
+    let plan = plan::compile(game).map_err(|e| e.to_string())?;
+    let simdef: SimDef = serde_json::from_str(def).map_err(|e| e.to_string())?;
     let rotation: Rotation =
         serde_json::from_str(&format!(r#"{{ "rules": [ {rules} ] }}"#)).unwrap();
     let sp = sim::compile(&plan, &simdef, &rotation).map_err(|e| e.to_string())?;
-    let build: BuildState = serde_json::from_str(r#"{ "stats": { "dmg": 0.0 } }"#).unwrap();
+    let build: BuildState = serde_json::from_str(&format!(r#"{{ "stats": {stats} }}"#)).unwrap();
     let scenario: Scenario = serde_json::from_str(&format!(
         r#"{{ "phases": [ {{ "name": "p", "weight": {secs} }} ] }}"#
     ))
@@ -204,6 +217,57 @@ fn an_unknown_resource_fails_to_compile() {
         .err()
         .unwrap();
     assert!(e.contains("overflow.nope"), "{e}");
+}
+
+/// A gain counts only what IT lost: a cap lowered at the same instant
+/// is not overflow. `cp`'s cap is `1 + 2 × buff.big`. `grow` (1 s)
+/// applies `big` at 1 (cap 3); `pump` (+2) lands at 2 (0 → 2) and 3
+/// (2 → 3); `drop` lands at 4, and its proc removes `big` (cap 1) and
+/// then free-casts `extra` (+1). The pool already holds more than the
+/// new cap, so `extra` lands at 1 and loses 1 of its 1: `100 ×
+/// overflow.cp` = 100. Counting the cap's cut too would read 3: 300.
+#[test]
+fn a_lowered_cap_is_not_the_gain_s_overflow() {
+    let def = r#"{ "resources": {
+          "cp": { "max": "1 + 2 * buff.big", "regen_per_sec": "0", "initial": "0" } },
+      "actions": {
+        "grow": { "cast_time": "1", "damage": {}, "effects": [ { "apply_buff": "big" } ] },
+        "pump": { "cast_time": "1", "gain": { "cp": 2.0 }, "damage": {} },
+        "drop": { "cast_time": "1", "damage": {} },
+        "extra": { "cast_time": "0", "gain": { "cp": 1.0 },
+                   "damage": { "stats": { "dmg": "100 * overflow.cp" } } } },
+      "buffs": { "big": { "duration": 100 } },
+      "procs": { "p": { "trigger": "on_cast", "chance": "1", "actions": ["drop"],
+                        "effects": [ { "remove_buff": "big" }, { "cast_action": "extra" } ] } },
+      "damage_objective": "hit" }"#;
+    let rules = r#"{ "action": "grow", "when": "casts.grow < 1" },
+                   { "action": "pump", "when": "casts.pump < 2" }, { "action": "drop" }"#;
+    let s = run_def(&game(), def, r#"{ "dmg": 0.0 }"#, rules, 4.0, mc()).unwrap();
+    assert_eq!(of(&s, "extra"), [(4.0, 100.0)]);
+}
+
+/// A stat whose name starts `overflow.` but names no resource keeps its
+/// declared value: `overflow.x` = 7 is read as 7.
+#[test]
+fn an_overflow_named_stat_without_such_a_resource_is_the_stat() {
+    let game: GameDef = serde_json::from_str(
+        r#"{ "stats": ["dmg", "overflow.x"], "pipeline": [ { "name": "hit", "expr": "dmg" } ],
+             "objectives": ["hit"] }"#,
+    )
+    .unwrap();
+    let def = r#"{ "actions": { "hit": { "cast_time": "1",
+                     "damage": { "stats": { "dmg": "overflow.x" } } } },
+                   "damage_objective": "hit" }"#;
+    let s = run_def(
+        &game,
+        def,
+        r#"{ "dmg": 0.0, "overflow.x": 7.0 }"#,
+        r#"{ "action": "hit" }"#,
+        1.0,
+        mc(),
+    )
+    .unwrap();
+    assert_eq!(of(&s, "hit"), [(1.0, 7.0)]);
 }
 
 fn mc() -> sim::Mode {

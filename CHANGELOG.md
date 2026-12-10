@@ -40,7 +40,10 @@ until then, per semver's "anything goes" pre-1.0 clause).
   30; a free cast's +1 read by a later proc, coil at 2 only; an energy
   gain keeps cp's 1; Expected mode the same). SimulationCraft's Feral
   Druid: a combo point generated over the cap (Coiled to Spring,
-  Overflowing Power). Configs that don't read it are unchanged.
+  Overflowing Power). Only the gain's own loss counts: a cap lowered
+  at the same instant is not overflow. A name `overflow.<x>` with no
+  resource `<x>` stays a stat or condition. Configs that don't read it
+  are unchanged.
 - `BankDef::tick_scale`: an expression read at each bank tick that
   scales what the tick credits (the bank still drains `bank / n`), with
   a proc `chance`'s symbols (objectives allowed); a negative or

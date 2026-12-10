@@ -1235,12 +1235,13 @@ impl Symbols for SimSymbols<'_> {
                 .position(|r| *r == rest)
                 .map(|i| (self.spent_base + i) as u16);
         }
-        if let Some(rest) = name.strip_prefix("overflow.") {
-            return self
-                .resource_names
-                .iter()
-                .position(|r| *r == rest)
-                .map(|i| (self.overflow_base + i) as u16);
+        // A name that starts `overflow.` but names no resource falls
+        // through to the plan's own stats and conditions.
+        if let Some(i) = name
+            .strip_prefix("overflow.")
+            .and_then(|rest| self.resource_names.iter().position(|r| *r == rest))
+        {
+            return Some((self.overflow_base + i) as u16);
         }
         if let Some(rest) = name.strip_prefix("react.") {
             if !self.reaction {
