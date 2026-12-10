@@ -270,6 +270,8 @@ fn each_pays_every_credit_at_once() {
     let r = run(&def(r#"{ "fraction": 0.2, "each": true }"#), ROT, 8.0);
     assert_eq!(r.buffs["es"].damage, 120.0);
     assert_eq!(r.total.total_damage, 1720.0);
+    // The one phase carries the echoes too.
+    assert_eq!(r.phases[0].total_damage, 1720.0);
 
     let (plan, sp) = try_compile(&def(r#"{ "fraction": 0.2, "each": true }"#), ROT).unwrap();
     let mut paid = Vec::new();
