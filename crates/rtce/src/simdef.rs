@@ -2666,6 +2666,45 @@ pub struct BuffDef {
     /// the constraints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub periodic: Option<PeriodicDef>,
+    /// An action free-cast when this buff ENDS: its last instance
+    /// expires, or is removed ([`EffectDef::RemoveBuff`], or
+    /// [`EffectDef::RemoveStack`] / [`EffectDef::RemoveInstance`] taking
+    /// the last one). SimulationCraft's Breath of Sindragosa (two runes
+    /// when it ends, however far Killing Machine extended it) and
+    /// Enduring Strength (strength when Pillar of Frost ends).
+    ///
+    /// # Default
+    ///
+    /// Absent: nothing happens when the buff ends, as before this field.
+    ///
+    /// # Evaluation instant
+    ///
+    /// The end's instant, after the end is one state change (a periodic
+    /// buff's partial last tick and a gather's payout come first): the
+    /// action's `gain`, `damage.stats` and effects read the buff DOWN.
+    /// It is a free cast, as a periodic tick's (gains, damage and its own
+    /// effects; no cost, cooldown or GCD; hit procs only with
+    /// [`ActionDef::free_cast_procs`]), traced as triggered by this buff.
+    ///
+    /// # Interactions
+    ///
+    /// - Not an end: a reapplication (a refresh, or a stack added), an
+    ///   instance evicted or removed while others stay up, an
+    ///   [`EffectDef::ExtendBuff`], or the fight's horizon.
+    /// - Fails closed at `sim::compile`, naming the buff: an unknown or
+    ///   segmented action, an `ev_uptime: expected` buff (it has no
+    ///   window to end), and a CYCLE of expire actions ending buffs
+    ///   (this buff's action ends a buff whose action ends ... this
+    ///   buff), which could end and re-end at one instant. An action ends
+    ///   a buff through its own effects or, with
+    ///   [`ActionDef::free_cast_procs`], through the effects of the hit
+    ///   procs that consider it and of the actions those procs free-cast
+    ///   at once (`cast_action`, a `delayed_cast` with `after: 0`).
+    /// - A bank buff ([`BuffDef::bank`]) ends on its window's last tick:
+    ///   the tick pays, the buff expires, the bank's `tick_action` (if
+    ///   any) is cast, then this action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_action: Option<String>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this buff (the
@@ -2690,6 +2729,7 @@ impl BuffDef {
         "ev_uptime",
         "bank",
         "periodic",
+        "expire_action",
     ];
 }
 
@@ -2718,6 +2758,7 @@ impl Default for BuffDef {
             bank: None,
             gather: None,
             periodic: None,
+            expire_action: None,
             extra: BTreeMap::new(),
         }
     }

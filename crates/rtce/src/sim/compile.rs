@@ -498,6 +498,11 @@ pub struct CompiledBuff {
     /// ticks discretely. `Some` implies no `bank` and `ev_uptime:
     /// discrete` — [`compile`] rejects the config otherwise.
     pub periodic: Option<CompiledPeriodic>,
+    /// [`crate::simdef::BuffDef::expire_action`] RESOLVED to its index in
+    /// [`SimPlan::actions`]: free-cast when the buff ends. `Some` implies
+    /// an unsegmented action, a discrete uptime and no cycle of expire
+    /// actions removing buffs — [`compile`] rejects the config otherwise.
+    pub expire_action: Option<usize>,
 }
 
 /// One compiled [`crate::simdef::GatherDef`]: the payout share and the
@@ -2499,6 +2504,35 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 })
             }
         };
+        let expire_action = match &b.expire_action {
+            None => None,
+            Some(a) => {
+                let fail = |what: String| PlanError {
+                    what: format!("buff `{name}` expire_action: {what}"),
+                };
+                let Some(ai) = simdef.actions.keys().position(|x| x == a) else {
+                    return Err(fail(format!("unknown action `{a}`")));
+                };
+                if !simdef.actions[a].segments.is_empty() {
+                    return Err(fail(format!(
+                        "action `{a}` is segmented, and the end free-casts it (free casts \
+                         of segmented actions are out of scope)"
+                    )));
+                }
+                if b.ev_uptime == EvUptime::Expected {
+                    return Err(fail(
+                        "an `ev_uptime: expected` buff has no window to end".into(),
+                    ));
+                }
+                if let Some(cycle) = expire_cycle(simdef, name) {
+                    return Err(fail(format!(
+                        "expire cycle: {cycle}. An end that removes a buff whose end \
+                         removes this one could end and re-end at one instant"
+                    )));
+                }
+                Some(ai)
+            }
+        };
         let impact_scale = match b.bank.as_ref().and_then(|k| k.impact_scale.as_ref()) {
             None => None,
             Some(src) => {
@@ -2572,6 +2606,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 each: g.each,
             }),
             periodic,
+            expire_action,
         });
     }
 
@@ -3188,6 +3223,103 @@ fn check_instance_removal(
     Ok(())
 }
 
+/// The buffs an effect list ends directly: its `remove_buff`,
+/// `remove_stack` and `remove_instance` targets.
+fn removals(effects: &[crate::simdef::EffectDef]) -> impl Iterator<Item = &str> {
+    use crate::simdef::EffectDef;
+    effects.iter().filter_map(|e| match e {
+        EffectDef::RemoveBuff(b) | EffectDef::RemoveStack(b) => Some(b.as_str()),
+        EffectDef::RemoveInstance(r) => Some(r.buff.as_str()),
+        _ => None,
+    })
+}
+
+/// The buffs a free cast of `action` can end at its own instant, each
+/// with the path that ends it: the action's own effects, and, when it
+/// rolls hit procs ([`crate::simdef::ActionDef::free_cast_procs`]), the
+/// effects of every hit proc that considers it, through every action
+/// such a proc free-casts at once (`cast_action`, or a `delayed_cast`
+/// landing `after: 0`), transitively. Unknown names are left to their
+/// own checks.
+fn ended_by(simdef: &SimDef, action: &str) -> Vec<(String, String)> {
+    use crate::simdef::{EffectDef, Trigger};
+    let mut out = Vec::new();
+    let mut seen = vec![action.to_string()];
+    let mut queue = vec![(action.to_string(), format!("`{action}`"))];
+    while let Some((name, path)) = queue.pop() {
+        let Some(a) = simdef.actions.get(&name) else {
+            continue;
+        };
+        out.extend(removals(&a.effects).map(|b| (b.to_string(), path.clone())));
+        if !a.free_cast_procs {
+            continue;
+        }
+        for (pn, p) in &simdef.procs {
+            let hit = matches!(
+                p.trigger,
+                Trigger::OnHit | Trigger::OnCrit | Trigger::OnNonCrit
+            );
+            if !hit || !p.actions.as_ref().is_none_or(|l| l.contains(&name)) {
+                continue;
+            }
+            let via = format!("{path} -> proc `{pn}`");
+            out.extend(removals(&p.effects).map(|b| (b.to_string(), via.clone())));
+            let casts = p.effects.iter().filter_map(|e| match e {
+                EffectDef::CastAction(c) => Some(c.as_str()),
+                EffectDef::DelayedCast(d) if d.after <= 0.0 => Some(d.action.as_str()),
+                _ => None,
+            });
+            for c in casts.chain(p.cast_action.as_deref()) {
+                if !seen.iter().any(|x| x == c) {
+                    seen.push(c.to_string());
+                    queue.push((c.to_string(), format!("{via} -> `{c}`")));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A cycle of [`crate::simdef::BuffDef::expire_action`]s back to `start`
+/// (`start`'s end casts an action that ends a buff whose end casts an
+/// action that ends ... `start`), as `a -> `act` -> b -> ... -> a`, or
+/// `None`. An action ends a buff through its own effects or, rolling hit
+/// procs, through theirs and their free casts' ([`ended_by`]). Unknown
+/// names are left to their own checks.
+fn expire_cycle(simdef: &SimDef, start: &str) -> Option<String> {
+    fn walk(
+        simdef: &SimDef,
+        start: &str,
+        at: &str,
+        path: &mut Vec<String>,
+        seen: &mut Vec<String>,
+    ) -> Option<String> {
+        let action = simdef.buffs.get(at)?.expire_action.as_deref()?;
+        for (next, via) in ended_by(simdef, action) {
+            path.push(format!("{via} -> {next}"));
+            if next == start {
+                return Some(format!("{start} -> {}", path.join(" -> ")));
+            }
+            if !seen.contains(&next) {
+                seen.push(next.clone());
+                if let Some(c) = walk(simdef, start, &next, path, seen) {
+                    return Some(c);
+                }
+            }
+            path.pop();
+        }
+        None
+    }
+    simdef.buffs.get(start)?;
+    walk(
+        simdef,
+        start,
+        start,
+        &mut Vec::new(),
+        &mut vec![start.to_string()],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3305,6 +3437,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
             },
         );
         buffs.insert(
@@ -3326,6 +3459,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
             },
         );
         buffs.insert(
@@ -3336,6 +3470,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
                 duration: NumOrExpr::Num(6.0),
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
