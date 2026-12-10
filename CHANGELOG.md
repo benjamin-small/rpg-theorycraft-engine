@@ -30,6 +30,12 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- A rotation decision that finds nothing to cast while the GCD is held
+  now wakes again when the GCD ends (SimulationCraft's actor re-reads
+  its list when it is ready). A rule waiting only on `gcd_remaining <= 0`
+  (an off-GCD action's "only when ready") was otherwise asked again only
+  at an unrelated event. Pinned by `gcd_wake` in `sim/exec.rs` (an
+  off-GCD `o` after a 1.5 s GCD is cast at 1.5; without the wake, never).
 - `ProcDef::unless`: damage events a proc cannot roll with. A hit whose
   sampled outcome fired any named event presents the proc no roll, so
   `"unless": ["miss"]` keeps an `on_hit` proc to landed hits (an attack

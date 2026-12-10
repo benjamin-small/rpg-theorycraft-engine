@@ -5042,6 +5042,17 @@ impl<'a> Sim<'a, '_> {
                 }
                 self.schedule(t, Event::Wake)?;
             }
+            // SimulationCraft's actor re-reads its list when its GCD
+            // ends, whether or not a rule is waiting on a cooldown or
+            // cost: a rule reading `gcd_remaining` (or anything else that
+            // holds only once the actor is ready) is otherwise never
+            // asked again until an unrelated event.
+            if !in_cast_scan
+                && self.gcd_ready_at > now
+                && wake.is_none_or(|(t, _)| t > self.gcd_ready_at)
+            {
+                self.schedule(self.gcd_ready_at, Event::Wake)?;
+            }
             return Ok(());
         }
     }
@@ -24123,6 +24134,67 @@ mod tests {
                 "{}",
                 e.what
             );
+        }
+    }
+
+    // ==================================================================
+    // The decision wakes when the GCD ends: SimulationCraft's actor
+    // re-reads its list when it is ready again, even with no rule
+    // eligible before then.
+    // ==================================================================
+    mod gcd_wake {
+        use super::*;
+        use crate::scenario::Scenario;
+
+        fn dummy(seconds: f64) -> Scenario {
+            serde_json::from_str(&format!(
+                r#"{{ "phases": [ {{ "name": "p", "weight": {seconds} }} ] }}"#
+            ))
+            .unwrap()
+        }
+
+        /// `g`: instant, a 1.5 s GCD. `o`: instant, off the GCD.
+        const GO: &str = r#"{ "actions": {
+            "g": { "cast_time": "0", "gcd": "1.5", "damage": { "stats": {} } },
+            "o": { "cast_time": "0", "damage": { "stats": {} } } },
+            "damage_objective": "hit" }"#;
+
+        fn casts(rotation: &str, seconds: f64) -> (u64, u64) {
+            let plan = minimal_plan();
+            let simdef: SimDef = serde_json::from_str(GO).unwrap();
+            let rotation: Rotation = serde_json::from_str(rotation).unwrap();
+            let sp = sim_compile(&plan, &simdef, &rotation).unwrap();
+            let r = run(
+                &plan,
+                &sp,
+                &minimal_build(),
+                &dummy(seconds),
+                Mode::Expected,
+            )
+            .unwrap();
+            let n = |x: &str| r.actions.get(x).map_or(0, |a| a.casts);
+            (n("g"), n("o"))
+        }
+
+        /// `g` once at 0; `o`, once, waits for the GCD to end
+        /// (`gcd_remaining <= 0`). Nothing else happens in the fight, so
+        /// only a wake at 1.5 casts `o`: without it `o` never comes.
+        #[test]
+        fn an_off_gcd_rule_waiting_on_the_gcd_is_cast_when_it_ends() {
+            let rot = r#"{ "rules": [
+                { "action": "o", "when": "and(and(casts.g >= 1, casts.o == 0), gcd_remaining <= 0)" },
+                { "action": "g", "when": "casts.g == 0" } ] }"#;
+            assert_eq!(casts(rot, 10.0), (1, 1));
+        }
+
+        /// The wake reads the list at the GCD's end, not before: `o`
+        /// waits for `time >= 1.5` too, and is cast exactly once.
+        #[test]
+        fn the_wake_is_at_the_gcd_end() {
+            let rot = r#"{ "rules": [
+                { "action": "o", "when": "and(and(casts.g >= 1, casts.o == 0), and(time >= 1.5, time < 1.6))" },
+                { "action": "g", "when": "casts.g == 0" } ] }"#;
+            assert_eq!(casts(rot, 10.0), (1, 1));
         }
     }
 }
