@@ -4240,8 +4240,10 @@ impl<'a> Sim<'a, '_> {
         for (ri, amt) in gains {
             self.settle_resource(ri, now);
             let max = self.resource_max[ri];
-            let total = self.resources[ri].amount + amt;
-            // `overflow.<resource>`: what the cap cut off this gain.
+            // `overflow.<resource>`: what the cap cut off THIS gain. A cap
+            // lowered at this instant may leave the pool above it; that
+            // excess is the cap's cut, not the gain's.
+            let total = self.resources[ri].amount.min(max) + amt;
             self.resources[ri].overflow = (total - max).max(0.0);
             self.resources[ri].amount = total.min(max);
             self.trace_resource(ri, ResourceChange::Gain, self.traced_cast_id());
