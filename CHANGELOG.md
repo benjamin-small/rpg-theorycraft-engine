@@ -30,6 +30,16 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `Rule::line_cd`: a per-rule cooldown, SimulationCraft's `line_cd`.
+  After the rule begins a cast (a decision, a cancel's or chain's
+  replacement, an in-cast action) it may not begin another for that
+  many seconds; the gates read it like a cooldown, so the decision wakes
+  when it ends. It is the rule's alone: another rule casting the same
+  action neither arms nor reads it. Not finite and positive is a
+  positioned compile error. Pinned by `sim::exec`'s `line_cd` tests
+  (`a` line_cd 3 over `b`, 1 s casts, 10 s: 4 and 6; alone at 2.5: 4).
+  For Balance Druid's `cooldowns` list (Moonfire `line_cd=20`, Sunfire
+  `line_cd=10`).
 - Sim word `overflow.<resource>`: what the most recent gain naming the
   resource lost to its cap (`amount + gain - max`, at least 0), stamped
   as the gain is applied by every action whose `gain` names it, rotation

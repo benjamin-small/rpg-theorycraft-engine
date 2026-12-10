@@ -4275,6 +4275,22 @@ pub struct Rule {
     ///   own rule's (`chain`, `chain_if`, or both).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_group: Option<String>,
+    /// A per-rule cooldown, seconds — SimulationCraft's `line_cd`: after
+    /// this rule begins its action, it may not begin it again until
+    /// `line_cd` seconds have passed.
+    ///
+    /// - **Default:** absent: no per-rule cooldown.
+    /// - **Instant:** armed when the rule begins a cast (a rotation
+    ///   decision, a cancel's or a chain's replacement cast, or an
+    ///   in-cast action); read by the rule's gates like a cooldown, so
+    ///   the decision's wake time sees it.
+    /// - **Interactions:** the rule's own: another rule casting the
+    ///   same action neither arms nor reads it, and the action's own
+    ///   cooldown is unchanged. Must be finite and positive (a
+    ///   positioned compile error otherwise). Each iteration starts with
+    ///   every rule ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_cd: Option<f64>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this rule's position
@@ -4297,6 +4313,7 @@ impl Rule {
         "chain",
         "chain_if",
         "chain_group",
+        "line_cd",
     ];
 }
 
