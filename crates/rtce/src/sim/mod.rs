@@ -49,6 +49,9 @@
 //!   start before the first), stamped at the fire, before its effects.
 //!   With `since_roll`, what a real-procs-per-minute chance with
 //!   bad-luck protection reads.
+//! - `var.<name>` — a [`crate::simdef::Rotation::variables`] entry's
+//!   current value: its starting value until a [`crate::simdef::Rule::set`]
+//!   rule writes it at a rotation decision.
 //! - `spent.<resource>` — what the most recently STARTED rotation cast
 //!   paid of `<resource>`, stamped at its cast start (`0` where its cost
 //!   names none of it, and before the first cast). Free casts pay nothing
@@ -406,7 +409,7 @@
 //!   segments_done, segments_remain, gcd_remaining, cast_remaining,
 //!   casting.<action>…, prev_gcd.<action>…, react.<buff>…,
 //!   since_roll.<proc>…, since_fire.<proc>…, spent.<resource>…,
-//!   overflow.<resource>…, objective.<name>… ]
+//!   overflow.<resource>…, objective.<name>…, var.<name>… ]
 //! ```
 //!
 //! The `react.<buff>…` range exists only when

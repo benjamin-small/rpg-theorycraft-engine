@@ -826,6 +826,10 @@ pub struct CompiledRule {
     /// [`crate::simdef::Rule::line_cd`]: seconds after this rule begins
     /// a cast before it may begin another.
     pub line_cd: Option<f64>,
+    /// [`crate::simdef::Rule::set`]: the variable's slot and the compiled
+    /// value. A set rule casts nothing: its `action` is `usize::MAX`, so
+    /// any cast path that reached it would fail at once.
+    pub set: Option<(usize, SimProgram)>,
 }
 
 /// A `SimDef` + `Rotation` compiled once against a [`Plan`]: every
@@ -858,6 +862,12 @@ pub struct SimPlan {
     /// the Plan's objective count (see the `sim` module's slot-layout
     /// docs).
     pub slot_width: usize,
+    /// The first `var.<name>` slot, one per
+    /// [`crate::simdef::Rotation::variables`] entry in name order, after
+    /// the objective region.
+    pub var_base: usize,
+    /// Each rotation variable's starting value, in slot order.
+    pub var_initial: Vec<f64>,
     /// The `segments_done` word's slot; `segments_remain` is the next
     /// one (`segments_done_slot + 1`). Both sit just before
     /// [`SimPlan::objective_base`].
@@ -1018,6 +1028,8 @@ struct SimSymbols<'a> {
     overflow_base: usize,
     objective_names: Vec<&'a str>,
     objective_base: usize,
+    /// [`crate::simdef::Rotation::variables`]' names, in order.
+    var_names: Vec<&'a str>,
     resource_names: Vec<&'a str>,
     resource_base: usize,
     action_names: Vec<&'a str>,
@@ -1043,7 +1055,7 @@ struct SimSymbols<'a> {
 }
 
 impl<'a> SimSymbols<'a> {
-    fn new(plan: &'a Plan, simdef: &'a SimDef) -> Self {
+    fn new(plan: &'a Plan, simdef: &'a SimDef, rotation: &'a Rotation) -> Self {
         let base = plan.own_slot_width();
         let resource_names: Vec<&str> = simdef.resources.keys().map(String::as_str).collect();
         let action_names: Vec<&str> = simdef.actions.keys().map(String::as_str).collect();
@@ -1149,6 +1161,7 @@ impl<'a> SimSymbols<'a> {
             overflow_base,
             objective_base,
             objective_names: plan.objective_names(),
+            var_names: rotation.variables.keys().map(String::as_str).collect(),
             resource_names,
             resource_base,
             action_names,
@@ -1169,6 +1182,12 @@ impl<'a> SimSymbols<'a> {
     /// per Plan objective in `Plan::objective_names()` order, so every
     /// pre-existing slot keeps its index.
     fn slot_width(&self) -> usize {
+        self.var_base() + self.var_names.len()
+    }
+
+    /// The `var.<name>` region, after the objective region: a config
+    /// without rotation variables keeps its layout exactly.
+    fn var_base(&self) -> usize {
         self.objective_base + self.objective_names.len()
     }
 
@@ -1229,6 +1248,13 @@ impl Symbols for SimSymbols<'_> {
         }
         if let Some(i) = self.resource_names.iter().position(|r| *r == name) {
             return Some((self.resource_base + i) as u16);
+        }
+        if let Some(rest) = name.strip_prefix("var.") {
+            return self
+                .var_names
+                .iter()
+                .position(|v| *v == rest)
+                .map(|i| (self.var_base() + i) as u16);
         }
         if let Some(rest) = name.strip_prefix("objective.") {
             return self
@@ -1495,9 +1521,59 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             ),
         })?;
 
+    // Rotation variables: plain identifiers with finite starting values.
+    for (name, v) in &rotation.variables {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(PlanError {
+                what: format!("rotation variable `{name}`: a name must be letters, digits and `_`"),
+            });
+        }
+        if !v.is_finite() {
+            return Err(PlanError {
+                what: format!(
+                    "rotation variable `{name}`: the starting value must be finite, got {v}"
+                ),
+            });
+        }
+    }
+    // `set` rules: a declared variable, no action, no cast options.
+    for (i, rule) in rotation.rules.iter().enumerate() {
+        let Some(set) = &rule.set else { continue };
+        if !rotation.variables.contains_key(&set.var) {
+            return Err(PlanError {
+                what: format!(
+                    "rotation rule {i}: `set` names `{}`, which `variables` does not declare",
+                    set.var
+                ),
+            });
+        }
+        if !rule.action.is_empty() {
+            return Err(PlanError {
+                what: format!(
+                    "rotation rule {i}: a `set` rule casts nothing, but names action `{}`",
+                    rule.action
+                ),
+            });
+        }
+        let options = [
+            ("interrupt", rule.interrupt.is_some()),
+            ("interrupt_if", rule.interrupt_if.is_some()),
+            ("interrupt_immediate", rule.interrupt_immediate),
+            ("while_casting", rule.while_casting),
+            ("chain", rule.chain),
+            ("chain_if", rule.chain_if.is_some()),
+            ("chain_group", rule.chain_group.is_some()),
+            ("line_cd", rule.line_cd.is_some()),
+        ];
+        if let Some((o, _)) = options.iter().find(|(_, on)| *on) {
+            return Err(PlanError {
+                what: format!("rotation rule {i}: a `set` rule takes no `{o}`"),
+            });
+        }
+    }
     // Rotation rules: the action they cast must be defined.
     for (i, rule) in rotation.rules.iter().enumerate() {
-        if !simdef.actions.contains_key(&rule.action) {
+        if rule.set.is_none() && !simdef.actions.contains_key(&rule.action) {
             return Err(PlanError {
                 what: format!("rotation rule {i}: unknown action `{}`", rule.action),
             });
@@ -2262,7 +2338,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
 
     // Every cross-reference is validated — build the extended sim symbol
     // table and compile every expression.
-    let syms = SimSymbols::new(plan, simdef);
+    let syms = SimSymbols::new(plan, simdef, rotation);
 
     let resource_index = |name: &str| -> usize {
         simdef
@@ -2949,7 +3025,10 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             Some(w) => Some(compile_sim(
                 w,
                 &syms,
-                || format!("rotation rule (action `{}`) when", rule.action),
+                || match &rule.set {
+                    Some(sv) => format!("rotation rule (set `{}`) when", sv.var),
+                    None => format!("rotation rule (action `{}`) when", rule.action),
+                },
                 ObjectiveReads::Legal,
             )?),
             None => None,
@@ -2983,9 +3062,31 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 .map(|(j, _)| j)
                 .collect(),
         };
+        let set = match &rule.set {
+            Some(sv) => Some((
+                syms.var_base()
+                    + rotation
+                        .variables
+                        .keys()
+                        .position(|v| *v == sv.var)
+                        .expect("checked: a set names a declared variable"),
+                compile_sim(
+                    &sv.value,
+                    &syms,
+                    || format!("rotation rule (set `{}`) value", sv.var),
+                    ObjectiveReads::Legal,
+                )?,
+            )),
+            None => None,
+        };
         syms.react_legal.set(false);
         rules.push(CompiledRule {
-            action: action_index(&rule.action),
+            action: if set.is_some() {
+                usize::MAX
+            } else {
+                action_index(&rule.action)
+            },
+            set,
             when,
             interrupt: rule.interrupt == Some(true) || rule.interrupt_if.is_some(),
             interrupt_if,
@@ -3140,6 +3241,8 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         spent_base: syms.spent_base,
         overflow_base: syms.overflow_base,
         slot_width: syms.slot_width(),
+        var_base: syms.var_base(),
+        var_initial: rotation.variables.values().copied().collect(),
         resources,
         actions,
         buffs,
@@ -3742,6 +3845,7 @@ mod tests {
         // never compiles it), but a `when` string actually compiled here
         // must use the real grammar, so this fixture uses `and(...)`.
         Rotation {
+            variables: Default::default(),
             extra: Default::default(),
             rules: vec![
                 Rule {
@@ -3753,6 +3857,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "frost_nova".into(),
                     when: Some("and(cooldown.frost_nova == 0, buff.vuln_window == 0)".into()),
@@ -3766,6 +3871,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "fireball".into(),
                     when: Some("mana >= 40".into()),
@@ -3847,6 +3953,7 @@ mod tests {
             chain_if: None,
             chain_group: None,
             line_cd: None,
+            set: None,
             extra: Default::default(),
             action: "mystery_action".into(),
             when: None,
@@ -4650,6 +4757,7 @@ mod tests {
             chain_if: None,
             chain_group: None,
             line_cd: None,
+            set: None,
             extra: Default::default(),
             action: "basic_bolt".into(),
             when: None,
@@ -5227,6 +5335,7 @@ mod tests {
 
     fn ev_rotation(when: &str) -> Rotation {
         Rotation {
+            variables: Default::default(),
             extra: Default::default(),
             rules: vec![Rule {
                 interrupt: None,
@@ -5237,6 +5346,7 @@ mod tests {
                 chain_if: None,
                 chain_group: None,
                 line_cd: None,
+                set: None,
                 extra: Default::default(),
                 action: "fireball".into(),
                 when: Some(when.into()),

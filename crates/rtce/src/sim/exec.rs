@@ -263,7 +263,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use super::compile::{CompiledEffect, CompiledReaction, CompiledValue, SimPlan};
+use super::compile::{CompiledEffect, CompiledReaction, CompiledValue, SimPlan, SimProgram};
 use super::events::{BuffChange, ResourceChange, SimCrit, SimEvent, SimEventKind};
 use super::expected::{q_of, CritModel, NoFire, RollLog};
 use super::report::{
@@ -2076,6 +2076,11 @@ impl<'a> Sim<'a, '_> {
             #[cfg(test)]
             age_outs_handled: 0,
         };
+        // Each iteration starts every rotation variable at its declared
+        // value; only a `set` rule writes the slot after this.
+        let vb = sim_plan.var_base;
+        sim.scratch.slots[vb..vb + sim_plan.var_initial.len()]
+            .copy_from_slice(&sim_plan.var_initial);
 
         for name in sim.condition_names.clone() {
             // Belt-and-braces, and DEAD as written: `active_buff_set` was
@@ -4804,6 +4809,12 @@ impl<'a> Sim<'a, '_> {
                 if in_cast_scan && !rule.while_casting {
                     continue;
                 }
+                // A `set` rule: assign its variable when `when` holds,
+                // then scan on (it casts nothing).
+                if let Some((slot, value)) = &rule.set {
+                    self.run_set(rule.when.as_ref(), *slot, value)?;
+                    continue;
+                }
                 let Some((cd_ready, afford)) =
                     self.rule_gates(ridx, now, "at a rotation decision", false)?
                 else {
@@ -4883,6 +4894,30 @@ impl<'a> Sim<'a, '_> {
             }
             return Ok(());
         }
+    }
+
+    /// A [`crate::simdef::Rule::set`] rule reached by a decision scan:
+    /// when `when` holds, write `value` into the variable's `slot`
+    /// (objective slots filled first for either if it reads them).
+    fn run_set(
+        &mut self,
+        when: Option<&SimProgram>,
+        slot: usize,
+        value: &SimProgram,
+    ) -> Result<(), PlanError> {
+        if let Some(w) = when {
+            if w.reads_objectives {
+                self.fill_objective_slots(ObjectiveWorld::Plain, "at a rotation decision")?;
+            }
+            if w.eval(&self.scratch.slots) == 0.0 {
+                return Ok(());
+            }
+        }
+        if value.reads_objectives {
+            self.fill_objective_slots(ObjectiveWorld::Plain, "at a rotation decision")?;
+        }
+        self.scratch.slots[slot] = value.eval(&self.scratch.slots);
+        Ok(())
     }
 
     /// Rule `ridx`'s gates at `now`, in decision order: its `when`
@@ -5170,7 +5205,11 @@ impl<'a> Sim<'a, '_> {
         } else {
             GcdLock::Holds
         };
-        for wi in 0..ridx {
+        for (wi, above) in sim_plan.rules.iter().enumerate().take(ridx) {
+            // A `set` rule casts nothing, so it never takes over.
+            if above.set.is_some() {
+                continue;
+            }
             let Some((cd_ready, afford)) =
                 self.rule_gates_with(wi, now, "at a segment boundary", true, gcd)?
             else {
@@ -7922,6 +7961,7 @@ mod tests {
 
     fn filler_rotation() -> Rotation {
         Rotation {
+            variables: Default::default(),
             extra: Default::default(),
             rules: vec![Rule {
                 interrupt: None,
@@ -7932,6 +7972,7 @@ mod tests {
                 chain_if: None,
                 chain_group: None,
                 line_cd: None,
+                set: None,
                 extra: Default::default(),
                 action: "filler".into(),
                 when: None,
@@ -8056,6 +8097,7 @@ mod tests {
                 damage_objective: "hit".into(),
             },
             Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -8066,6 +8108,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -8146,6 +8189,7 @@ mod tests {
                 damage_objective: "hit".into(),
             },
             Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -8156,6 +8200,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "spender".into(),
                     when: None,
@@ -8210,6 +8255,7 @@ mod tests {
                 damage_objective: "hit".into(),
             },
             Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -8220,6 +8266,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "nova".into(),
                     when: None,
@@ -8311,6 +8358,7 @@ mod tests {
                 damage_objective: "hit".into(),
             },
             Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![
                     Rule {
@@ -8322,6 +8370,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "spender".into(),
                         when: None,
@@ -8335,6 +8384,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "generator".into(),
                         when: None,
@@ -8395,6 +8445,7 @@ mod tests {
                 damage_objective: "hit".into(),
             },
             Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -8405,6 +8456,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "beam".into(),
                     when: None,
@@ -8581,6 +8633,7 @@ mod tests {
 
     fn stack_rotation() -> Rotation {
         Rotation {
+            variables: Default::default(),
             extra: Default::default(),
             rules: vec![
                 Rule {
@@ -8592,6 +8645,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "charge_gen".into(),
                     when: None,
@@ -8605,6 +8659,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -8682,6 +8737,7 @@ mod tests {
                 damage_objective: "dps".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -8692,6 +8748,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -8799,6 +8856,7 @@ mod tests {
                 damage_objective: "hit".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -8809,6 +8867,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "spender".into(),
                     when: None,
@@ -8961,6 +9020,7 @@ mod tests {
                 damage_objective: "dps".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![
                     Rule {
@@ -8972,6 +9032,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "empower".into(),
                         when: None,
@@ -8985,6 +9046,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -9085,6 +9147,7 @@ mod tests {
                 damage_objective: "hit".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -9095,6 +9158,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "a".into(),
                     when: Some("buff.x == 1".into()),
@@ -9170,6 +9234,7 @@ mod tests {
                 damage_objective: "hit".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -9180,6 +9245,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "instant_nop".into(),
                     when: None,
@@ -9339,6 +9405,7 @@ mod tests {
                 damage_objective: "dps".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![
                     Rule {
@@ -9350,6 +9417,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "empower".into(),
                         when: None,
@@ -9363,6 +9431,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -9446,6 +9515,7 @@ mod tests {
                 damage_objective: "dps".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -9456,6 +9526,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -9550,6 +9621,7 @@ mod tests {
                     damage_objective: "hit".into(),
                 },
                 Rotation {
+                    variables: Default::default(),
                     extra: Default::default(),
                     rules: vec![Rule {
                         interrupt: None,
@@ -9560,6 +9632,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -9707,6 +9780,7 @@ mod tests {
                 damage_objective: "hit".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -9717,6 +9791,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -9841,6 +9916,7 @@ mod tests {
                 damage_objective: "hit".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -9851,6 +9927,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -10186,6 +10263,7 @@ mod tests {
                 damage_objective: "dps".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -10196,6 +10274,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -10310,6 +10389,7 @@ mod tests {
                     damage_objective: "hit".into(),
                 };
                 let rotation = Rotation {
+                    variables: Default::default(),
                     extra: Default::default(),
                     rules: vec![Rule {
                         interrupt: None,
@@ -10320,6 +10400,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "spam".into(),
                         when: None,
@@ -10420,6 +10501,7 @@ mod tests {
                 damage_objective: "hit".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -10430,6 +10512,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "trigger".into(),
                     when: None,
@@ -10499,6 +10582,7 @@ mod tests {
                 damage_objective: "dps".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -10509,6 +10593,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -10579,6 +10664,7 @@ mod tests {
                 damage_objective: "dps".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -10589,6 +10675,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -10813,6 +10900,7 @@ mod tests {
                 damage_objective: "hit".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -10823,6 +10911,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -10986,6 +11075,7 @@ mod tests {
                 damage_objective: "hit".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -10996,6 +11086,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "strike".into(),
                     when: None,
@@ -11638,6 +11729,7 @@ mod tests {
                 damage_objective: "hit".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -11648,6 +11740,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -11765,6 +11858,7 @@ mod tests {
                 damage_objective: "hit".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -11775,6 +11869,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "spend".into(),
                     when: None,
@@ -12117,6 +12212,7 @@ mod tests {
                 },
             );
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![
                     Rule {
@@ -12128,6 +12224,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "charge_gen".into(),
                         when: None,
@@ -12141,6 +12238,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "nuke".into(),
                         when: Some("stacks.charge >= 3".into()),
@@ -12154,6 +12252,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -12298,11 +12397,13 @@ mod tests {
                 chain_if: None,
                 chain_group: None,
                 line_cd: None,
+                set: None,
                 extra: Default::default(),
                 action: action.into(),
                 when: Some("time >= 2".into()),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![
                     Rule {
@@ -12314,6 +12415,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "charge_gen".into(),
                         when: None,
@@ -12329,6 +12431,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -12740,6 +12843,7 @@ mod tests {
 
         fn dot_rotation() -> Rotation {
             Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![
                     Rule {
@@ -12751,6 +12855,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "opener".into(),
                         when: None,
@@ -12764,6 +12869,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -13691,6 +13797,7 @@ mod tests {
 
         fn only(action: &str) -> Rotation {
             Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -13701,6 +13808,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: action.into(),
                     when: None,
@@ -14942,6 +15050,7 @@ mod tests {
 
         fn alternating_rotation() -> Rotation {
             Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![
                     Rule {
@@ -14953,6 +15062,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "a".into(),
                         when: Some("casts.a == casts.b".into()),
@@ -14966,6 +15076,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        set: None,
                         extra: Default::default(),
                         action: "b".into(),
                         when: None,
@@ -15544,6 +15655,7 @@ mod tests {
         fn run_mode(simdef: &SimDef, mode: Mode) -> SimReport {
             let plan = flat_plan();
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -15554,6 +15666,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -18477,6 +18590,7 @@ mod tests {
 
         fn venom_rotation() -> Rotation {
             Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -18487,6 +18601,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "venom".into(),
                     when: None,
@@ -18705,6 +18820,7 @@ mod tests {
                     },
                 );
                 let rotation = Rotation {
+                    variables: Default::default(),
                     extra: Default::default(),
                     rules: vec![
                         Rule {
@@ -18716,6 +18832,7 @@ mod tests {
                             chain_if: None,
                             chain_group: None,
                             line_cd: None,
+                            set: None,
                             extra: Default::default(),
                             action: "venom".into(),
                             when: None,
@@ -18729,6 +18846,7 @@ mod tests {
                             chain_if: None,
                             chain_group: None,
                             line_cd: None,
+                            set: None,
                             extra: Default::default(),
                             action: "filler".into(),
                             when: None,
@@ -18835,6 +18953,7 @@ mod tests {
                 damage_objective: "hit".into(),
             };
             let rotation = Rotation {
+                variables: Default::default(),
                 extra: Default::default(),
                 rules: vec![Rule {
                     interrupt: None,
@@ -18845,6 +18964,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    set: None,
                     extra: Default::default(),
                     action: "shout".into(),
                     when: None,
@@ -19890,6 +20010,42 @@ mod tests {
             assert_total(&r, 1400.0, "no interrupt");
             assert_eq!(r.actions["slam"].cancelled, 0);
             assert_eq!(r.actions["jab"].casts, 2);
+        }
+
+        /// A `set` rule ranked above an interrupting cast never cancels it
+        /// (it casts nothing): nothing cancelled, no `jab` (action 0), the
+        /// same damage as without the set.
+        #[test]
+        fn a_set_rule_never_cancels_a_cast() {
+            let def = cancel_simdef(&slam_with(""), JAB, "");
+            let plan = seg_plan();
+            let simdef: SimDef = serde_json::from_str(&def).unwrap();
+            let mut rotation: Rotation = serde_json::from_str(
+                r#"{ "variables": { "x": 0 }, "rules": [
+                    { "set": { "var": "x", "value": "1" } },
+                    { "action": "slam", "interrupt": true } ] }"#,
+            )
+            .unwrap();
+            let r = run(
+                &plan,
+                &sim_compile(&plan, &simdef, &rotation).unwrap(),
+                &seg_build(0.0),
+                &fight(5.0),
+                Mode::Expected,
+            )
+            .unwrap();
+            assert_eq!(r.actions["slam"].cancelled, 0);
+            assert_eq!(r.actions.get("jab").map_or(0, |a| a.casts), 0);
+            rotation.rules.remove(0);
+            let without = run(
+                &plan,
+                &sim_compile(&plan, &simdef, &rotation).unwrap(),
+                &seg_build(0.0),
+                &fight(5.0),
+                Mode::Expected,
+            )
+            .unwrap();
+            assert!(close(r.total.total_damage, without.total.total_damage));
         }
 
         // `interrupt_if` gates the check: at the fixture's only non-last
@@ -23050,6 +23206,185 @@ mod tests {
                     e.what
                 );
             }
+        }
+    }
+
+    mod rule_set {
+        use super::*;
+        use crate::scenario::Scenario;
+
+        fn dummy(seconds: f64) -> Scenario {
+            serde_json::from_str(&format!(
+                r#"{{ "phases": [ {{ "name": "p", "weight": {seconds} }} ] }}"#
+            ))
+            .unwrap()
+        }
+
+        /// `a` and `b`: 1 s casts, no GCD, damaging.
+        const AB: &str = r#"{ "actions": {
+            "a": { "cast_time": "1", "damage": { "stats": {} } },
+            "b": { "cast_time": "1", "damage": { "stats": {} } } },
+            "damage_objective": "hit" }"#;
+
+        fn compile(rotation: &str) -> Result<SimPlan, PlanError> {
+            let simdef: SimDef = serde_json::from_str(AB).unwrap();
+            let rotation: Rotation = serde_json::from_str(rotation).unwrap();
+            sim_compile(&minimal_plan(), &simdef, &rotation)
+        }
+
+        /// 10 s of 1 s casts: `(casts of a, casts of b)`.
+        fn casts(rotation: &str) -> (u64, u64) {
+            let plan = minimal_plan();
+            let sp = compile(rotation).unwrap();
+            let r = run(&plan, &sp, &minimal_build(), &dummy(10.0), Mode::Expected).unwrap();
+            let n = |x: &str| r.actions.get(x).map_or(0, |a| a.casts);
+            (n("a"), n("b"))
+        }
+
+        /// The set's condition holds at one decision only (t = 2, after
+        /// two `a`s and before any `b`); the value it writes then holds
+        /// for every later decision: `a` at 0, 1, `b` 2-9.
+        #[test]
+        fn a_set_holds_its_value_across_decisions() {
+            let rot = r#"{ "variables": { "done": 0 }, "rules": [
+                { "set": { "var": "done", "value": "1" }, "when": "and(casts.a == 2, casts.b == 0)" },
+                { "action": "b", "when": "var.done == 1" },
+                { "action": "a" } ] }"#;
+            assert_eq!(casts(rot), (2, 8));
+        }
+
+        /// A set ranked below the rule a decision casts does not run on
+        /// that scan: `a` (while `x` is 0) wins every decision, so the
+        /// set under it never runs and `b` never comes.
+        #[test]
+        fn a_set_below_the_pick_does_not_run() {
+            let rot = r#"{ "variables": { "x": 0 }, "rules": [
+                { "action": "a", "when": "var.x == 0" },
+                { "set": { "var": "x", "value": "1" } },
+                { "action": "b" } ] }"#;
+            assert_eq!(casts(rot), (10, 0));
+        }
+
+        /// The value is an expression, evaluated when the set runs: `n`
+        /// copies `casts.a`, so `b` takes over once three `a`s are cast.
+        #[test]
+        fn the_value_is_evaluated_when_the_set_runs() {
+            let rot = r#"{ "variables": { "n": 0 }, "rules": [
+                { "set": { "var": "n", "value": "casts.a" } },
+                { "action": "b", "when": "var.n >= 3" },
+                { "action": "a" } ] }"#;
+            assert_eq!(casts(rot), (3, 7));
+        }
+
+        /// A set's `when` and `value` may read `objective.<name>`: the
+        /// objective slots are filled first (`hit` is positive), so `b`
+        /// wins from the first decision. Unfilled, they read 0.
+        #[test]
+        fn a_set_reads_objectives() {
+            for rot in [
+                r#"{ "variables": { "x": 0 }, "rules": [
+                    { "set": { "var": "x", "value": "objective.hit" } },
+                    { "action": "b", "when": "var.x > 0" },
+                    { "action": "a" } ] }"#,
+                r#"{ "variables": { "x": 0 }, "rules": [
+                    { "set": { "var": "x", "value": "1" }, "when": "objective.hit > 0" },
+                    { "action": "b", "when": "var.x > 0" },
+                    { "action": "a" } ] }"#,
+            ] {
+                assert_eq!(casts(rot), (0, 10), "{rot}");
+            }
+        }
+
+        /// A variable starts at its declared value: `x` is 5 until the
+        /// set at t = 3 (after three `b`s) zeroes it.
+        #[test]
+        fn a_variable_starts_at_its_declared_value() {
+            let rot = r#"{ "variables": { "x": 5 }, "rules": [
+                { "set": { "var": "x", "value": "0" }, "when": "casts.b == 3" },
+                { "action": "b", "when": "var.x == 5" },
+                { "action": "a" } ] }"#;
+            assert_eq!(casts(rot), (7, 3));
+        }
+
+        /// A set names a declared variable, casts nothing and takes no
+        /// cast options; a variable is a plain identifier; `var.<name>`
+        /// of an undeclared name does not compile. Each fails closed,
+        /// naming the rule.
+        #[test]
+        fn malformed_sets_and_variables_fail_closed() {
+            let bad = [
+                (
+                    r#"{ "rules": [ { "action": "a" }, { "set": { "var": "y", "value": "1" } } ] }"#,
+                    "rotation rule 1: `set` names `y`, which `variables` does not declare",
+                ),
+                (
+                    r#"{ "variables": { "y": 0 }, "rules": [ { "action": "a", "set": { "var": "y", "value": "1" } } ] }"#,
+                    "rotation rule 0: a `set` rule casts nothing, but names action `a`",
+                ),
+                (
+                    r#"{ "variables": { "y": 0 }, "rules": [ { "set": { "var": "y", "value": "1" }, "line_cd": 2 } ] }"#,
+                    "rotation rule 0: a `set` rule takes no `line_cd`",
+                ),
+                (
+                    r#"{ "variables": { "y": 0 }, "rules": [ { "set": { "var": "y", "value": "1" }, "while_casting": true } ] }"#,
+                    "rotation rule 0: a `set` rule takes no `while_casting`",
+                ),
+                (
+                    r#"{ "variables": { "y": 0 }, "rules": [ { "set": { "var": "y", "value": "1" }, "chain_if": "1" } ] }"#,
+                    "rotation rule 0: a `set` rule takes no `chain_if`",
+                ),
+                (
+                    r#"{ "variables": { "y": 0 }, "rules": [ { "set": { "var": "y", "value": "1" }, "interrupt": false } ] }"#,
+                    "rotation rule 0: a `set` rule takes no `interrupt`",
+                ),
+                (
+                    r#"{ "variables": { "y": 0 }, "rules": [ { "set": { "var": "y", "value": "1" }, "interrupt_if": "1" } ] }"#,
+                    "rotation rule 0: a `set` rule takes no `interrupt_if`",
+                ),
+                (
+                    r#"{ "variables": { "y": 0 }, "rules": [ { "set": { "var": "y", "value": "1" }, "interrupt_immediate": true } ] }"#,
+                    "rotation rule 0: a `set` rule takes no `interrupt_immediate`",
+                ),
+                (
+                    r#"{ "variables": { "y": 0 }, "rules": [ { "set": { "var": "y", "value": "1" }, "chain": true } ] }"#,
+                    "rotation rule 0: a `set` rule takes no `chain`",
+                ),
+                (
+                    r#"{ "variables": { "y": 0 }, "rules": [ { "set": { "var": "y", "value": "1" }, "chain_group": "g" } ] }"#,
+                    "rotation rule 0: a `set` rule takes no `chain_group`",
+                ),
+                (
+                    r#"{ "variables": { "a.b": 0 }, "rules": [ { "action": "a" } ] }"#,
+                    "rotation variable `a.b`: a name must be letters, digits and `_`",
+                ),
+                (
+                    r#"{ "rules": [ { "action": "a", "when": "var.nope == 0" } ] }"#,
+                    "var.nope",
+                ),
+                (
+                    r#"{ "variables": { "y": 0 }, "rules": [ { "set": { "var": "y", "value": "1" }, "when": "1 +" } ] }"#,
+                    "rotation rule (set `y`) when",
+                ),
+                (
+                    r#"{ "variables": { "y": 0 }, "rules": [ { "set": { "var": "y", "value": "1 +" } } ] }"#,
+                    "rotation rule (set `y`) value",
+                ),
+            ];
+            for (rot, want) in bad {
+                let e = compile(rot).unwrap_err();
+                assert!(e.what.contains(want), "{rot}: {}", e.what);
+            }
+            let simdef: SimDef = serde_json::from_str(AB).unwrap();
+            let mut rotation: Rotation =
+                serde_json::from_str(r#"{ "rules": [ { "action": "a" } ] }"#).unwrap();
+            rotation.variables.insert("y".into(), f64::INFINITY);
+            let e = sim_compile(&minimal_plan(), &simdef, &rotation).unwrap_err();
+            assert!(
+                e.what
+                    .contains("rotation variable `y`: the starting value must be finite, got inf"),
+                "{}",
+                e.what
+            );
         }
     }
 }
