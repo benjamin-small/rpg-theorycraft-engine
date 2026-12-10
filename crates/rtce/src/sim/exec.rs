@@ -365,6 +365,16 @@ const PER_HIT_ROLL_LIMIT: f64 = 10_000.0;
 /// answer to compute in the first place.
 const INSTANT_CHAIN_LIMIT: u32 = 10_000;
 
+/// Hard bound on chains ([`Sim::try_chain`]) at ONE instant before the
+/// sim fails closed. A chained cast whose first segment is instant lands
+/// it inline and reaches its next boundary at the same time; a gate still
+/// true there chains again, by recursion, with time never advancing —
+/// a config with no finite answer, like [`INSTANT_CHAIN_LIMIT`]'s. Small,
+/// unlike that one, because each chain here nests a stack frame where that
+/// limit counts loop turns: a real rotation chains at most once or twice
+/// an instant.
+const CHAIN_AT_ONE_INSTANT_LIMIT: u32 = 64;
+
 /// Hard bound on events processed at the fight horizon (`t == duration`)
 /// before [`Sim::run_loop`]'s drain fails closed rather than hang — the
 /// same fail-closed shape as [`INSTANT_CHAIN_LIMIT`], deliberately a
@@ -1712,6 +1722,9 @@ struct Sim<'a, 'sink> {
     /// the cast it is about to begin: set by [`Sim::try_chain`], taken
     /// by [`Sim::begin_cast`], `0` otherwise.
     chain_carry: u32,
+    /// The time of the latest chain and how many chains have begun at it
+    /// ([`CHAIN_AT_ONE_INSTANT_LIMIT`]).
+    chain_instant: (f64, u32),
     /// Index (into [`SimPlan::rules`]) of the rotation rule that started
     /// the in-flight cast — or, between casts, the most recent one. Set
     /// immediately BEFORE every rotation [`Sim::begin_cast`] (by
@@ -1912,6 +1925,7 @@ impl<'a> Sim<'a, '_> {
             segments_total: 0,
             segments_done: 0,
             chain_carry: 0,
+            chain_instant: (f64::NAN, 0),
             cast_rule: None,
             pending_snapshot: None,
             impact_deposits: Vec::new(),
@@ -4915,6 +4929,21 @@ impl<'a> Sim<'a, '_> {
             else {
                 return Ok(false);
             };
+            let (at, n) = self.chain_instant;
+            let n = if at == now { n + 1 } else { 1 };
+            if n > CHAIN_AT_ONE_INSTANT_LIMIT {
+                return Err(PlanError {
+                    what: format!(
+                        "chain livelock: action `{}` at t={now} — the chained cast \
+                         opens with an instant segment and its chain_if still holds \
+                         at the next boundary, so {CHAIN_AT_ONE_INSTANT_LIMIT} chains \
+                         began without time advancing; gate the chain on something \
+                         the cast changes, or open it with a timed segment",
+                        sim_plan.actions[act].name
+                    ),
+                });
+            }
+            self.chain_instant = (now, n);
             if let Some(cast_id) = self.traced_cast_id() {
                 self.emit(SimEventKind::CastChained {
                     cast_id,
@@ -20730,6 +20759,42 @@ mod tests {
             assert_eq!(r.actions["tock"].casts, 1);
             let r = cancel_ev(&def, &rules(""), 2.0);
             assert_total(&r, 1111.0, "no group");
+        }
+
+        // --------------------------------------------------------------
+        // A chain whose replacement opens with an instant segment lands
+        // that segment inline and reaches its next boundary at the same
+        // instant; a `chain_if` still true there chains again, without
+        // time ever advancing (PR #92 review). It fails closed, naming
+        // the action and the time, instead of recursing until the stack
+        // overflows. `pulse`: an instant 1, then 10 after 1 s.
+        // --------------------------------------------------------------
+        #[test]
+        fn instant_chain_recasts_fail_closed() {
+            let def = r#"{ "actions": { "pulse": { "segments": [
+                    { "duration": 0, "damage": { "stats": { "dmg": 1 } } },
+                    { "duration": 1, "damage": { "stats": { "dmg": 10 } } } ] } },
+                  "damage_objective": "hit" }"#;
+            let e = cancel_run(
+                def,
+                r#"[ { "action": "pulse", "chain_if": "1" } ]"#,
+                3.0,
+                Mode::Expected,
+            )
+            .unwrap_err()
+            .what;
+            assert!(e.contains("chain livelock: action `pulse` at t=0"), "{e}");
+            // One chain at an instant is fine: `chain_if` true only for
+            // the first cast chains once at t=0, then the chained cast
+            // lands its 10 and the carried 10 at 1.0 and 2.0, and a
+            // third cast lands 1 at 2.0 and 10 at 3.0. 1 + 1 + 10 + 10 +
+            // 1 + 10 = 33.
+            let r = cancel_ev(
+                def,
+                r#"[ { "action": "pulse", "chain_if": "casts.pulse == 1" } ]"#,
+                3.0,
+            );
+            assert_total(&r, 33.0, "one chain at an instant");
         }
 
         /// The compile error for `rules_json` over the chain fixture.
