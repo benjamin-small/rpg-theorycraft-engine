@@ -2982,7 +2982,16 @@ impl<'a> Sim<'a, '_> {
             self.flush_before_change();
         }
         self.flush_stacks(bi);
-        self.buffs[bi].generation += 1;
+        // An `add_keep` application to a buff already up moves no expiry
+        // (a stack joins at the standing one, or none at the cap), so it
+        // keeps the pending `BuffExpire` — generation and queue position
+        // both. Requeueing it would sort it after anything already queued
+        // for that instant (a periodic tick, which would then land on a
+        // buff that should have fallen off).
+        let keeps_expiry = policy == ReapplyPolicy::AddKeep && before > 0;
+        if !keeps_expiry {
+            self.buffs[bi].generation += 1;
+        }
         let generation = self.buffs[bi].generation;
 
         self.buffs[bi].next_instance_id += 1;
@@ -3139,7 +3148,7 @@ impl<'a> Sim<'a, '_> {
             Some(_) if before == 0 => self.schedule_periodic_tick(bi, true)?,
             _ => {}
         }
-        if self.sim_plan.buffs[bi].bank.is_some() {
+        if self.sim_plan.buffs[bi].bank.is_some() || keeps_expiry {
             return Ok(());
         }
         self.schedule(
@@ -23203,6 +23212,75 @@ mod tests {
     // stale (its sweep is a no-op that does not reschedule) and exactly
     // one pending event matches the live generation.
     // ==================================================================
+    mod add_keep_expiry {
+        use super::*;
+        use crate::scenario::Scenario;
+
+        /// `dot`: 5 s, a tick every 1 s (100 each), up to 3 stacks
+        /// `add_keep`. `open` applies it at 0; `wait` (4.5 s cast) holds;
+        /// `again` (when `with_again`) applies it at 4.5; `idle` fills the
+        /// rest. The tick at 5 is queued (at 4) after the expiry at 5
+        /// (queued at 0), so the expiry wins the tie and the window ticks
+        /// at 1, 2, 3, 4: 400. The reapplication at 4.5 moves no expiry,
+        /// so it must not requeue one behind that tick (which would let
+        /// the tick at 5 land on a buff still up: 500).
+        fn ticks(with_again: bool) -> (f64, u64) {
+            let def: GameDef = serde_json::from_str(
+                r#"{ "stats": ["dmg"], "buckets": {}, "events": {},
+                     "pipeline": [ { "name": "hit", "expr": "dmg" } ],
+                     "objectives": ["hit"] }"#,
+            )
+            .unwrap();
+            let plan = plan::compile(&def).unwrap();
+            let simdef: SimDef = serde_json::from_str(
+                r#"{ "actions": {
+                       "open": { "cast_time": "0", "cooldown": 100,
+                                 "effects": [ { "apply_buff": "dot" } ] },
+                       "wait": { "cast_time": "4.5", "cooldown": 100 },
+                       "again": { "cast_time": "0", "cooldown": 100,
+                                  "effects": [ { "apply_buff": "dot" } ] },
+                       "idle": { "cast_time": "20" },
+                       "tick": { "cast_time": "0", "damage": { "stats": { "dmg": 100 } } } },
+                     "buffs": { "dot": { "duration": 5, "max_stacks": 3,
+                                         "on_reapply": "add_keep",
+                                         "periodic": { "action": "tick", "period": "1" } } },
+                     "damage_objective": "hit" }"#,
+            )
+            .unwrap();
+            let again = if with_again {
+                r#"{ "action": "again" },"#
+            } else {
+                ""
+            };
+            let rotation: Rotation = serde_json::from_str(&format!(
+                r#"{{ "rules": [ {{ "action": "open" }}, {{ "action": "wait" }}, {again}
+                                 {{ "action": "idle" }} ] }}"#
+            ))
+            .unwrap();
+            let sp = sim_compile(&plan, &simdef, &rotation).unwrap();
+            let build: BuildState = serde_json::from_str(r#"{ "stats": { "dmg": 0.0 } }"#).unwrap();
+            let sc: Scenario =
+                serde_json::from_str(r#"{ "phases": [ { "name": "p", "weight": 10 } ] }"#).unwrap();
+            let r = run(&plan, &sp, &build, &sc, Mode::Expected).unwrap();
+            let casts = |a: &str| r.actions.get(a).map_or(0, |x| x.casts);
+            assert_eq!(casts("again"), u64::from(with_again));
+            (r.total.total_damage, casts("tick"))
+        }
+
+        #[test]
+        fn a_reapplication_keeps_the_expiry_ahead_of_a_coincident_tick() {
+            let (alone, n_alone) = ticks(false);
+            assert!(close(alone, 400.0), "{alone}");
+            assert_eq!(n_alone, 4);
+            let (kept, n_kept) = ticks(true);
+            assert!(
+                close(kept, 400.0),
+                "the tick at 5 landed after a reapplication: {kept}"
+            );
+            assert_eq!(n_kept, 4);
+        }
+    }
+
     mod extend_buff_exec {
         use super::*;
         use crate::scenario::Scenario;
