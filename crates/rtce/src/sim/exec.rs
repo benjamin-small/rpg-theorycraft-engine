@@ -1163,6 +1163,9 @@ struct BuffInstance {
     /// period its pending tick was scheduled with. Unused otherwise.
     tick_last: f64,
     tick_period: f64,
+    /// Ticks this instance's per-instance clock has paid, against its
+    /// budget ([`crate::simdef::PeriodicDef::ticks`]). Unused otherwise.
+    ticks_done: u32,
 }
 
 /// Salt naming the sampled-tick side streams ([`Pcg32::split`]); buff
@@ -2966,6 +2969,7 @@ impl<'a> Sim<'a, '_> {
             id: fresh_id,
             tick_last: now,
             tick_period: 0.0,
+            ticks_done: 0,
         };
         match policy {
             // One instance, its expiry reset — the binary buff.
@@ -7142,12 +7146,36 @@ impl<'a> Sim<'a, '_> {
             .expect("only a periodic buff schedules a PeriodicTick");
         if pd.per_instance {
             // `generation` is the instance's id: gone means stale.
-            if !self.buffs[bi].instances.iter().any(|i| i.id == generation) {
+            let Some(inst) = self.buffs[bi]
+                .instances
+                .iter_mut()
+                .find(|i| i.id == generation)
+            else {
                 return Ok(false);
-            }
-            self.free_cast(pd.action, FreeBy::Periodic(bi))?;
-            if self.buffs[bi].instances.iter().any(|i| i.id == generation) {
-                self.schedule_instance_tick(bi, generation, false)?;
+            };
+            inst.ticks_done += 1;
+            let last = pd.ticks.is_some_and(|n| inst.ticks_done >= n);
+            let action = match pd.last_action {
+                Some(a) if last => a,
+                _ => pd.action,
+            };
+            self.free_cast(action, FreeBy::Periodic(bi))?;
+            let live = self.buffs[bi]
+                .instances
+                .iter()
+                .position(|i| i.id == generation);
+            match live {
+                // The budget's last tick: the instance ends, as a
+                // removal of it would (no partial tick).
+                Some(i) if last => {
+                    if self.buffs[bi].instances.len() == 1 {
+                        self.remove_buff(bi)?;
+                    } else {
+                        self.end_instance(bi, i)?;
+                    }
+                }
+                Some(_) => self.schedule_instance_tick(bi, generation, false)?,
+                None => {}
             }
             return Ok(true);
         }

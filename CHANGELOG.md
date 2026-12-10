@@ -188,6 +188,21 @@ until then, per semver's "anything goes" pre-1.0 clause).
   live lesser ghoul needs it. Pinned by `tests/remove_instance.rs`
   (four 10 s instances from 0..3, cut at 4: rank 2 → expiries 10, 12,
   13 and 6 pulses not 8; rank -1 → 10, 11, 12; rank 1 = remove_stack).
+- `PeriodicDef::ticks` and `PeriodicDef::last_action` (`"periodic": {
+  "action": "fel_firebolt", "period": "2 / haste", "per_instance": true,
+  "ticks": 6, "last_action": "fel_firebolt_last" }`, default absent = no
+  budget): a per-instance clock's tick budget. Each instance counts its
+  own ticks; at the `ticks`-th it free-casts `last_action` (or `action`)
+  and then ends as a removal of it would: no partial tick, and on the
+  buff's last instance its `expire_action`. An expiry first ends it as
+  before. A pet that casts a fixed number of times and leaves
+  (SimulationCraft's Wild Imp: six bolts, dismissed at the sixth).
+  Compile errors naming the buff: `ticks` without `per_instance`, `ticks:
+  0`, `last_action` without `ticks`, an unknown or segmented
+  `last_action`. Pinned by `tests/periodic_ticks.rs` (period 2, ticks 3:
+  2, 4, 6 then gone, 350 vs 1000 unbudgeted; `last_action` 1250; two
+  instances each their own count, one `expire_action`; Expected mode the
+  same). Configs that compiled before are unchanged.
 - `PeriodicDef::first` (`"periodic": { "action": "magus_bolt", "period":
   "2 / haste", "first": 1.0 }`, default absent = one period): seconds
   from a clock's start to its first tick, read once at the start (the

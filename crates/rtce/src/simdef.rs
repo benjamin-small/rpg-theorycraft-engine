@@ -2896,6 +2896,55 @@ pub struct PeriodicDef {
     ///   restart it, so `first` applies only to a clock's start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<NumOrExpr>,
+    /// A per-instance clock's TICK BUDGET: its instance ends at its
+    /// `ticks`-th tick, right after the tick's free cast. A summoned pet
+    /// that casts a fixed number of times and leaves (SimulationCraft's
+    /// Wild Imp: six Fel Firebolts, dismissed at the sixth).
+    ///
+    /// # Default
+    ///
+    /// Absent: no budget; an instance ticks until its window closes, as
+    /// before this field.
+    ///
+    /// # Evaluation instant
+    ///
+    /// A literal, checked at `sim::compile`. Each instance counts its own
+    /// ticks from its application; at the `ticks`-th, the tick's action
+    /// (or [`PeriodicDef::last_action`]) is free-cast, then the instance
+    /// ends as an [`EffectDef::RemoveInstance`] of it would: one state
+    /// change, no partial tick (the window did not expire), and on the
+    /// buff's last instance its end ([`BuffDef::expire_action`]).
+    ///
+    /// # Interactions
+    ///
+    /// - Requires `per_instance` and is at least `1` (compile errors
+    ///   naming the buff otherwise).
+    /// - An instance whose window closes first (expiry, removal,
+    ///   eviction) ends then, as before: an expiry pays its `partial`
+    ///   tick, which does not count toward the budget.
+    /// - If the last tick's own effects end the instance, nothing more
+    ///   happens to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticks: Option<u32>,
+    /// The action a budgeted instance's LAST tick free-casts in place of
+    /// [`PeriodicDef::action`] (the Wild Imp's sixth bolt, which also
+    /// rolls its Demonic Core as it leaves).
+    ///
+    /// # Default
+    ///
+    /// Absent: the last tick casts `action` like the others.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Resolved at `sim::compile`; cast at the `ticks`-th tick, before
+    /// the instance ends (so it reads the instance up).
+    ///
+    /// # Interactions
+    ///
+    /// Requires [`PeriodicDef::ticks`]; must name an unsegmented action
+    /// (compile errors naming the buff otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action: Option<String>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this buff.
@@ -2905,8 +2954,15 @@ pub struct PeriodicDef {
 
 impl PeriodicDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
-        &["action", "period", "partial", "per_instance", "first"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &[
+        "action",
+        "period",
+        "partial",
+        "per_instance",
+        "first",
+        "ticks",
+        "last_action",
+    ];
 }
 
 /// A rolling damage bank on a buff ([`BuffDef::bank`]): hits deposit

@@ -548,6 +548,13 @@ pub struct CompiledPeriodic {
     /// Seconds to a clock's first tick ([`crate::simdef::PeriodicDef::first`]),
     /// evaluated at the clock's start; `None` is one period.
     pub first: Option<CompiledValue>,
+    /// A per-instance clock's tick budget
+    /// ([`crate::simdef::PeriodicDef::ticks`]); `None` is none.
+    pub ticks: Option<u32>,
+    /// Index into [`SimPlan::actions`] of the action a budgeted
+    /// instance's last tick free-casts
+    /// ([`crate::simdef::PeriodicDef::last_action`]); `None` is `action`.
+    pub last_action: Option<usize>,
 }
 
 /// One compiled [`crate::simdef::BankDef`]: the deposit objective
@@ -2568,7 +2575,40 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                             .into(),
                     ));
                 }
+                match pd.ticks {
+                    Some(_) if !pd.per_instance => {
+                        return Err(fail(
+                            "`ticks` needs `per_instance` (a budget counts one instance's \
+                             ticks)"
+                                .into(),
+                        ));
+                    }
+                    Some(0) => return Err(fail("`ticks` must be at least 1".into())),
+                    _ => {}
+                }
+                let last_action = match &pd.last_action {
+                    None => None,
+                    Some(_) if pd.ticks.is_none() => {
+                        return Err(fail(
+                            "`last_action` needs `ticks` (it is the budget's last tick)".into(),
+                        ));
+                    }
+                    Some(a) => {
+                        let Some(i) = simdef.actions.keys().position(|k| k == a) else {
+                            return Err(fail(format!("unknown action `{a}`")));
+                        };
+                        if !simdef.actions[a].segments.is_empty() {
+                            return Err(fail(format!(
+                                "action `{a}` is segmented, and the last tick free-casts it \
+                                 (free casts of segmented actions are out of scope)"
+                            )));
+                        }
+                        Some(i)
+                    }
+                };
                 Some(CompiledPeriodic {
+                    ticks: pd.ticks,
+                    last_action,
                     per_instance: pd.per_instance,
                     action,
                     period: compile_value(&pd.period, &syms, || {
