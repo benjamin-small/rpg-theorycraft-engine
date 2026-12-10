@@ -415,6 +415,17 @@ const CHAIN_AT_ONE_INSTANT_LIMIT: u32 = 64;
 /// instead of hanging.
 const HORIZON_DRAIN_LIMIT: u32 = 10_000;
 
+/// Hard bound on one buff's [`crate::simdef::PeriodicDef::ticks`] budgets
+/// ending at ONE instant before [`Sim::periodic_tick`] fails closed rather
+/// than hang. A budget end that re-applies the buff (its
+/// `expire_action`, `last_action` or their procs), with a `first` (or
+/// period) of 0, queues the new instance's tick at the same instant,
+/// which ends it again: time never advances. Real configs end a handful
+/// of instances an instant (a pet pack summoned together); the
+/// [`INSTANT_CHAIN_LIMIT`] precedent for the size and for a separate
+/// constant.
+const BUDGET_ENDS_AT_ONE_INSTANT_LIMIT: u32 = 10_000;
+
 /// Preallocated executor buffers: a [`Plan`] [`EvalScratch`] (for every
 /// `Plan::evaluate_phase` call the sim makes) plus the sim's own extended
 /// slot array (see module docs). [`run`] builds one internally per call —
@@ -1163,6 +1174,9 @@ struct BuffInstance {
     /// period its pending tick was scheduled with. Unused otherwise.
     tick_last: f64,
     tick_period: f64,
+    /// Ticks this instance's per-instance clock has paid, against its
+    /// budget ([`crate::simdef::PeriodicDef::ticks`]). Unused otherwise.
+    ticks_done: u32,
 }
 
 /// Salt naming the sampled-tick side streams ([`Pcg32::split`]); buff
@@ -1405,6 +1419,11 @@ struct BuffRt {
     periodic_last: f64,
     /// The period the pending tick was scheduled with.
     periodic_period: f64,
+    /// [`crate::simdef::PeriodicDef::ticks`] only: the instant of the
+    /// last budget end and how many ended there
+    /// ([`BUDGET_ENDS_AT_ONE_INSTANT_LIMIT`]).
+    budget_end_at: f64,
+    budget_ends_here: u32,
     /// [`crate::simdef::BuffDef::bank`] only (zero and unread otherwise):
     /// the damage banked and not yet paid out.
     bank: f64,
@@ -1994,6 +2013,8 @@ impl<'a> Sim<'a, '_> {
                     next_instance_id: 0,
                     periodic_last: 0.0,
                     periodic_period: 0.0,
+                    budget_end_at: f64::NAN,
+                    budget_ends_here: 0,
                     bank: 0.0,
                     bank_anchor: 0.0,
                     bank_next: 0,
@@ -2966,6 +2987,7 @@ impl<'a> Sim<'a, '_> {
             id: fresh_id,
             tick_last: now,
             tick_period: 0.0,
+            ticks_done: 0,
         };
         match policy {
             // One instance, its expiry reset — the binary buff.
@@ -7142,12 +7164,55 @@ impl<'a> Sim<'a, '_> {
             .expect("only a periodic buff schedules a PeriodicTick");
         if pd.per_instance {
             // `generation` is the instance's id: gone means stale.
-            if !self.buffs[bi].instances.iter().any(|i| i.id == generation) {
+            let Some(inst) = self.buffs[bi]
+                .instances
+                .iter_mut()
+                .find(|i| i.id == generation)
+            else {
                 return Ok(false);
-            }
-            self.free_cast(pd.action, FreeBy::Periodic(bi))?;
-            if self.buffs[bi].instances.iter().any(|i| i.id == generation) {
-                self.schedule_instance_tick(bi, generation, false)?;
+            };
+            inst.ticks_done += 1;
+            let last = pd.ticks.is_some_and(|n| inst.ticks_done >= n);
+            let action = match pd.last_action {
+                Some(a) if last => a,
+                _ => pd.action,
+            };
+            self.free_cast(action, FreeBy::Periodic(bi))?;
+            let live = self.buffs[bi]
+                .instances
+                .iter()
+                .position(|i| i.id == generation);
+            match live {
+                // The budget's last tick: the instance ends, as a
+                // removal of it would (no partial tick).
+                Some(i) if last => {
+                    let now = self.time;
+                    let b = &mut self.buffs[bi];
+                    if b.budget_end_at == now {
+                        b.budget_ends_here += 1;
+                    } else {
+                        b.budget_end_at = now;
+                        b.budget_ends_here = 1;
+                    }
+                    if b.budget_ends_here > BUDGET_ENDS_AT_ONE_INSTANT_LIMIT {
+                        return Err(PlanError {
+                            what: format!(
+                                "buff `{}`: {BUDGET_ENDS_AT_ONE_INSTANT_LIMIT} tick budgets \
+                                 ended at the same instant ({now} s); a budget end that \
+                                 re-applies the buff with a `first` or period of 0 ends \
+                                 again without time passing",
+                                self.sim_plan.buffs[bi].name
+                            ),
+                        });
+                    }
+                    if self.buffs[bi].instances.len() == 1 {
+                        self.remove_buff(bi)?;
+                    } else {
+                        self.end_instance(bi, i)?;
+                    }
+                }
+                Some(_) => self.schedule_instance_tick(bi, generation, false)?,
+                None => {}
             }
             return Ok(true);
         }
@@ -7187,7 +7252,8 @@ impl<'a> Sim<'a, '_> {
     }
 
     /// Every instance of per-instance periodic buff `bi` expiring now pays
-    /// its partial last tick (when `partial`), one at a time, each while
+    /// a tick of its budget due now in full, then its partial last tick
+    /// (when `partial`), one at a time, each while
     /// it is still up. A tick's own effects may change the instance list,
     /// so each pass looks the next one up afresh; an instance is paid once
     /// (its clock then reads `now`).
@@ -7196,10 +7262,27 @@ impl<'a> Sim<'a, '_> {
             .periodic
             .as_ref()
             .expect("a per-instance periodic buff");
+        let now = self.time;
+        // A budget's tick due at this very instant is a whole tick, not a
+        // partial one: it counts, and the budget's last casts
+        // `last_action` (its queued tick, behind this expiry, finds the
+        // instance gone). With or without `partial`.
+        if let Some(n) = pd.ticks {
+            while let Some(inst) = self.buffs[bi].instances.iter_mut().find(|i| {
+                i.expire_at <= now && i.tick_last < now && i.tick_last + i.tick_period <= now + 1e-9
+            }) {
+                inst.tick_last = now;
+                inst.ticks_done += 1;
+                let action = match pd.last_action {
+                    Some(a) if inst.ticks_done >= n => a,
+                    _ => pd.action,
+                };
+                self.free_cast(action, FreeBy::Periodic(bi))?;
+            }
+        }
         if !pd.partial {
             return Ok(());
         }
-        let now = self.time;
         while let Some(inst) = self.buffs[bi]
             .instances
             .iter_mut()
