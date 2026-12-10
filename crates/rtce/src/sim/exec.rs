@@ -2947,6 +2947,7 @@ impl<'a> Sim<'a, '_> {
         let count_changes = match policy {
             ReapplyPolicy::Refresh => before != 1,
             ReapplyPolicy::AddRefreshAll
+            | ReapplyPolicy::AddKeep
             | ReapplyPolicy::AddIndependent
             | ReapplyPolicy::AddAsync => !at_cap,
             // A replacement: the count moves only on the FIRST application.
@@ -2965,7 +2966,7 @@ impl<'a> Sim<'a, '_> {
                 ReapplyPolicy::Refresh => before == 1,
                 // At the cap nothing is added or removed — only expiries
                 // move, and an expiry never moves a captured rate.
-                ReapplyPolicy::AddRefreshAll => false,
+                ReapplyPolicy::AddRefreshAll | ReapplyPolicy::AddKeep => false,
                 // At the cap: evict one, push one.
                 // (`sim::compile` rejects a snapshot `add_async`.)
                 ReapplyPolicy::AddIndependent | ReapplyPolicy::AddAsync => at_cap,
@@ -3009,6 +3010,18 @@ impl<'a> Sim<'a, '_> {
                 }
                 for inst in self.buffs[bi].instances.iter_mut() {
                     inst.expire_at = expire_at;
+                }
+            }
+            // Count +1 up to the cap on the clock the FIRST application
+            // opened: a stack joins at the standing expiry, and nothing
+            // moves it (none is added at the cap).
+            ReapplyPolicy::AddKeep => {
+                if !at_cap {
+                    let standing = self.buffs[bi].instances.first().map(|i| i.expire_at);
+                    self.buffs[bi].instances.push(BuffInstance {
+                        expire_at: standing.unwrap_or(expire_at),
+                        ..fresh
+                    });
                 }
             }
             // Own clock per instance; at the cap the EARLIEST-EXPIRING
@@ -12006,6 +12019,82 @@ mod tests {
                  (per-hit 110 at 1 stack, 130 at 3 — NOT 133.1)",
                 report.total.total_damage
             );
+        }
+
+        // ------------------------------------------------------------------
+        // `add_keep` (SimulationCraft's non-refreshing stacks, Balance's
+        // Starlord): count +1 up to `max_stacks` on ONE shared clock that
+        // only the FIRST application opens. Same fixture: duration 5,
+        // max_stacks 3, applications t=0,2,4,…,18.
+        //
+        //   t=0  open → 1, all expire 5     t=2 → 2     t=4 → 3
+        //   t=5  the whole stack falls off (no later application moved it)
+        //   t=6  open again → 1, expire 11; t=8 → 2; t=10 → 3; t=11 off
+        //   t=12 → 1 (expire 17), 14 → 2, 16 → 3, 17 off; t=18 → 1 to 20
+        // ∫ stacks dt = 3 × (1·2 + 2·2 + 3·1) + 1·2 = 27 + 2 = 29
+        //   avg_stacks  = 29 / 20 = 1.45
+        //   buff_uptime = (5 + 5 + 5 + 2) / 20 = 0.85
+        // `add_refresh_all` on the same fixture never falls off (uptime 1).
+        // ------------------------------------------------------------------
+        #[test]
+        fn add_keep_stacks_on_the_clock_its_first_application_opened() {
+            let plan = stack_plan();
+            let build = stack_build();
+            let simdef = stack_simdef(ReapplyPolicy::AddKeep, 3, 5.0, 2.0, "1", 2.0);
+            let sim_plan = sim_compile(&plan, &simdef, &stack_rotation()).unwrap();
+
+            let report = run(
+                &plan,
+                &sim_plan,
+                &build,
+                &twenty_second_dummy(),
+                Mode::Expected,
+            )
+            .unwrap();
+
+            assert!(
+                close(report.buffs["charge"].uptime, 0.85),
+                "buff_uptime: got {} — want (5 + 5 + 5 + 2)/20 = 0.85",
+                report.buffs["charge"].uptime
+            );
+            assert!(
+                close(report.buffs["charge"].avg_stacks, 1.45),
+                "avg_stacks: got {} — want 29/20 = 1.45",
+                report.buffs["charge"].avg_stacks
+            );
+        }
+
+        /// At the cap an `add_keep` application adds nothing: max_stacks 2,
+        /// so t=4 leaves 2 stacks on [4,5). Per 6 s cycle 1·2 + 2·3 = 8,
+        /// three cycles and 1·2 to the end: avg_stacks = 26/20 = 1.3 (an
+        /// uncapped push would read 29/20 = 1.45). Uptime is still 0.85.
+        #[test]
+        fn add_keep_adds_nothing_at_the_cap() {
+            let plan = stack_plan();
+            let build = stack_build();
+            let simdef = stack_simdef(ReapplyPolicy::AddKeep, 2, 5.0, 2.0, "1", 2.0);
+            let sim_plan = sim_compile(&plan, &simdef, &stack_rotation()).unwrap();
+            let report = run(
+                &plan,
+                &sim_plan,
+                &build,
+                &twenty_second_dummy(),
+                Mode::Expected,
+            )
+            .unwrap();
+            assert!(
+                close(report.buffs["charge"].avg_stacks, 1.3),
+                "avg_stacks: got {} — want 26/20 = 1.3",
+                report.buffs["charge"].avg_stacks
+            );
+            assert!(close(report.buffs["charge"].uptime, 0.85));
+        }
+
+        /// `add_keep` parses from its snake-case name.
+        #[test]
+        fn add_keep_parses() {
+            let p: ReapplyPolicy = serde_json::from_str(r#""add_keep""#).unwrap();
+            assert_eq!(p, ReapplyPolicy::AddKeep);
         }
 
         // ------------------------------------------------------------------
