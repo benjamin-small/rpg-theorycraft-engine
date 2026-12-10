@@ -230,3 +230,44 @@ fn a_bad_budget_fails_closed() {
         "{e}"
     );
 }
+
+/// Review: an expiry at the instant the budget's last tick is due still
+/// casts `last_action`. A 6 s window, ticks 3: tick at 2 and 4 (200),
+/// `fade` at 6 (1000), `bye` (50): 1250, as with a 40 s window. Both
+/// with `partial` and without.
+#[test]
+fn an_expiry_on_the_last_tick_still_casts_last_action() {
+    let extra = r#", "ticks": 3, "last_action": "fade""#;
+    for partial in [true, false] {
+        let def =
+            pets(6.0, extra).replace(r#""partial": true"#, &format!(r#""partial": {partial}"#));
+        let (r, ticks) = run_mode(&def, ONE, 20.0, 0.0, mc(), "tick").unwrap();
+        assert_eq!(times(&ticks), [2.0, 4.0], "partial {partial}");
+        let (_, fades) = run_mode(&def, ONE, 20.0, 0.0, mc(), "fade").unwrap();
+        assert_eq!(times(&fades), [6.0], "partial {partial}");
+        assert_eq!(r.total.total_damage, 1250.0, "partial {partial}");
+    }
+}
+
+/// Review: a budget end whose `expire_action` summons the buff again
+/// with `first: 0` re-ends at the same instant without end: the run
+/// fails closed, naming the buff and the instant. Contrast: `first: 1`
+/// resummons a second later, 1 tick (100) + `bye` (50) a second: 20 s
+/// of them, 3000.
+#[test]
+fn a_same_instant_resummon_loop_fails_closed() {
+    let def = |first: &str| {
+        pets(40.0, &format!(r#", "ticks": 1, "first": "{first}""#)).replace(
+            r#""bye": { "cast_time": "0", "damage": { "stats": { "dmg": 50 } } }"#,
+            r#""bye": { "cast_time": "0", "damage": { "stats": { "dmg": 50 } }, "effects": [ { "apply_buff": "pet" } ] }"#,
+        )
+    };
+    assert_eq!(def("0").matches(r#"{ "apply_buff": "pet" }"#).count(), 3);
+    let e = run_mode(&def("0"), ONE, 20.0, 0.0, mc(), "tick").unwrap_err();
+    assert!(
+        e.contains("buff `pet`") && e.contains("same instant"),
+        "{e}"
+    );
+    let (r, _) = run_mode(&def("1"), ONE, 20.0, 0.0, mc(), "tick").unwrap();
+    assert_eq!(r.total.total_damage, 3000.0);
+}
