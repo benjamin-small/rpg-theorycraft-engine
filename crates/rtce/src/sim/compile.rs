@@ -784,6 +784,9 @@ pub struct CompiledRule {
     /// its [`crate::simdef::Rule::chain_group`]). Empty unless `chain`
     /// or `chain_if`.
     pub chain_set: Vec<usize>,
+    /// [`crate::simdef::Rule::line_cd`]: seconds after this rule begins
+    /// a cast before it may begin another.
+    pub line_cd: Option<f64>,
 }
 
 /// A `SimDef` + `Rotation` compiled once against a [`Plan`]: every
@@ -1541,6 +1544,21 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     rule.action
                 ),
             });
+        }
+    }
+
+    // `line_cd`: a per-rule cooldown must be finite and positive.
+    for (i, rule) in rotation.rules.iter().enumerate() {
+        if let Some(cd) = rule.line_cd {
+            if !(cd.is_finite() && cd > 0.0) {
+                return Err(PlanError {
+                    what: format!(
+                        "rotation rule {i} (action `{}`): `line_cd` must be finite and \
+                         positive, got {cd}",
+                        rule.action
+                    ),
+                });
+            }
         }
     }
 
@@ -2844,6 +2862,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             chain: rule.chain,
             chain_if,
             chain_set,
+            line_cd: rule.line_cd,
         });
     }
 
@@ -3528,6 +3547,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "frost_nova".into(),
                     when: Some("and(cooldown.frost_nova == 0, buff.vuln_window == 0)".into()),
@@ -3540,6 +3560,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "fireball".into(),
                     when: Some("mana >= 40".into()),
@@ -3620,6 +3641,7 @@ mod tests {
             chain: false,
             chain_if: None,
             chain_group: None,
+            line_cd: None,
             extra: Default::default(),
             action: "mystery_action".into(),
             when: None,
@@ -4422,6 +4444,7 @@ mod tests {
             chain: false,
             chain_if: None,
             chain_group: None,
+            line_cd: None,
             extra: Default::default(),
             action: "basic_bolt".into(),
             when: None,
@@ -5008,6 +5031,7 @@ mod tests {
                 chain: false,
                 chain_if: None,
                 chain_group: None,
+                line_cd: None,
                 extra: Default::default(),
                 action: "fireball".into(),
                 when: Some(when.into()),

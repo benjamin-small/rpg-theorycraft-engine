@@ -1736,6 +1736,9 @@ struct Sim<'a, 'sink> {
     /// [`Sim::try_cancel`] at a non-last segment boundary. `None` before
     /// the first rotation cast.
     cast_rule: Option<usize>,
+    /// Per rule ([`crate::simdef::Rule::line_cd`]): when it may next
+    /// begin a cast. `-inf` for a rule that has none or has not cast.
+    line_ready_at: Vec<f64>,
     /// The rotation cast in flight and when its in-flight part lands
     /// (the cast's completion, or for a segmented cast its in-flight
     /// segment's landing): `casting.<action>` and `cast_remaining`. Set
@@ -1929,6 +1932,7 @@ impl<'a> Sim<'a, '_> {
             chain_carry: 0,
             chain_instant: (f64::NAN, 0),
             cast_rule: None,
+            line_ready_at: vec![f64::NEG_INFINITY; sim_plan.rules.len()],
             pending_snapshot: None,
             impact_deposits: Vec::new(),
             last_impact: 0,
@@ -4858,7 +4862,9 @@ impl<'a> Sim<'a, '_> {
             _ => self.actions[action].cooldown_ready_at,
         }
         // A channel's lag holds every rule, on or off the GCD.
-        .max(self.lag_until);
+        .max(self.lag_until)
+        // So does the rule's own `line_cd`, for this rule alone.
+        .max(self.line_ready_at[ridx]);
         let words = sim_plan.segments_done_slot;
         let live_words = cancel_scan.then(|| {
             let live = [self.scratch.slots[words], self.scratch.slots[words + 1]];
@@ -5151,6 +5157,12 @@ impl<'a> Sim<'a, '_> {
 
     fn begin_cast(&mut self, action: usize) -> Result<(), PlanError> {
         let now = self.time;
+        // Every caller begins a rule's cast: arm its `line_cd`.
+        if let Some(r) = self.cast_rule {
+            if let Some(cd) = self.sim_plan.rules[r].line_cd {
+                self.line_ready_at[r] = now + cd;
+            }
+        }
         self.refresh_time_varying_slots();
         // `cost` and `cooldown` share the pre-payment world: one fill.
         let sim_plan = self.sim_plan;
@@ -7768,6 +7780,7 @@ mod tests {
                 chain: false,
                 chain_if: None,
                 chain_group: None,
+                line_cd: None,
                 extra: Default::default(),
                 action: "filler".into(),
                 when: None,
@@ -7900,6 +7913,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -7989,6 +8003,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "spender".into(),
                     when: None,
@@ -8052,6 +8067,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "nova".into(),
                     when: None,
@@ -8153,6 +8169,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "spender".into(),
                         when: None,
@@ -8165,6 +8182,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "generator".into(),
                         when: None,
@@ -8234,6 +8252,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "beam".into(),
                     when: None,
@@ -8419,6 +8438,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "charge_gen".into(),
                     when: None,
@@ -8431,6 +8451,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -8517,6 +8538,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -8633,6 +8655,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "spender".into(),
                     when: None,
@@ -8794,6 +8817,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "empower".into(),
                         when: None,
@@ -8806,6 +8830,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -8914,6 +8939,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "a".into(),
                     when: Some("buff.x == 1".into()),
@@ -8998,6 +9024,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "instant_nop".into(),
                     when: None,
@@ -9166,6 +9193,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "empower".into(),
                         when: None,
@@ -9178,6 +9206,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -9270,6 +9299,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -9372,6 +9402,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -9528,6 +9559,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -9661,6 +9693,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -10004,6 +10037,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -10126,6 +10160,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "spam".into(),
                         when: None,
@@ -10235,6 +10270,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "trigger".into(),
                     when: None,
@@ -10313,6 +10349,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -10392,6 +10429,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "spam".into(),
                     when: None,
@@ -10624,6 +10662,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -10794,6 +10833,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "strike".into(),
                     when: None,
@@ -11444,6 +11484,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -11569,6 +11610,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "spend".into(),
                     when: None,
@@ -11921,6 +11963,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "charge_gen".into(),
                         when: None,
@@ -11933,6 +11976,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "nuke".into(),
                         when: Some("stacks.charge >= 3".into()),
@@ -11945,6 +11989,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -12088,6 +12133,7 @@ mod tests {
                 chain: false,
                 chain_if: None,
                 chain_group: None,
+                line_cd: None,
                 extra: Default::default(),
                 action: action.into(),
                 when: Some("time >= 2".into()),
@@ -12103,6 +12149,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "charge_gen".into(),
                         when: None,
@@ -12117,6 +12164,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -12537,6 +12585,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "opener".into(),
                         when: None,
@@ -12549,6 +12598,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "filler".into(),
                         when: None,
@@ -13484,6 +13534,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: action.into(),
                     when: None,
@@ -14728,6 +14779,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "a".into(),
                         when: Some("casts.a == casts.b".into()),
@@ -14740,6 +14792,7 @@ mod tests {
                         chain: false,
                         chain_if: None,
                         chain_group: None,
+                        line_cd: None,
                         extra: Default::default(),
                         action: "b".into(),
                         when: None,
@@ -15326,6 +15379,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "filler".into(),
                     when: None,
@@ -18255,6 +18309,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "venom".into(),
                     when: None,
@@ -18483,6 +18538,7 @@ mod tests {
                             chain: false,
                             chain_if: None,
                             chain_group: None,
+                            line_cd: None,
                             extra: Default::default(),
                             action: "venom".into(),
                             when: None,
@@ -18495,6 +18551,7 @@ mod tests {
                             chain: false,
                             chain_if: None,
                             chain_group: None,
+                            line_cd: None,
                             extra: Default::default(),
                             action: "filler".into(),
                             when: None,
@@ -18610,6 +18667,7 @@ mod tests {
                     chain: false,
                     chain_if: None,
                     chain_group: None,
+                    line_cd: None,
                     extra: Default::default(),
                     action: "shout".into(),
                     when: None,
@@ -22725,6 +22783,96 @@ mod tests {
                 })
                 .collect();
             assert_eq!(live, [32.5], "exactly one live BuffExpire");
+        }
+    }
+
+    // ==================================================================
+    // `Rule::line_cd`: a per-rule cooldown (SimulationCraft's `line_cd`).
+    // ==================================================================
+    mod line_cd {
+        use super::*;
+        use crate::scenario::Scenario;
+
+        fn dummy(seconds: f64) -> Scenario {
+            serde_json::from_str(&format!(
+                r#"{{ "phases": [ {{ "name": "p", "weight": {seconds} }} ] }}"#
+            ))
+            .unwrap()
+        }
+
+        /// `a` and `b`: 1 s casts, no GCD, damaging.
+        const AB: &str = r#"{ "actions": {
+            "a": { "cast_time": "1", "damage": { "stats": {} } },
+            "b": { "cast_time": "1", "damage": { "stats": {} } } },
+            "damage_objective": "hit" }"#;
+
+        fn casts(rotation: &str, seconds: f64) -> (u64, u64) {
+            let plan = minimal_plan();
+            let simdef: SimDef = serde_json::from_str(AB).unwrap();
+            let rotation: Rotation = serde_json::from_str(rotation).unwrap();
+            let sp = sim_compile(&plan, &simdef, &rotation).unwrap();
+            let r = run(
+                &plan,
+                &sp,
+                &minimal_build(),
+                &dummy(seconds),
+                Mode::Expected,
+            )
+            .unwrap();
+            let n = |x: &str| r.actions.get(x).map_or(0, |a| a.casts);
+            (n("a"), n("b"))
+        }
+
+        /// 10 s of 1 s casts: `a` (line_cd 3) first, `b` filling. `a` at
+        /// 0, 3, 6, 9; `b` at 1, 2, 4, 5, 7, 8. Without the line_cd `a`
+        /// takes all ten.
+        #[test]
+        fn a_rule_waits_out_its_line_cd() {
+            let rot = r#"{ "rules": [ { "action": "a", "line_cd": 3 }, { "action": "b" } ] }"#;
+            assert_eq!(casts(rot, 10.0), (4, 6));
+        }
+
+        /// With nothing else to cast the decision wakes when the line_cd
+        /// ends: `a` (line_cd 2.5) at 0, 2.5, 5, 7.5.
+        #[test]
+        fn the_decision_wakes_at_the_line_cd() {
+            let rot = r#"{ "rules": [ { "action": "a", "line_cd": 2.5 } ] }"#;
+            assert_eq!(casts(rot, 10.0), (4, 0));
+        }
+
+        /// The cooldown is the rule's, not the action's: rule 1 casts `a`
+        /// at 0 and 1 without arming rule 0, which casts `a` at 2 and,
+        /// its line_cd of 5 run, at 7; `b` fills 3-6, 8, 9. Were rule 1's
+        /// casts arming it, rule 0 would wait for 6.
+        #[test]
+        fn another_rule_casting_the_action_neither_arms_nor_reads_it() {
+            let rot = r#"{ "rules": [
+                { "action": "a", "line_cd": 5, "when": "time >= 2" },
+                { "action": "a", "when": "time < 2" },
+                { "action": "b" } ] }"#;
+            assert_eq!(casts(rot, 10.0), (4, 6));
+        }
+
+        /// A line_cd that is not finite and positive fails closed, naming
+        /// the rule.
+        #[test]
+        fn a_line_cd_must_be_positive() {
+            let plan = minimal_plan();
+            let simdef: SimDef = serde_json::from_str(AB).unwrap();
+            for cd in ["0", "-1"] {
+                let rot: Rotation = serde_json::from_str(&format!(
+                    r#"{{ "rules": [ {{ "action": "b" }}, {{ "action": "a", "line_cd": {cd} }} ] }}"#
+                ))
+                .unwrap();
+                let e = sim_compile(&plan, &simdef, &rot).unwrap_err();
+                assert!(
+                    e.what.contains(
+                        "rotation rule 1 (action `a`): `line_cd` must be finite and positive"
+                    ),
+                    "{}",
+                    e.what
+                );
+            }
         }
     }
 }
