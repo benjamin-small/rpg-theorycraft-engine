@@ -4237,6 +4237,19 @@ pub struct Rotation {
     /// point. No rule eligible → time advances to the next event (waiting
     /// is modeled, never an infinite loop).
     pub rules: Vec<Rule>,
+    /// Rotation variables, by name, with each iteration's starting
+    /// value: state the rules keep across decisions (SimulationCraft's
+    /// APL `variable`s). [`Rule::set`] rules assign them; expressions
+    /// read them as `var.<name>`.
+    ///
+    /// - **Default:** none.
+    /// - **Instant:** each iteration starts every variable at its value
+    ///   here; only a [`Rule::set`] changes it.
+    /// - **Interactions:** a value must be finite, and a name must be
+    ///   a plain identifier (letters, digits, `_`): positioned compile
+    ///   errors otherwise.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variables: BTreeMap<String, f64>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`.
@@ -4248,14 +4261,27 @@ impl Rotation {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
     /// Staleness here only degrades the did-you-mean, never
     /// correctness — see `config_keys`' module docs ("Staleness").
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["rules"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["rules", "variables"];
+}
+
+/// A [`Rule::set`] assignment: `var` takes `value`'s value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetVariable {
+    /// The [`Rotation::variables`] entry assigned.
+    pub var: String,
+    /// The new value: an expression over the sim symbol space, evaluated
+    /// when the rule runs.
+    pub value: String,
 }
 
 /// One rotation rule: cast `action` when its hard gates pass and (if
 /// present) `when` evaluates truthy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rule {
-    /// The action this rule casts when eligible.
+    /// The action this rule casts when eligible. Empty (the default) for
+    /// a [`Rule::set`] rule, which casts nothing.
+    #[serde(default)]
     pub action: String,
     /// Optional extra eligibility predicate over the sim symbol space
     /// (hard gates are automatic and need not be repeated here). Absent =
@@ -4469,6 +4495,25 @@ pub struct Rule {
     ///   every rule ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_cd: Option<f64>,
+    /// Make this rule a variable assignment instead of a cast —
+    /// SimulationCraft's `variable,name=X,value=E` entry: when the
+    /// decision scan reaches the rule and its `when` holds, the
+    /// [`Rotation::variables`] entry `var` takes the value of `value`
+    /// (an expression over the sim symbol space), readable as
+    /// `var.<name>` by every later rule and every later scan.
+    ///
+    /// - **Default:** absent: the rule casts `action`.
+    /// - **Instant:** at a rotation decision only, in rank order: a set
+    ///   ranked below the rule the decision casts does not run on that
+    ///   scan, and each scan after an instant cast runs the sets above
+    ///   its pick again. In-cast scans, cancels and chains skip it.
+    /// - **Interactions:** `action` must be empty, and the rule may not
+    ///   set `interrupt`, `interrupt_if`, `interrupt_immediate`,
+    ///   `while_casting`, `chain`, `chain_if`, `chain_group` or
+    ///   `line_cd` (positioned compile errors). `var` must be declared
+    ///   in [`Rotation::variables`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<SetVariable>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this rule's position
@@ -4492,6 +4537,7 @@ impl Rule {
         "chain_if",
         "chain_group",
         "line_cd",
+        "set",
     ];
 }
 

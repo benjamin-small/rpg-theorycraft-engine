@@ -30,6 +30,14 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+
+- `Rule::set` and `Rotation::variables`: rotation variables, state the
+  rules keep across decisions (SimulationCraft's APL `variable` entries).
+  A `set` rule casts nothing: when a decision scan reaches it and its
+  `when` holds, the variable takes `value`; expressions read it as
+  `var.<name>`. Each iteration starts at the declared values; cancels,
+  chains and in-cast scans skip set rules. Malformed sets and variables
+  fail closed at compile.
 - `Rule::line_cd`: a per-rule cooldown, SimulationCraft's `line_cd`.
   After the rule begins a cast (a decision, a cancel's or chain's
   replacement, an in-cast action) it may not begin another for that
