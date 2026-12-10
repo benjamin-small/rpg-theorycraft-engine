@@ -4955,6 +4955,11 @@ impl<'a> Sim<'a, '_> {
     /// [`Sim::rule_gates`] with the GCD lock's part chosen: under
     /// [`GcdLock::Ignored`] a GCD-bound action's readiness is its
     /// cooldown alone ([`crate::simdef::Rule::interrupt_immediate`]).
+    ///
+    /// A `set` rule casts nothing, so it has no gates: `None`, without
+    /// reading its `when` (its action index is a sentinel). Every scan
+    /// that can reach one (the decision's, the cancel's, the chain's)
+    /// passes over it here.
     fn rule_gates_with(
         &mut self,
         ridx: usize,
@@ -4965,6 +4970,9 @@ impl<'a> Sim<'a, '_> {
     ) -> Result<Option<(f64, Afford)>, PlanError> {
         let sim_plan = self.sim_plan;
         let rule = &sim_plan.rules[ridx];
+        if rule.set.is_some() {
+            return Ok(None);
+        }
         if let Some(w) = &rule.when {
             if w.reads_objectives {
                 self.fill_objective_slots(ObjectiveWorld::Plain, instant)?;
@@ -20922,6 +20930,50 @@ mod tests {
             );
             assert_total(&r, 800.0, "every boundary");
             assert_eq!(r.actions["drip"].casts, 8);
+        }
+
+        // --------------------------------------------------------------
+        // A `set` rule above a chaining channel is skipped by the chain
+        // scan: it casts nothing, so it neither blocks nor begins the
+        // chain (its index is not an action's). With the set ranked
+        // first, both chain tests above give their totals unchanged:
+        // `chain_if` at every boundary 800 over 2 s (8 casts), plain
+        // `chain` 900 over 5 s (3 casts). The set still runs at
+        // decisions: `x` is 1 after the first.
+        // --------------------------------------------------------------
+        #[test]
+        fn the_chain_scan_skips_a_set_rule() {
+            let def = chain_simdef();
+            let set = r#"{ "set": { "var": "x", "value": "1" } }"#;
+            let vars = r#""variables": { "x": 0 }"#;
+            let r = cancel_ev(
+                &def,
+                &format!(
+                    r#"[ {set}, {{ "action": "drip", "chain": true,
+                         "chain_if": "segments_remain >= 2" }} ], {vars}"#
+                ),
+                2.0,
+            );
+            assert_total(&r, 800.0, "chain_if under a set");
+            assert_eq!(r.actions["drip"].casts, 8);
+            let r = cancel_ev(
+                &def,
+                &format!(r#"[ {set}, {{ "action": "drip", "chain": true }} ], {vars}"#),
+                5.0,
+            );
+            assert_total(&r, 900.0, "chain under a set");
+            assert_eq!(r.actions["drip"].casts, 3);
+            // A set gated on the variable it writes still chains: the
+            // scan never evaluates the set's `when`.
+            let r = cancel_ev(
+                &def,
+                &format!(
+                    r#"[ {{ "set": {{ "var": "x", "value": "1" }}, "when": "var.x == 0" }},
+                         {{ "action": "drip", "chain": true }} ], {vars}"#
+                ),
+                5.0,
+            );
+            assert_total(&r, 900.0, "chain under a gated set");
         }
 
         // --------------------------------------------------------------
