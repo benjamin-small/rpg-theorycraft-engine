@@ -2643,8 +2643,9 @@ pub struct BuffDef {
     pub bank: Option<BankDef>,
     /// Damage GATHERED while this buff is up and dealt as one lump when
     /// it ends — SimulationCraft's Execution Sentence (20% of the damage
-    /// dealt to the target in its 10 s, as one hit at the end). Default
-    /// `None`: an ordinary buff. See [`GatherDef`].
+    /// dealt to the target in its 10 s, as one hit at the end), or, with
+    /// [`GatherDef::each`], echoed hit by hit as it is dealt (Shadow
+    /// Blades). Default `None`: an ordinary buff. See [`GatherDef`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gather: Option<GatherDef>,
     /// Discrete periodic TICKS while this buff is up, if any — a WoW DoT
@@ -3031,7 +3032,9 @@ impl BankDef {
 /// free, delayed or swing cast), a `tick_objective`'s ticks, a bank's
 /// ticks, another gather's payout — is added to its sum, unless its
 /// source is in [`GatherDef::exclude`]; when it ends, `fraction × sum` is
-/// credited to this buff's damage (and the totals) as one payout.
+/// credited to this buff's damage (and the totals) as one payout. With
+/// [`GatherDef::each`] every credit is instead echoed at once
+/// (`fraction × credit`) and nothing is left for the end.
 ///
 /// ```json
 /// "sentence": { "duration": 10, "gather": { "fraction": 0.2,
@@ -3073,6 +3076,17 @@ pub struct GatherDef {
     /// (a buff names its ticks and its own payout).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    /// Pay every credit at once instead of one lump at the end. Default
+    /// `false`. With `true`, each credit the window gathers is echoed the
+    /// instant it is made: `fraction × credit`, credited raw to this buff
+    /// (and the totals) and traced as its own `BuffDamage`, so nothing is
+    /// left to pay when the buff ends and a window still up at the
+    /// horizon has already paid for everything it saw. An echo is not a
+    /// credit: no gather (lump or `each`) sums it, so echoes never feed
+    /// each other. SimulationCraft's residual actions (Shadow Blades'
+    /// and Goremaw's Bite's).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub each: bool,
     /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
     /// "Unknown keys").
     #[serde(flatten)]
@@ -3081,7 +3095,7 @@ pub struct GatherDef {
 
 impl GatherDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["fraction", "exclude"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["fraction", "exclude", "each"];
 }
 
 /// One swing timer ([`SimDef::swings`]): a melee auto-attack's repeating

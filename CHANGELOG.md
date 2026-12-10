@@ -44,6 +44,17 @@ until then, per semver's "anything goes" pre-1.0 clause).
   at the same instant is not overflow. A name `overflow.<x>` with no
   resource `<x>` stays a stat or condition. Configs that don't read it
   are unchanged.
+- `GatherDef::each` (`"gather": { "fraction": 0.2, "each": true }`,
+  default `false`): pay every credit at once instead of one lump when
+  the buff ends. Each credit the window gathers is echoed the instant
+  it is made, `fraction × credit`, credited raw to the buff (no `Plan`
+  evaluation, crit or proc roll) and traced as its own `BuffDamage`; a
+  window up at the horizon has already paid for what it saw. An echo is
+  not a credit: no gather sums it, so echoes never feed each other.
+  Both modes. Pinned by `tests/gather.rs` (six echoes of 20 at 0.5 … 3,
+  120 in all; a 100 s window 300 vs the lump's 0; beside a 0.5 lump the
+  lump pays 300, not 360; two echoes 120 + 60). SimulationCraft's
+  residual actions (Shadow Blades', Goremaw's Bite's).
 - `BankDef::tick_scale`: an expression read at each bank tick that
   scales what the tick credits (the bank still drains `bank / n`), with
   a proc `chance`'s symbols (objectives allowed); a negative or

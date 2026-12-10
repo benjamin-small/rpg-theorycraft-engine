@@ -257,3 +257,98 @@ fn gather_fails_closed() {
         assert!(e.contains(want), "{e}\n  wanted: {want}");
     }
 }
+
+/// `each: true` pays every credit at once instead of one lump at the
+/// end (SimulationCraft's residual actions: Shadow Blades' and Goremaw's
+/// Bite's echoes). The `def` schedule: `es` (0 → 3.5) credits the swings
+/// at 0.5, 1.5, 2.5 and the strikes at 1, 2, 3, each 100: six payouts of
+/// 20 at those instants, 120 in all, the lump's total. Contrast, a
+/// window still up at the horizon (100 s): the lump pays nothing, `each`
+/// pays all seven strikes and eight swings, 15 × 20 = 300.
+#[test]
+fn each_pays_every_credit_at_once() {
+    let r = run(&def(r#"{ "fraction": 0.2, "each": true }"#), ROT, 8.0);
+    assert_eq!(r.buffs["es"].damage, 120.0);
+    assert_eq!(r.total.total_damage, 1720.0);
+
+    let (plan, sp) = try_compile(&def(r#"{ "fraction": 0.2, "each": true }"#), ROT).unwrap();
+    let mut paid = Vec::new();
+    sim::run_with_events(
+        &plan,
+        &sp,
+        &build(),
+        &scenario(8.0),
+        sim::Mode::Expected,
+        0,
+        |e: SimEvent<'_>| {
+            if let SimEventKind::BuffDamage {
+                buff: "es", damage, ..
+            } = e.kind
+            {
+                paid.push((e.time, damage));
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        paid,
+        [
+            (0.5, 20.0),
+            (1.0, 20.0),
+            (1.5, 20.0),
+            (2.0, 20.0),
+            (2.5, 20.0),
+            (3.0, 20.0)
+        ]
+    );
+
+    let long = def(r#"{ "fraction": 0.2, "each": true }"#).replace("3.5", "100");
+    let r = run(&long, ROT, 8.0);
+    assert_eq!(r.buffs["es"].damage, 300.0);
+    let long = def(r#"{ "fraction": 0.2 }"#).replace("3.5", "100");
+    let r = run(&long, ROT, 8.0);
+    assert_eq!(r.buffs["es"].damage, 0.0);
+}
+
+/// An `each` payout is an echo, not a credit: no gather sums it, so two
+/// echoes never feed each other. `es` (each, 0.2) and `lump` (0.5) are
+/// both up 0 → 3.5 over the same 600 of credits: es pays 120 and lump
+/// 300, not 0.5 × (600 + 120) = 360. Two `each` gathers echo the 600
+/// once apiece (120 + 60), not without end.
+#[test]
+fn an_echo_is_never_gathered() {
+    let two = |a: &str, b: &str| {
+        format!(
+            r#"{{ "defaults": {{ "gcd": 1 }}, "actions": {{
+                "sentence": {{ "cast_time": "0", "cooldown": 100, "damage": {{}},
+                              "effects": [ {{ "apply_buff": "es" }}, {{ "apply_buff": "lump" }} ] }},
+                "strike": {{ "cast_time": "0", "damage": {{}} }},
+                "melee": {{ "cast_time": "0", "gcd": 0, "damage": {{}} }} }},
+              "swings": {{ "mh": {{ "action": "melee", "period": 1, "start": 0.5 }} }},
+              "buffs": {{ "es": {{ "duration": 3.5, "gather": {a} }},
+                         "lump": {{ "duration": 3.5, "gather": {b} }} }},
+              "damage_objective": "hit" }}"#
+        )
+    };
+    let r = run(
+        &two(
+            r#"{ "fraction": 0.2, "each": true }"#,
+            r#"{ "fraction": 0.5 }"#,
+        ),
+        ROT,
+        8.0,
+    );
+    assert_eq!(r.buffs["es"].damage, 120.0);
+    assert_eq!(r.buffs["lump"].damage, 300.0);
+    let r = run(
+        &two(
+            r#"{ "fraction": 0.2, "each": true }"#,
+            r#"{ "fraction": 0.1, "each": true }"#,
+        ),
+        ROT,
+        8.0,
+    );
+    assert_eq!(r.buffs["es"].damage, 120.0);
+    assert!((r.buffs["lump"].damage - 60.0).abs() < 1e-9);
+    assert!((r.total.total_damage - 1780.0).abs() < 1e-9);
+}
