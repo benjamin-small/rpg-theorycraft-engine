@@ -106,13 +106,21 @@ until then, per semver's "anything goes" pre-1.0 clause).
   cooldown or GCD; hit procs only with `free_cast_procs`), traced as
   triggered by the buff. Fails closed at compile, naming the buff: an
   unknown or segmented action, an `ev_uptime: expected` buff, and a cycle
-  of expire actions removing buffs back to this one. SimulationCraft's
+  of expire actions ending buffs back to this one, through the action's
+  own effects or, with `free_cast_procs`, its hit procs' effects and
+  their immediate free casts (a proc reapplying and removing the buff
+  recursed without bound in Monte Carlo). A bank buff's last tick is an
+  end too: it pays, expires, casts its `tick_action` if any, then the
+  expire action. SimulationCraft's
   Breath of Sindragosa (two runes at its end, however far Killing Machine
   extended it) and Enduring Strength (strength when Pillar of Frost
   ends). Pinned by `tests/expire_action.rs` (up 1 → 6: cast at 6, gains
   10 not 110, deals 100 not 200; extended by 2: at 8; removed at 2: at 2;
   refreshed at 2: at 7; two stacks, one popped: at 7, both: at 4;
-  independent instances to 6 and 7: at 7 only; a 5 s fight: none).
+  independent instances to 6 and 7: at 7 only; a 5 s fight: none; the
+  proc cycles refused, their filtered and proc-less contrasts run) and
+  `tests/bank.rs` (the 8.25 last tick: paid 5/3, expired, cast; with a
+  `tick_action`, the tick's cast before the end's).
   `BuffDef`, `CompiledBuff` gain a public field. Configs without it are
   byte-identical.
 - `BankDef::tick_scale`: an expression read at each bank tick that

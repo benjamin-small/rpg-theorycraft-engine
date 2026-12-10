@@ -46,8 +46,13 @@ fn run(buff_extra: &str, rules: &str, secs: f64, mode: sim::Mode) -> Result<Runs
                                    {buff_extra} }} }},
           "damage_objective": "hit" }}"#
     );
+    run_def(&def, rules, secs, mode)
+}
+
+/// [`run`] on a whole SimDef (JSON), the same events collected.
+fn run_def(def: &str, rules: &str, secs: f64, mode: sim::Mode) -> Result<Runs, String> {
     let plan = plan::compile(&game()).unwrap();
-    let simdef: SimDef = serde_json::from_str(&def).map_err(|e| e.to_string())?;
+    let simdef: SimDef = serde_json::from_str(def).map_err(|e| e.to_string())?;
     let rotation: Rotation =
         serde_json::from_str(&format!(r#"{{ "rules": [ {rules} ] }}"#)).unwrap();
     let sp = sim::compile(&plan, &simdef, &rotation).map_err(|e| e.to_string())?;
@@ -219,4 +224,69 @@ fn bad_expire_actions_fail_closed() {
         e.contains("buff `breath` expire_action") && e.contains("cycle"),
         "{e}"
     );
+}
+
+/// `breath` (1 → 6) ends and free-casts `boom`, whose hit procs roll
+/// (`free_cast_procs`); `procs` are added as given. `boom` deals 100.
+fn proc_def(boom_extra: &str, procs: &str) -> String {
+    format!(
+        r#"{{ "actions": {{
+            "cast": {{ "cast_time": "1", "apply_buff": ["breath"] }},
+            "boom": {{ "cast_time": "0", "damage": {{ "stats": {{}} }} {boom_extra} }},
+            "zap": {{ "cast_time": "0", "free_cast_procs": true,
+                     "damage": {{ "stats": {{}} }} }},
+            "wait": {{ "cast_time": "1" }} }},
+          "buffs": {{ "breath": {{ "duration": 5.0, "expire_action": "boom" }} }},
+          "procs": {{ {procs} }},
+          "damage_objective": "hit" }}"#
+    )
+}
+
+const FCP: &str = r#", "free_cast_procs": true"#;
+/// A guaranteed zero-ICD hit proc on `boom` that reapplies `breath` and
+/// removes it at once: the removal ends `breath` again, which casts
+/// `boom` again, without end.
+const REAPPLY_REMOVE: &str = r#""again": { "trigger": "on_hit", "chance": "1", "actions": ["boom"],
+    "effects": [ { "apply_buff": "breath" }, { "remove_buff": "breath" } ] }"#;
+
+/// A buff's end re-ending itself through hit procs fails closed at
+/// compile (it recursed without bound in Monte Carlo): the end's action
+/// rolls a hit proc that reapplies and removes the buff, directly or
+/// through a further free cast (`boom` -> proc -> `zap` -> proc ->
+/// remove). Contrasts that cannot cycle compile and run in Monte Carlo,
+/// one `boom` at 6: `boom` without `free_cast_procs` (it rolls nothing),
+/// and the proc filtered to another action.
+#[test]
+fn an_end_re_ending_through_hit_procs_fails_closed() {
+    let e = run_def(&proc_def(FCP, REAPPLY_REMOVE), ONCE, 10.0, MC).unwrap_err();
+    assert!(
+        e.contains("buff `breath` expire_action") && e.contains("cycle"),
+        "{e}"
+    );
+    let chain = r#""to_zap": { "trigger": "on_crit", "chance": "1", "actions": ["boom"],
+            "effects": [ { "cast_action": "zap" } ] },
+        "from_zap": { "trigger": "on_non_crit", "chance": "1", "actions": ["zap"],
+            "effects": [ { "apply_buff": "breath" }, { "remove_stack": "breath" } ] }"#;
+    let e = run_def(&proc_def(FCP, chain), ONCE, 10.0, MC).unwrap_err();
+    assert!(e.contains("cycle") && e.contains("zap"), "{e}");
+    // A `delayed_cast` landing at once is the same cast; a later one
+    // would end `breath` at a later instant, which is no cycle: it
+    // compiles and runs.
+    let delayed = |after: &str| {
+        chain.replace(
+            r#"{ "cast_action": "zap" }"#,
+            &format!(r#"{{ "delayed_cast": {{ "action": "zap", "after": {after} }} }}"#),
+        )
+    };
+    let e = run_def(&proc_def(FCP, &delayed("0")), ONCE, 10.0, MC).unwrap_err();
+    assert!(e.contains("cycle") && e.contains("zap"), "{e}");
+    run_def(&proc_def(FCP, &delayed("1.0")), ONCE, 10.0, MC).unwrap();
+
+    let r = run_def(&proc_def("", REAPPLY_REMOVE), ONCE, 10.0, MC).unwrap();
+    assert_eq!(r.booms, [(6.0, "breath".to_string())]);
+    assert_eq!(r.damage, 100.0);
+    let filtered = REAPPLY_REMOVE.replace(r#""actions": ["boom"]"#, r#""actions": ["zap"]"#);
+    let r = run_def(&proc_def(FCP, &filtered), ONCE, 10.0, MC).unwrap();
+    assert_eq!(r.booms, [(6.0, "breath".to_string())]);
+    assert_eq!(r.damage, 100.0);
 }

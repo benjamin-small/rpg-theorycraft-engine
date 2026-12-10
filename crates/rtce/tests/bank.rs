@@ -802,3 +802,94 @@ fn the_rotation_decides_after_a_tick_action() {
     let r = sim::run(&plan, &sp, &build(0.5, 0.0), &scenario(20.0), mc(1, 1)).unwrap();
     assert!(r.actions.get("zap").is_none_or(|a| a.casts == 0));
 }
+
+/// A bank buff's `expire_action` runs when its last tick closes the
+/// window, after the payout and the expiry. `bolt` twice (2.25, 4.5),
+/// 5 deposited each: the window ends on the 8.25 tick (as in
+/// `rolling_bank_schedule_is_hand_worked`), every tick 5/3, so all 10 is
+/// paid. At 8.25, in order: the last 5/3, `ignite` expired, then `boom`
+/// cast by `ignite`, dealing 10 (its `share` 0 deposits nothing). A
+/// 10 s fight. Contrast without the key: no `boom`, the same payout.
+/// With a `tick_action` (`spark`) as well, the tick's cast comes first,
+/// then the end's.
+#[test]
+fn the_last_tick_casts_the_expire_action_after_paying_and_expiring() {
+    let def = |bank: &str, extra: &str| {
+        format!(
+            r#"{{ "actions": {{
+                "bolt": {{ "cast_time": "2.25", "damage": {{ "stats": {{}} }} }},
+                "spark": {{ "cast_time": "0" }},
+                "boom": {{ "cast_time": "0", "damage": {{ "stats": {{ "share": 0 }} }} }} }},
+              "buffs": {{ "ignite": {{ "duration": 3, "bank": {bank} {extra} }} }},
+              "damage_objective": "hit" }}"#
+        )
+    };
+    let go_with = |bank: &str, extra: &str| {
+        let (plan, sp) = try_compile(&def(bank, extra), TWICE).unwrap();
+        let b = build(0.5, 0.0);
+        let s = scenario(10.0);
+        let mut seq: Vec<(f64, String)> = Vec::new();
+        let r = sim::run_with_events(&plan, &sp, &b, &s, mc(1, 1), 0, |e| match e.kind {
+            SimEventKind::BuffDamage { damage, .. } => {
+                seq.push((e.time, format!("paid {damage:.4}")))
+            }
+            SimEventKind::BuffChanged {
+                buff: "ignite",
+                change,
+                ..
+            } => {
+                seq.push((e.time, format!("ignite {change:?}")));
+            }
+            SimEventKind::CastStarted {
+                action: a @ ("boom" | "spark"),
+                triggered_by,
+                ..
+            } => seq.push((e.time, format!("{a} by {}", triggered_by.unwrap_or("")))),
+            _ => {}
+        })
+        .unwrap();
+        (r, seq)
+    };
+    let go = |extra: &str| go_with(BANK, extra);
+    let (r, seq) = go(r#", "expire_action": "boom""#);
+    let tail: Vec<_> = seq
+        .iter()
+        .filter(|(t, _)| *t == 8.25)
+        .map(|(_, s)| s.as_str())
+        .collect();
+    assert_eq!(
+        tail,
+        ["paid 1.6667", "ignite Expired", "boom by ignite"],
+        "{seq:?}"
+    );
+    assert!(
+        close(r.buffs["ignite"].damage, 10.0),
+        "{}",
+        r.buffs["ignite"].damage
+    );
+    assert!(close(r.actions["boom"].damage, 10.0));
+    assert_eq!(r.actions["boom"].casts, 1);
+    let (r, seq) = go("");
+    assert!(!seq.iter().any(|(_, s)| s.starts_with("boom")), "{seq:?}");
+    assert!(close(r.buffs["ignite"].damage, 10.0));
+    assert_eq!(r.actions["boom"].casts, 0);
+    // With a `tick_action` too, the last tick's own action comes first,
+    // then the end's: both after the payout and the expiry.
+    let ticking = r#"{ "objective": "dep", "period": 1, "tick_action": "spark" }"#;
+    let (_, seq) = go_with(ticking, r#", "expire_action": "boom""#);
+    let tail: Vec<_> = seq
+        .iter()
+        .filter(|(t, _)| *t == 8.25)
+        .map(|(_, s)| s.as_str())
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "paid 1.6667",
+            "ignite Expired",
+            "spark by ignite",
+            "boom by ignite"
+        ],
+        "{seq:?}"
+    );
+}

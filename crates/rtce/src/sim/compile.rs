@@ -3223,52 +3223,101 @@ fn check_instance_removal(
     Ok(())
 }
 
-/// The buffs an action's own effects end: its `remove_buff`,
+/// The buffs an effect list ends directly: its `remove_buff`,
 /// `remove_stack` and `remove_instance` targets.
-fn removed_by(action: &crate::simdef::ActionDef) -> Vec<&str> {
+fn removals(effects: &[crate::simdef::EffectDef]) -> impl Iterator<Item = &str> {
     use crate::simdef::EffectDef;
-    action
-        .effects
-        .iter()
-        .filter_map(|e| match e {
-            EffectDef::RemoveBuff(b) | EffectDef::RemoveStack(b) => Some(b.as_str()),
-            EffectDef::RemoveInstance(r) => Some(r.buff.as_str()),
-            _ => None,
-        })
-        .collect()
+    effects.iter().filter_map(|e| match e {
+        EffectDef::RemoveBuff(b) | EffectDef::RemoveStack(b) => Some(b.as_str()),
+        EffectDef::RemoveInstance(r) => Some(r.buff.as_str()),
+        _ => None,
+    })
+}
+
+/// The buffs a free cast of `action` can end at its own instant, each
+/// with the path that ends it: the action's own effects, and, when it
+/// rolls hit procs ([`crate::simdef::ActionDef::free_cast_procs`]), the
+/// effects of every hit proc that considers it, through every action
+/// such a proc free-casts at once (`cast_action`, or a `delayed_cast`
+/// landing `after: 0`), transitively. Unknown names are left to their
+/// own checks.
+fn ended_by(simdef: &SimDef, action: &str) -> Vec<(String, String)> {
+    use crate::simdef::{EffectDef, Trigger};
+    let mut out = Vec::new();
+    let mut seen = vec![action.to_string()];
+    let mut queue = vec![(action.to_string(), format!("`{action}`"))];
+    while let Some((name, path)) = queue.pop() {
+        let Some(a) = simdef.actions.get(&name) else {
+            continue;
+        };
+        out.extend(removals(&a.effects).map(|b| (b.to_string(), path.clone())));
+        if !a.free_cast_procs {
+            continue;
+        }
+        for (pn, p) in &simdef.procs {
+            let hit = matches!(
+                p.trigger,
+                Trigger::OnHit | Trigger::OnCrit | Trigger::OnNonCrit
+            );
+            if !hit || !p.actions.as_ref().is_none_or(|l| l.contains(&name)) {
+                continue;
+            }
+            let via = format!("{path} -> proc `{pn}`");
+            out.extend(removals(&p.effects).map(|b| (b.to_string(), via.clone())));
+            let casts = p.effects.iter().filter_map(|e| match e {
+                EffectDef::CastAction(c) => Some(c.as_str()),
+                EffectDef::DelayedCast(d) if d.after <= 0.0 => Some(d.action.as_str()),
+                _ => None,
+            });
+            for c in casts.chain(p.cast_action.as_deref()) {
+                if !seen.iter().any(|x| x == c) {
+                    seen.push(c.to_string());
+                    queue.push((c.to_string(), format!("{via} -> `{c}`")));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A cycle of [`crate::simdef::BuffDef::expire_action`]s back to `start`
-/// (`start`'s end casts an action removing a buff whose end casts an
-/// action removing ... `start`), as `a -> b -> a`, or `None`. Unknown
+/// (`start`'s end casts an action that ends a buff whose end casts an
+/// action that ends ... `start`), as `a -> `act` -> b -> ... -> a`, or
+/// `None`. An action ends a buff through its own effects or, rolling hit
+/// procs, through theirs and their free casts' ([`ended_by`]). Unknown
 /// names are left to their own checks.
 fn expire_cycle(simdef: &SimDef, start: &str) -> Option<String> {
-    fn walk<'s>(
-        simdef: &'s SimDef,
+    fn walk(
+        simdef: &SimDef,
         start: &str,
-        at: &'s str,
-        path: &mut Vec<&'s str>,
+        at: &str,
+        path: &mut Vec<String>,
+        seen: &mut Vec<String>,
     ) -> Option<String> {
         let action = simdef.buffs.get(at)?.expire_action.as_deref()?;
-        for next in removed_by(simdef.actions.get(action)?) {
+        for (next, via) in ended_by(simdef, action) {
+            path.push(format!("{via} -> {next}"));
             if next == start {
-                let mut text = path.join(" -> ");
-                text.push_str(&format!(" -> {next}"));
-                return Some(text);
+                return Some(format!("{start} -> {}", path.join(" -> ")));
             }
-            if path.contains(&next) {
-                continue;
-            }
-            path.push(next);
-            if let Some(c) = walk(simdef, start, next, path) {
-                return Some(c);
+            if !seen.contains(&next) {
+                seen.push(next.clone());
+                if let Some(c) = walk(simdef, start, &next, path, seen) {
+                    return Some(c);
+                }
             }
             path.pop();
         }
         None
     }
-    let mut path = vec![simdef.buffs.get_key_value(start)?.0.as_str()];
-    walk(simdef, start, path[0], &mut path)
+    simdef.buffs.get(start)?;
+    walk(
+        simdef,
+        start,
+        start,
+        &mut Vec::new(),
+        &mut vec![start.to_string()],
+    )
 }
 
 #[cfg(test)]

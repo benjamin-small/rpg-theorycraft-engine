@@ -2693,9 +2693,16 @@ pub struct BuffDef {
     ///   [`EffectDef::ExtendBuff`], or the fight's horizon.
     /// - Fails closed at `sim::compile`, naming the buff: an unknown or
     ///   segmented action, an `ev_uptime: expected` buff (it has no
-    ///   window to end), and a CYCLE of expire actions removing buffs
-    ///   (this buff's action removes a buff whose action removes ...
-    ///   this buff), which could end and re-end at one instant.
+    ///   window to end), and a CYCLE of expire actions ending buffs
+    ///   (this buff's action ends a buff whose action ends ... this
+    ///   buff), which could end and re-end at one instant. An action ends
+    ///   a buff through its own effects or, with
+    ///   [`ActionDef::free_cast_procs`], through the effects of the hit
+    ///   procs that consider it and of the actions those procs free-cast
+    ///   at once (`cast_action`, a `delayed_cast` with `after: 0`).
+    /// - A bank buff ([`BuffDef::bank`]) ends on its window's last tick:
+    ///   the tick pays, the buff expires, the bank's `tick_action` (if
+    ///   any) is cast, then this action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_action: Option<String>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
