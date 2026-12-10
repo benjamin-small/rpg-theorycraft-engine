@@ -513,6 +513,8 @@ pub struct CompiledGather {
     /// Per [`SimPlan::buffs`] index: `true` when that buff's ticks and
     /// payout are not gathered.
     pub exclude_buffs: Vec<bool>,
+    /// [`crate::simdef::GatherDef::each`]: every credit is echoed at once.
+    pub each: bool,
 }
 
 /// One compiled [`crate::simdef::PeriodicDef`]: the tick action RESOLVED
@@ -2539,6 +2541,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     .map(|a| g.exclude.contains(a))
                     .collect(),
                 exclude_buffs: simdef.buffs.keys().map(|x| g.exclude.contains(x)).collect(),
+                each: g.each,
             }),
             periodic,
         });

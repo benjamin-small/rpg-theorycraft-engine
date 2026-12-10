@@ -3767,9 +3767,32 @@ impl<'a> Sim<'a, '_> {
                 Source::Action(ai) => g.exclude_actions[ai],
                 Source::Buff(bi) => g.exclude_buffs[bi],
             };
-            if !excluded {
+            if excluded {
+                continue;
+            }
+            if g.each {
+                let paid = g.fraction * dmg;
+                self.gather_echo(gi, paid);
+            } else {
                 self.buffs[gi].gathered += dmg;
             }
+        }
+    }
+
+    /// An `each` gather's echo of one credit
+    /// ([`crate::simdef::GatherDef::each`]): credited to the buff and the
+    /// totals and traced, but never itself gathered.
+    fn gather_echo(&mut self, bi: usize, paid: f64) {
+        self.buffs[bi].damage += paid;
+        self.total_damage += paid;
+        self.phase_damage[self.current_phase] += paid;
+        if self.trace.is_some() && paid != 0.0 {
+            let since = self.buffs[bi].activated_at;
+            self.emit(SimEventKind::BuffDamage {
+                buff: &self.sim_plan.buffs[bi].name,
+                since,
+                damage: paid,
+            });
         }
     }
 
