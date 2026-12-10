@@ -55,6 +55,19 @@ until then, per semver's "anything goes" pre-1.0 clause).
   120 in all; a 100 s window 300 vs the lump's 0; beside a 0.5 lump the
   lump pays 300, not 360; two echoes 120 + 60). SimulationCraft's
   residual actions (Shadow Blades', Goremaw's Bite's).
+- `BankDef::tick_action` (`"tick_action": "mm_tick"`, default absent):
+  an action free-cast at each of the bank's ticks, after the tick is
+  settled (payout credited; next tick scheduled, or on the last tick
+  the buff ended), as a periodic tick's action is: its gain, damage and
+  own effects, its hit procs under `free_cast_procs`, `triggered_by`
+  the buff, and a rotation decision after it. Unknown or segmented
+  actions are compile errors naming the buff. Absent, ticks are
+  unchanged. Pinned by `tests/bank.rs` (three ticks at 2, 3, 4 cast
+  three sparks, 45 in all against 15 without the key; three proc
+  stacks with `free_cast_procs`, none without; the last tick's cast
+  follows the bank's expiry; a rule waiting on the spark's gain casts
+  at 2). SimulationCraft's Master Marksman ticks trigger Blood
+  Fletching's extra hit.
 - `BankDef::tick_scale`: an expression read at each bank tick that
   scales what the tick credits (the bank still drains `bank / n`), with
   a proc `chance`'s symbols (objectives allowed); a negative or

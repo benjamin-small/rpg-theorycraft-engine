@@ -554,6 +554,9 @@ pub struct CompiledBank {
     /// Index into [`SimPlan::tick_scales`] of the compiled
     /// [`crate::simdef::BankDef::tick_scale`], if set.
     pub tick_scale: Option<usize>,
+    /// Index into [`SimPlan::actions`] of the compiled
+    /// [`crate::simdef::BankDef::tick_action`], if set.
+    pub tick_action: Option<usize>,
 }
 
 /// One compiled [`crate::simdef::TickObjective`]: the objective RESOLVED
@@ -2514,6 +2517,24 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 Some(tick_scales.len() - 1)
             }
         };
+        let tick_action = match b.bank.as_ref().and_then(|k| k.tick_action.as_ref()) {
+            None => None,
+            Some(a) => {
+                let fail = |what: String| PlanError {
+                    what: format!("buff `{name}` bank tick_action: {what}"),
+                };
+                let Some(i) = simdef.actions.keys().position(|x| x == a) else {
+                    return Err(fail(format!("unknown action `{a}`")));
+                };
+                if !simdef.actions[a].segments.is_empty() {
+                    return Err(fail(format!(
+                        "action `{a}` is segmented, and a tick free-casts it (free casts of \
+                         segmented actions are out of scope)"
+                    )));
+                }
+                Some(i)
+            }
+        };
         buffs.push(CompiledBuff {
             name: name.clone(),
             duration,
@@ -2532,6 +2553,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 period: k.period,
                 impact_scale,
                 tick_scale,
+                tick_action,
             }),
             gather: b.gather.as_ref().map(|g| CompiledGather {
                 fraction: g.fraction,

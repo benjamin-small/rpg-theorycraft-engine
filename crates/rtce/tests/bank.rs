@@ -635,3 +635,170 @@ fn tick_scale_reads_objectives_at_the_tick() {
     assert_ticks(&ticks, &[(2.0, t), (3.0, t), (4.0, t)]);
     assert!(close(r.buffs["ignite"].damage, 5.0));
 }
+
+/// `lob` (1s cast, 100s cooldown) deposits 5 into `ignite` (duration 3,
+/// period 1: ticks at 2, 3, 4 of 5/3), whose bank has the extra keys
+/// `tick`. `spark` is a free action dealing `hit` (10) and depositing
+/// nothing (its `share` overlay is 0); `free` is its extra keys. A proc
+/// on spark's hits adds an independent stack of `seen` (lasting 100s),
+/// and spark's own effects add one of `cast`.
+fn sparked(tick: &str, free: &str) -> String {
+    format!(
+        r#"{{ "actions": {{
+                "lob": {{ "cast_time": "1", "cooldown": 100, "damage": {{ "stats": {{}} }} }},
+                "spark": {{ "cast_time": "0", "gcd": 0, {free}
+                            "damage": {{ "stats": {{ "share": 0 }} }},
+                            "effects": [ {{ "apply_buff": "cast" }} ] }} }},
+             "buffs": {{ "ignite": {{ "duration": 3,
+                                     "bank": {{ "objective": "dep", "period": 1 {tick} }} }},
+                         "seen": {{ "duration": 100, "max_stacks": 0,
+                                    "on_reapply": "add_independent" }},
+                         "cast": {{ "duration": 100, "max_stacks": 0,
+                                    "on_reapply": "add_independent" }} }},
+             "procs": {{ "on_spark": {{ "trigger": "on_hit", "chance": "1",
+                                        "actions": ["spark"],
+                                        "effects": [ {{ "apply_buff": "seen" }} ] }} }},
+             "damage_objective": "hit" }}"#
+    )
+}
+
+const TICK_ACTION: &str = r#", "tick_action": "spark""#;
+const FREE_PROCS: &str = r#""free_cast_procs": true,"#;
+
+/// Each tick free-casts `tick_action` after its payout: lob lands at 1
+/// (10), the bank ticks 5/3 at 2, 3 and 4, and each tick casts spark
+/// (10 each, its own effects adding `cast`): 3 sparks, 10 + 5 + 30 = 45
+/// in all. Contrast, no `tick_action`: no spark, 15 in all.
+#[test]
+fn tick_action_free_casts_at_each_tick() {
+    let (r, ticks) = bank_ticks(&sparked(TICK_ACTION, ""), LOB);
+    assert_ticks(
+        &ticks,
+        &[(2.0, 5.0 / 3.0), (3.0, 5.0 / 3.0), (4.0, 5.0 / 3.0)],
+    );
+    assert_eq!(r.actions["spark"].casts, 3);
+    assert!(close(r.actions["spark"].damage, 30.0));
+    assert_eq!(r.buffs["cast"].applications, 3);
+    assert!(close(r.total.total_damage, 45.0));
+
+    let (r, _) = bank_ticks(&sparked("", ""), LOB);
+    assert!(r.actions.get("spark").is_none_or(|a| a.casts == 0));
+    assert!(close(r.total.total_damage, 15.0));
+}
+
+/// The tick action's hit procs roll under `free_cast_procs`, as a
+/// periodic tick's do: three `seen` stacks with it, none without.
+#[test]
+fn tick_action_rolls_hit_procs_with_free_cast_procs() {
+    let (r, _) = bank_ticks(&sparked(TICK_ACTION, FREE_PROCS), LOB);
+    assert_eq!(r.buffs["seen"].applications, 3);
+    let (r, _) = bank_ticks(&sparked(TICK_ACTION, ""), LOB);
+    assert_eq!(r.buffs.get("seen").map_or(0, |b| b.applications), 0);
+}
+
+/// The tick action runs after the tick is settled: its `CastStarted`
+/// follows the tick's `BuffDamage` at the same instant, and on the
+/// window's last tick (4) the bank has already ended (`Expired` before
+/// the cast).
+#[test]
+fn tick_action_runs_after_the_tick_settles() {
+    let (plan, sp) = try_compile(&sparked(TICK_ACTION, ""), LOB).unwrap();
+    let mut seq: Vec<(f64, String)> = Vec::new();
+    sim::run_with_events(
+        &plan,
+        &sp,
+        &build(0.5, 0.0),
+        &scenario(20.0),
+        mc(1, 1),
+        0,
+        |e| match e.kind {
+            SimEventKind::BuffDamage { .. } => seq.push((e.time, "tick".into())),
+            SimEventKind::CastStarted {
+                action: "spark",
+                triggered_by,
+                ..
+            } => {
+                assert_eq!(triggered_by, Some("ignite"));
+                seq.push((e.time, "spark".into()));
+            }
+            SimEventKind::BuffChanged {
+                buff: "ignite",
+                change: sim::BuffChange::Expired,
+                ..
+            } => seq.push((e.time, "expired".into())),
+            _ => {}
+        },
+    )
+    .unwrap();
+    let want: Vec<(f64, String)> = [
+        (2.0, "tick"),
+        (2.0, "spark"),
+        (3.0, "tick"),
+        (3.0, "spark"),
+        (4.0, "tick"),
+        (4.0, "expired"),
+        (4.0, "spark"),
+    ]
+    .into_iter()
+    .map(|(t, s)| (t, s.to_string()))
+    .collect();
+    assert_eq!(seq, want);
+}
+
+/// `tick_action` fails closed at compile, naming the buff: an unknown
+/// action, and a segmented one (a free cast can't run segments).
+#[test]
+fn tick_action_fails_closed() {
+    let e = try_compile(&sparked(r#", "tick_action": "sprak""#, ""), LOB).unwrap_err();
+    assert!(e.contains("ignite") && e.contains("sprak"), "got: {e}");
+    let seg = sparked(TICK_ACTION, "")
+        .replace(r#""cast_time": "0", "gcd": 0, "#, r#""gcd": 0, "#)
+        .replace(
+            r#""damage": { "stats": { "share": 0 } },"#,
+            r#""segments": [ { "duration": 1, "damage": { "stats": { "share": 0 } } } ],"#,
+        );
+    let e = try_compile(&seg, LOB).unwrap_err();
+    assert!(e.contains("ignite") && e.contains("segmented"), "got: {e}");
+}
+
+/// The rotation decides after a tick action, as after a periodic tick:
+/// spark gains 1 `charge`, and `zap` (100s cooldown) waits for it, so it
+/// is cast at the first tick, 2. Contrast, no `tick_action`: no charge,
+/// no zap.
+#[test]
+fn the_rotation_decides_after_a_tick_action() {
+    let def = sparked(TICK_ACTION, r#""gain": { "charge": 1 },"#).replace(
+        r#""damage_objective""#,
+        r#""resources": { "charge": { "max": "10", "initial": "0", "regen_per_sec": "0" } },
+           "damage_objective""#,
+    );
+    let def = def.replace(
+        r#""lob": {"#,
+        r#""zap": { "cast_time": "0", "cooldown": 100 },
+           "lob": {"#,
+    );
+    let rot = r#"{ "rules": [ { "action": "zap", "when": "charge >= 1" },
+                              { "action": "lob" } ] }"#;
+    let (plan, sp) = try_compile(&def, rot).unwrap();
+    let mut zaps = Vec::new();
+    sim::run_with_events(
+        &plan,
+        &sp,
+        &build(0.5, 0.0),
+        &scenario(20.0),
+        mc(1, 1),
+        0,
+        |e| {
+            if let SimEventKind::CastStarted { action: "zap", .. } = e.kind {
+                zaps.push(e.time);
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(zaps, vec![2.0]);
+
+    let no_tick = def.replace(TICK_ACTION, "");
+    let (plan, sp) = try_compile(&no_tick, rot).unwrap();
+    let r = sim::run(&plan, &sp, &build(0.5, 0.0), &scenario(20.0), mc(1, 1)).unwrap();
+    assert!(r.actions.get("zap").is_none_or(|a| a.casts == 0));
+}

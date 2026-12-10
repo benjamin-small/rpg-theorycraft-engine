@@ -3146,12 +3146,28 @@ impl<'a> Sim<'a, '_> {
     }
 
     /// Bank buff `bi`'s scheduled tick: pay `bank / n` (`n` = ticks left,
-    /// this one included), and on the window's last tick end the buff.
-    /// Stale (a no-op) if the window it belonged to has ended.
-    fn bank_tick(&mut self, bi: usize, generation: u64) -> Result<(), PlanError> {
+    /// this one included), on the window's last tick end the buff, then
+    /// free-cast the bank's `tick_action`, if any. Stale (a no-op) if the
+    /// window it belonged to has ended. Returns whether a tick action ran
+    /// (the rotation then decides, as after a periodic tick).
+    fn bank_tick(&mut self, bi: usize, generation: u64) -> Result<bool, PlanError> {
         if self.buffs[bi].instances.is_empty() || self.buffs[bi].generation != generation {
-            return Ok(());
+            return Ok(false);
         }
+        self.bank_tick_settle(bi, generation)?;
+        let Some(action) = self.sim_plan.buffs[bi]
+            .bank
+            .expect("only a bank buff schedules a BankTick")
+            .tick_action
+        else {
+            return Ok(false);
+        };
+        self.free_cast(action, FreeBy::Periodic(bi))?;
+        Ok(true)
+    }
+
+    /// [`Sim::bank_tick`]'s payout and window bookkeeping.
+    fn bank_tick_settle(&mut self, bi: usize, generation: u64) -> Result<(), PlanError> {
         let now = self.time;
         let bank = self.sim_plan.buffs[bi]
             .bank
@@ -7232,7 +7248,9 @@ impl<'a> Sim<'a, '_> {
                     cast_id,
                     deposits,
                 } => self.impact(action, crit, hits, measured_at, cast_id, deposits)?,
-                Event::BankTick { buff, generation } => self.bank_tick(buff, generation)?,
+                Event::BankTick { buff, generation } => {
+                    decide = self.bank_tick(buff, generation)?;
+                }
             }
             self.rescale_swings()?;
             let decide = decide || deferred;

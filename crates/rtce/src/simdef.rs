@@ -3015,6 +3015,37 @@ pub struct BankDef {
     ///   evaluated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick_scale: Option<String>,
+    /// An action free-cast at each of this bank's ticks: SimulationCraft's
+    /// residual bleeds (Master Marksman), whose every tick is a damage
+    /// event that triggers on-damage effects (Blood Fletching's extra
+    /// hit). Written `"tick_action": "mm_tick"`.
+    ///
+    /// # Default
+    ///
+    /// Absent: a tick only pays its share, as before this field existed
+    /// (byte-identical).
+    ///
+    /// # Evaluation instant
+    ///
+    /// After the tick is settled: its payout credited and traced, and
+    /// either the next tick scheduled or, on the window's last tick, the
+    /// buff ended. The action is then free-cast as a periodic tick's is
+    /// ([`PeriodicDef`]): its `gain`, damage and own effects against the
+    /// live world, and its hit procs only with
+    /// [`ActionDef::free_cast_procs`]. Its trace `triggered_by` names
+    /// this buff, and the rotation decides after it.
+    ///
+    /// # Interactions
+    ///
+    /// - A damaging tick action deposits like any free cast (into this
+    ///   bank too); on the last tick that opens a fresh window, since the
+    ///   old one has closed. A bank whose own ticks should not feed it
+    ///   gives the action a zero deposit.
+    /// - A tick past the horizon never happens, so neither does its cast.
+    /// - The action must exist and be unsegmented (a compile error naming
+    ///   the buff otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_action: Option<String>,
     /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
     /// "Unknown keys").
     #[serde(flatten)]
@@ -3023,8 +3054,13 @@ pub struct BankDef {
 
 impl BankDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
-        &["objective", "period", "impact_scale", "tick_scale"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &[
+        "objective",
+        "period",
+        "impact_scale",
+        "tick_scale",
+        "tick_action",
+    ];
 }
 
 /// A buff that gathers damage ([`BuffDef::gather`]): while it is up,
