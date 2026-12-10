@@ -4160,7 +4160,8 @@ pub struct Rule {
     /// segments — SimulationCraft's `chain=1` on a channel, whose
     /// remaining ticks roll into the recast.
     ///
-    /// - **Default:** `false`: a cast runs to its last landing.
+    /// - **Default:** `false`: a cast runs to its last landing, unless
+    ///   [`Rule::chain_if`] alone makes it chain.
     /// - **Instant:** the boundary, after that landing's whole
     ///   transaction, as for [`Rule::interrupt`]: on the plain effective
     ///   build and phase, never at the horizon instant, drawing no RNG
@@ -4190,19 +4191,35 @@ pub struct Rule {
     ///   run (it did not complete).
     /// - **Interactions:** the action needs at least 2 segments, and
     ///   `chain` together with `interrupt` or `interrupt_if` is not
-    ///   supported (each a positioned compile error).
+    ///   supported (each a positioned compile error). With
+    ///   [`Rule::chain_if`] the last boundary still chains
+    ///   unconditionally and `chain_if` adds earlier chain points.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chain: bool,
-    /// An extra chain point — SimulationCraft's `early_chain_if`: the
-    /// cast also chains at any EARLIER non-last boundary where this is
-    /// truthy, carrying every unlanded segment.
+    /// A conditional chain point — SimulationCraft's `early_chain_if`:
+    /// the cast chains at a non-last boundary where this is truthy,
+    /// carrying every unlanded segment.
     ///
-    /// - **Default:** absent: only the last boundary chains.
-    /// - **Instant:** each non-last boundary before the last, as for
-    ///   [`Rule::chain`]; reads `segments_done` / `segments_remain` as of
-    ///   that boundary. The last boundary chains without reading it.
-    /// - **Interactions:** needs `chain: true` (a compile error
-    ///   otherwise). The chosen rule still passes its own gates.
+    /// - **Default:** absent: with `chain: true` only the last boundary
+    ///   chains; without it the rule does not chain.
+    /// - **Instant:** a non-last boundary, as for [`Rule::chain`]; reads
+    ///   `segments_done` / `segments_remain` as of that boundary.
+    /// - **With `chain: true`:** read at each non-last boundary BEFORE
+    ///   the last (the one-segment-left boundary chains without reading
+    ///   it) — an extra, earlier chain point.
+    /// - **Without `chain`:** read at EVERY non-last boundary, the
+    ///   one-segment-left boundary included, and the cast chains there
+    ///   and nowhere else; where it is falsy the cast continues, to its
+    ///   last landing if it never holds. So `"and(segments_remain <= 1,
+    ///   buff.x)"` chains at the penultimate landing only while `x` is
+    ///   up.
+    /// - **Interactions:** everything else is [`Rule::chain`]'s: the
+    ///   scan (the chosen rule still passes its own gates, and must cast
+    ///   an action of the chain set), carried segments, never at the
+    ///   horizon, no RNG draw, `cancelled` unchanged,
+    ///   [`Rule::chain_group`] allowed. Alone it too needs an action of
+    ///   at least 2 segments and no `interrupt` / `interrupt_if` (each a
+    ///   positioned compile error).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_if: Option<String>,
     /// The chain set's name: a chaining cast of this rule scans every
@@ -4212,8 +4229,9 @@ pub struct Rule {
     ///
     /// - **Default:** absent: the rule chains only into itself.
     /// - **Instant:** compile time (structure only).
-    /// - **Interactions:** needs `chain: true` (a compile error
-    ///   otherwise). The chain points are the cut cast's own rule's.
+    /// - **Interactions:** needs `chain: true` or [`Rule::chain_if`] (a
+    ///   compile error otherwise). The chain points are the cut cast's
+    ///   own rule's (`chain`, `chain_if`, or both).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_group: Option<String>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"

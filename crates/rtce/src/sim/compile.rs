@@ -768,14 +768,16 @@ pub struct CompiledRule {
     /// (instant, off-GCD) action while another cast is in flight.
     pub while_casting: bool,
     /// [`crate::simdef::Rule::chain`]: a cast this rule starts chains at
-    /// its last non-last boundary.
+    /// its last non-last boundary unconditionally.
     pub chain: bool,
-    /// Compiled [`crate::simdef::Rule::chain_if`]: the earlier chain
-    /// points, if any.
+    /// Compiled [`crate::simdef::Rule::chain_if`]: with `chain`, the
+    /// earlier chain points; alone, every chain point (the last
+    /// non-last boundary included).
     pub chain_if: Option<SimProgram>,
     /// The chain set, in rank order: indices into `SimPlan::rules` of
     /// the rules a chaining cast of this rule scans (itself alone, or
-    /// its [`crate::simdef::Rule::chain_group`]). Empty unless `chain`.
+    /// its [`crate::simdef::Rule::chain_group`]). Empty unless `chain`
+    /// or `chain_if`.
     pub chain_set: Vec<usize>,
 }
 
@@ -1585,19 +1587,23 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         }
     }
 
-    // Channel chains: `chain_if` / `chain_group` need `chain`; a
-    // chaining rule needs a non-last boundary (>= 2 segments) and may not
-    // also interrupt. Fail closed, naming the rule's position and action.
+    // Channel chains: a rule chains with `chain: true` or with
+    // `chain_if` alone; `chain_group` needs one of them. A chaining rule
+    // needs a non-last boundary (>= 2 segments) and may not also
+    // interrupt. Fail closed, naming the rule's position, action and the
+    // field that made it chain (`chain` when both are set).
     for (i, rule) in rotation.rules.iter().enumerate() {
-        let why = if rule.chain_if.is_some() && !rule.chain {
-            Some("`chain_if` needs `chain: true`".to_string())
-        } else if rule.chain_group.is_some() && !rule.chain {
-            Some("`chain_group` needs `chain: true`".to_string())
-        } else if rule.chain && (rule.interrupt.is_some() || rule.interrupt_if.is_some()) {
-            Some("`chain` and `interrupt` together are not supported".to_string())
-        } else if rule.chain && simdef.actions[&rule.action].segments.len() < 2 {
+        let field = if rule.chain { "chain" } else { "chain_if" };
+        let chains = rule.chain || rule.chain_if.is_some();
+        let why = if rule.chain_group.is_some() && !chains {
+            Some("`chain_group` needs `chain: true` or `chain_if`".to_string())
+        } else if chains && (rule.interrupt.is_some() || rule.interrupt_if.is_some()) {
             Some(format!(
-                "`chain` needs an action with at least 2 segments (a non-last boundary \
+                "`{field}` and `interrupt` together are not supported"
+            ))
+        } else if chains && simdef.actions[&rule.action].segments.len() < 2 {
+            Some(format!(
+                "`{field}` needs an action with at least 2 segments (a non-last boundary \
                  to chain at), but `{}` has {}",
                 rule.action,
                 simdef.actions[&rule.action].segments.len()
@@ -2781,7 +2787,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             )?),
             None => None,
         };
-        let chain_set = match (&rule.chain_group, rule.chain) {
+        let chain_set = match (&rule.chain_group, rule.chain || rule.chain_if.is_some()) {
             (_, false) => Vec::new(),
             (None, true) => vec![rules.len()],
             (Some(g), true) => rotation
