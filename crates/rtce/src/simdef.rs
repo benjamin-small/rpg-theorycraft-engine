@@ -2705,6 +2705,24 @@ pub struct BuffDef {
     ///   any) is cast, then this action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_action: Option<String>,
+    /// A resource whose emptying ENDS this buff: the instant a cost
+    /// ([`ActionDef::cost`], paid at cast start) or a [`EffectDef::Spend`]
+    /// leaves that pool at `0` or below while the buff is up, the buff is
+    /// removed as [`EffectDef::RemoveBuff`] removes it (its
+    /// [`BuffDef::expire_action`] runs). SimulationCraft's Void
+    /// Metamorphosis, which ends when its Fury drain reaches zero.
+    ///
+    /// - Only a cost or a spend ends it. A pool already empty when the
+    ///   buff is applied leaves it up until the next one; regen never
+    ///   lowers a pool, so it never ends one.
+    /// - A cost ends it after the cost is paid and the cast's cooldown
+    ///   and GCD are armed, before its `on_start` procs roll.
+    /// - Fails closed at `sim::compile`, naming the buff: an unknown
+    ///   resource, a pool of discrete units
+    ///   ([`ResourceDef::units`]: a unit pool is spent unit by unit), and
+    ///   an `ev_uptime: expected` buff (it has no window to end).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_when_empty: Option<String>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this buff (the
@@ -2730,6 +2748,7 @@ impl BuffDef {
         "bank",
         "periodic",
         "expire_action",
+        "ends_when_empty",
     ];
 }
 
@@ -2759,6 +2778,7 @@ impl Default for BuffDef {
             gather: None,
             periodic: None,
             expire_action: None,
+            ends_when_empty: None,
             extra: BTreeMap::new(),
         }
     }

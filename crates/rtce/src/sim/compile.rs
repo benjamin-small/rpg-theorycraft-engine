@@ -510,6 +510,11 @@ pub struct CompiledBuff {
     /// an unsegmented action, a discrete uptime and no cycle of expire
     /// actions removing buffs — [`compile`] rejects the config otherwise.
     pub expire_action: Option<usize>,
+    /// [`crate::simdef::BuffDef::ends_when_empty`] RESOLVED to its index
+    /// in [`SimPlan::resources`]: a cost or spend emptying that pool ends
+    /// the buff. `Some` implies a non-unit pool and a discrete uptime —
+    /// [`compile`] rejects the config otherwise.
+    pub ends_when_empty: Option<usize>,
 }
 
 /// One compiled [`crate::simdef::GatherDef`]: the payout share and the
@@ -2654,6 +2659,28 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 Some(ai)
             }
         };
+        let ends_when_empty = match &b.ends_when_empty {
+            None => None,
+            Some(r) => {
+                let fail = |what: String| PlanError {
+                    what: format!("buff `{name}` ends_when_empty: {what}"),
+                };
+                let Some(ri) = simdef.resources.keys().position(|x| x == r) else {
+                    return Err(fail(format!("unknown resource `{r}`")));
+                };
+                if simdef.resources[r].units.is_some() {
+                    return Err(fail(format!(
+                        "`{r}` is a pool of discrete units, spent unit by unit (out of scope)"
+                    )));
+                }
+                if b.ev_uptime == EvUptime::Expected {
+                    return Err(fail(
+                        "an `ev_uptime: expected` buff has no window to end".into(),
+                    ));
+                }
+                Some(ri)
+            }
+        };
         let impact_scale = match b.bank.as_ref().and_then(|k| k.impact_scale.as_ref()) {
             None => None,
             Some(src) => {
@@ -2728,6 +2755,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             }),
             periodic,
             expire_action,
+            ends_when_empty,
         });
     }
 
@@ -3599,6 +3627,7 @@ mod tests {
                 gather: None,
                 periodic: None,
                 expire_action: None,
+                ends_when_empty: None,
             },
         );
         buffs.insert(
@@ -3621,6 +3650,7 @@ mod tests {
                 gather: None,
                 periodic: None,
                 expire_action: None,
+                ends_when_empty: None,
             },
         );
         buffs.insert(
@@ -3632,6 +3662,7 @@ mod tests {
                 gather: None,
                 periodic: None,
                 expire_action: None,
+                ends_when_empty: None,
                 duration: NumOrExpr::Num(6.0),
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
