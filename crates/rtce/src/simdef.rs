@@ -2699,12 +2699,40 @@ pub struct BuffDef {
     ///   a buff through its own effects or, with
     ///   [`ActionDef::free_cast_procs`], through the effects of the hit
     ///   procs that consider it and of the actions those procs free-cast
-    ///   at once (`cast_action`, a `delayed_cast` with `after: 0`).
+    ///   at once (`cast_action`, a `delayed_cast` with `after: 0`); a
+    ///   [`EffectDef::Spend`] of a pool counts as ending every buff whose
+    ///   [`BuffDef::ends_when_empty`] names it.
     /// - A bank buff ([`BuffDef::bank`]) ends on its window's last tick:
     ///   the tick pays, the buff expires, the bank's `tick_action` (if
     ///   any) is cast, then this action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_action: Option<String>,
+    /// A resource whose emptying ENDS this buff: the instant a cost
+    /// ([`ActionDef::cost`], paid at cast start) or a [`EffectDef::Spend`]
+    /// leaves that pool at `0` or below while the buff is up, the buff is
+    /// removed as [`EffectDef::RemoveBuff`] removes it (its
+    /// [`BuffDef::expire_action`] runs). SimulationCraft's Void
+    /// Metamorphosis, which ends when its Fury drain reaches zero.
+    ///
+    /// - Only a cost or a spend ends it. A pool already empty when the
+    ///   buff is applied leaves it up until the next one: a positive
+    ///   spend that finds it empty takes nothing and ends it (a spend of
+    ///   `0` does not); regen never lowers a pool, so it never ends one.
+    /// - A cost ends it after the cost is paid and the cast's cooldown
+    ///   and GCD are armed, before its `on_start` procs roll.
+    /// - Which buffs end is settled from the pools right after the
+    ///   payment, before any expire action runs: when one cast empties
+    ///   two pools, an expire action refilling the second does not save
+    ///   its buffs, and a buff an expire action applies on an emptied
+    ///   pool stays up.
+    /// - An expire action that spends a pool this buff ends on is an
+    ///   expire cycle (see [`BuffDef::expire_action`]).
+    /// - Fails closed at `sim::compile`, naming the buff: an unknown
+    ///   resource, a pool of discrete units
+    ///   ([`ResourceDef::units`]: a unit pool is spent unit by unit), and
+    ///   an `ev_uptime: expected` buff (it has no window to end).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_when_empty: Option<String>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this buff (the
@@ -2730,6 +2758,7 @@ impl BuffDef {
         "bank",
         "periodic",
         "expire_action",
+        "ends_when_empty",
     ];
 }
 
@@ -2759,6 +2788,7 @@ impl Default for BuffDef {
             gather: None,
             periodic: None,
             expire_action: None,
+            ends_when_empty: None,
             extra: BTreeMap::new(),
         }
     }
@@ -3719,7 +3749,9 @@ pub enum EffectDef {
     /// or segment's effects run at its landing, after its damage and
     /// gains; a proc's when it fires). The pool is settled to now (its
     /// regen credited), then loses `min(amount, pool)`: a spend never
-    /// takes the pool below 0, and on an empty pool it does nothing.
+    /// takes the pool below 0, and on an empty pool it takes nothing (a
+    /// positive amount there still ends the pool's
+    /// [`BuffDef::ends_when_empty`] buffs).
     /// Later entries of the same list, and everything after, read the
     /// lowered pool.
     ///

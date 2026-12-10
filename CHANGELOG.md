@@ -40,6 +40,16 @@ until then, per semver's "anything goes" pre-1.0 clause).
   (`a` line_cd 3 over `b`, 1 s casts, 10 s: 4 and 6; alone at 2.5: 4).
   For Balance Druid's `cooldowns` list (Moonfire `line_cd=20`, Sunfire
   `line_cd=10`).
+- `BuffDef::ends_when_empty` (`"ends_when_empty": "fury"`): a buff ends
+  the instant a cost (after it is paid, the cooldown and GCD armed,
+  before `on_start` procs) or a `spend` leaves that pool at 0 while it is
+  up, as `remove_buff` ends it, so its `expire_action` runs. A positive
+  spend that finds the pool already empty ends it too; regen, a spend of
+  0 and an empty pool at application end nothing. Which buffs end is
+  settled right after the payment, before any expire action runs.
+  Compile errors, naming the buff: an unknown resource, a units pool, an
+  `ev_uptime: expected` buff, and an expire cycle through a spend of the
+  buff's own pool.
 - `EffectDef::Spend` (`{ "spend": { "resource": "fury", "amount": 2 } }`):
   an effect list takes up to `amount` of a resource where the effect
   runs, on actions, segments and procs, so a free cast (a periodic

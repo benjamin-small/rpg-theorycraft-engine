@@ -3703,12 +3703,42 @@ impl<'a> Sim<'a, '_> {
         self.settle_resource(ri, now);
         let pool = &mut self.resources[ri].amount;
         let taken = amount.min(*pool);
-        if taken == 0.0 {
-            return Ok(());
+        if taken > 0.0 {
+            *pool -= taken;
+            self.trace_resource(ri, ResourceChange::Cost, self.traced_cast_id());
+            self.refresh_time_varying_slots();
         }
-        *pool -= taken;
-        self.trace_resource(ri, ResourceChange::Cost, self.traced_cast_id());
-        self.refresh_time_varying_slots();
+        // A positive spend that finds the pool empty took nothing, but
+        // still ends its buffs: there was nothing to pay with (as Void
+        // Metamorphosis's drain ends the form at 0 Fury). A spend of 0
+        // asks for nothing and ends nothing.
+        if amount > 0.0 {
+            self.end_emptied(&[ri])?;
+        }
+        Ok(())
+    }
+
+    /// Pools `pools` were just lowered (a cast's costs, or one spend):
+    /// end every buff whose [`crate::simdef::BuffDef::ends_when_empty`]
+    /// names one of them that is now empty. Which buffs end is settled
+    /// from this instant, before any of their expire actions runs: an
+    /// expire action that refills another of the pools does not save
+    /// that pool's buffs, and a buff it applies on an emptied pool is
+    /// not ended. Each then ends in registry order, as
+    /// [`Sim::remove_buff`] does (one an earlier expire action already
+    /// ended is left alone).
+    fn end_emptied(&mut self, pools: &[usize]) -> Result<(), PlanError> {
+        let ending: Vec<usize> = (0..self.sim_plan.buffs.len())
+            .filter(|&bi| {
+                self.sim_plan.buffs[bi]
+                    .ends_when_empty
+                    .is_some_and(|ri| pools.contains(&ri) && self.resources[ri].amount <= 0.0)
+                    && !self.buffs[bi].instances.is_empty()
+            })
+            .collect();
+        for bi in ending {
+            self.remove_buff(bi)?;
+        }
         Ok(())
     }
 
@@ -5265,6 +5295,8 @@ impl<'a> Sim<'a, '_> {
             self.gcd_ready_at = now + gcd;
             self.prev_gcd = Some(action);
         }
+        let paid: Vec<usize> = costs.iter().map(|&(ri, _)| ri).collect();
+        self.end_emptied(&paid)?;
         // `Trigger::OnStart`: the cast is committed; nothing else of it
         // has happened yet, so the refresh below (and everything after
         // it: `cast_time`, the snapshot, an instant landing) sees a fire.
@@ -7871,6 +7903,7 @@ mod tests {
                 gather: None,
                 periodic: None,
                 expire_action: None,
+                ends_when_empty: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -7992,6 +8025,7 @@ mod tests {
                 gather: None,
                 periodic: None,
                 expire_action: None,
+                ends_when_empty: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -8514,6 +8548,7 @@ mod tests {
                 gather: None,
                 periodic: None,
                 expire_action: None,
+                ends_when_empty: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -8896,6 +8931,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -9011,6 +9047,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                 },
             );
             let mut actions = BTreeMap::new();
@@ -9272,6 +9309,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -9497,6 +9535,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                 },
             );
             (
@@ -10117,6 +10156,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -10240,6 +10280,7 @@ mod tests {
                         gather: None,
                         periodic: None,
                         expire_action: None,
+                        ends_when_empty: None,
                     },
                 );
                 let mut procs = BTreeMap::new();
@@ -10726,6 +10767,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -10881,6 +10923,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                 },
             );
             buffs.insert(
@@ -10898,6 +10941,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -11564,6 +11608,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -11690,6 +11735,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -12655,6 +12701,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                     duration: NumOrExpr::Num(duration),
                     max_stacks,
                     on_reapply,
@@ -13604,6 +13651,7 @@ mod tests {
                 gather: None,
                 periodic: None,
                 expire_action: None,
+                ends_when_empty: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -13741,6 +13789,7 @@ mod tests {
                 gather: None,
                 periodic: None,
                 expire_action: None,
+                ends_when_empty: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -13765,6 +13814,7 @@ mod tests {
                 gather: None,
                 periodic: None,
                 expire_action: None,
+                ends_when_empty: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -13780,6 +13830,7 @@ mod tests {
                 gather: None,
                 periodic: None,
                 expire_action: None,
+                ends_when_empty: None,
                 duration: NumOrExpr::Num(duration),
                 contributions: Vec::new(),
                 conditions: BTreeMap::new(),
@@ -14023,6 +14074,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                     max_stacks: 0,
                     on_reapply: ReapplyPolicy::AddIndependent,
                 },
@@ -14040,6 +14092,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -14630,6 +14683,7 @@ mod tests {
                 gather: None,
                 periodic: None,
                 expire_action: None,
+                ends_when_empty: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             };
@@ -14714,6 +14768,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -15453,6 +15508,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -15645,6 +15701,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -15688,6 +15745,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                     max_stacks: 0,
                     on_reapply: ReapplyPolicy::AddIndependent,
                 },
@@ -18396,6 +18454,7 @@ mod tests {
                     gather: None,
                     periodic: None,
                     expire_action: None,
+                    ends_when_empty: None,
                     duration: NumOrExpr::Num(4.0),
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
