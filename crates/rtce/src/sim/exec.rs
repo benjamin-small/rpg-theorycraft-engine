@@ -1690,6 +1690,8 @@ enum FreeBy {
     Proc(usize),
     Swing(usize),
     Periodic(usize),
+    /// A buff's [`crate::simdef::BuffDef::expire_action`], at its end.
+    Expire(usize),
 }
 
 struct Sim<'a, 'sink> {
@@ -2175,7 +2177,9 @@ impl<'a> Sim<'a, '_> {
                 triggered_by: by.map(|b| match b {
                     FreeBy::Proc(pi) => self.sim_plan.procs[pi].name.as_str(),
                     FreeBy::Swing(si) => self.sim_plan.swings[si].name.as_str(),
-                    FreeBy::Periodic(bi) => self.sim_plan.buffs[bi].name.as_str(),
+                    FreeBy::Periodic(bi) | FreeBy::Expire(bi) => {
+                        self.sim_plan.buffs[bi].name.as_str()
+                    }
                 }),
                 cooldown_ready_at,
                 gcd_ready_at,
@@ -3533,7 +3537,18 @@ impl<'a> Sim<'a, '_> {
         self.active_buff_set.retain(|&x| x != bi);
         self.gather_payout(bi);
         self.trace_buff(bi, BuffChange::Removed, None, self.traced_cast_id());
-        self.refresh_after_change()
+        self.refresh_after_change()?;
+        self.cast_expire_action(bi)
+    }
+
+    /// Buff `bi` has just ENDED (its last instance expired or was
+    /// removed, the state change done): free-cast its
+    /// [`crate::simdef::BuffDef::expire_action`], if any.
+    fn cast_expire_action(&mut self, bi: usize) -> Result<(), PlanError> {
+        match self.sim_plan.buffs[bi].expire_action {
+            Some(action) => self.free_cast(action, FreeBy::Expire(bi)),
+            None => Ok(()),
+        }
     }
 
     /// End ONE live instance of `bi` now — the
@@ -3767,6 +3782,9 @@ impl<'a> Sim<'a, '_> {
         if expiring > 0 {
             self.trace_buff(bi, BuffChange::Expired, next, None);
             self.refresh_after_change()?;
+            if next.is_none() {
+                self.cast_expire_action(bi)?;
+            }
         }
         if let Some(next) = next {
             self.schedule(
@@ -7712,6 +7730,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -7831,6 +7850,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -8346,6 +8366,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
             },
         );
         let mut procs = BTreeMap::new();
@@ -8723,6 +8744,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -8835,6 +8857,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                 },
             );
             let mut actions = BTreeMap::new();
@@ -9093,6 +9116,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -9314,6 +9338,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                 },
             );
             (
@@ -9930,6 +9955,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -10051,6 +10077,7 @@ mod tests {
                         bank: None,
                         gather: None,
                         periodic: None,
+                        expire_action: None,
                     },
                 );
                 let mut procs = BTreeMap::new();
@@ -10532,6 +10559,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -10685,6 +10713,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                 },
             );
             buffs.insert(
@@ -10701,6 +10730,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -11365,6 +11395,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -11489,6 +11520,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                 },
             );
             let mut procs = BTreeMap::new();
@@ -12446,6 +12478,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                     duration: NumOrExpr::Num(duration),
                     max_stacks,
                     on_reapply,
@@ -13392,6 +13425,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -13527,6 +13561,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -13550,6 +13585,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             }
@@ -13564,6 +13600,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
                 duration: NumOrExpr::Num(duration),
                 contributions: Vec::new(),
                 conditions: BTreeMap::new(),
@@ -13806,6 +13843,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                     max_stacks: 0,
                     on_reapply: ReapplyPolicy::AddIndependent,
                 },
@@ -13822,6 +13860,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -14411,6 +14450,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,
             };
@@ -14494,6 +14534,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -15230,6 +15271,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -15420,6 +15462,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,
                 },
@@ -15462,6 +15505,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                     max_stacks: 0,
                     on_reapply: ReapplyPolicy::AddIndependent,
                 },
@@ -18169,6 +18213,7 @@ mod tests {
                     bank: None,
                     gather: None,
                     periodic: None,
+                    expire_action: None,
                     duration: NumOrExpr::Num(4.0),
                     max_stacks: 1,
                     on_reapply: ReapplyPolicy::Refresh,

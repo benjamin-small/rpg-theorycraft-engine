@@ -498,6 +498,11 @@ pub struct CompiledBuff {
     /// ticks discretely. `Some` implies no `bank` and `ev_uptime:
     /// discrete` — [`compile`] rejects the config otherwise.
     pub periodic: Option<CompiledPeriodic>,
+    /// [`crate::simdef::BuffDef::expire_action`] RESOLVED to its index in
+    /// [`SimPlan::actions`]: free-cast when the buff ends. `Some` implies
+    /// an unsegmented action, a discrete uptime and no cycle of expire
+    /// actions removing buffs — [`compile`] rejects the config otherwise.
+    pub expire_action: Option<usize>,
 }
 
 /// One compiled [`crate::simdef::GatherDef`]: the payout share and the
@@ -2499,6 +2504,35 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 })
             }
         };
+        let expire_action = match &b.expire_action {
+            None => None,
+            Some(a) => {
+                let fail = |what: String| PlanError {
+                    what: format!("buff `{name}` expire_action: {what}"),
+                };
+                let Some(ai) = simdef.actions.keys().position(|x| x == a) else {
+                    return Err(fail(format!("unknown action `{a}`")));
+                };
+                if !simdef.actions[a].segments.is_empty() {
+                    return Err(fail(format!(
+                        "action `{a}` is segmented, and the end free-casts it (free casts \
+                         of segmented actions are out of scope)"
+                    )));
+                }
+                if b.ev_uptime == EvUptime::Expected {
+                    return Err(fail(
+                        "an `ev_uptime: expected` buff has no window to end".into(),
+                    ));
+                }
+                if let Some(cycle) = expire_cycle(simdef, name) {
+                    return Err(fail(format!(
+                        "expire cycle: {cycle}. An end that removes a buff whose end \
+                         removes this one could end and re-end at one instant"
+                    )));
+                }
+                Some(ai)
+            }
+        };
         let impact_scale = match b.bank.as_ref().and_then(|k| k.impact_scale.as_ref()) {
             None => None,
             Some(src) => {
@@ -2572,6 +2606,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 each: g.each,
             }),
             periodic,
+            expire_action,
         });
     }
 
@@ -3188,6 +3223,54 @@ fn check_instance_removal(
     Ok(())
 }
 
+/// The buffs an action's own effects end: its `remove_buff`,
+/// `remove_stack` and `remove_instance` targets.
+fn removed_by(action: &crate::simdef::ActionDef) -> Vec<&str> {
+    use crate::simdef::EffectDef;
+    action
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            EffectDef::RemoveBuff(b) | EffectDef::RemoveStack(b) => Some(b.as_str()),
+            EffectDef::RemoveInstance(r) => Some(r.buff.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A cycle of [`crate::simdef::BuffDef::expire_action`]s back to `start`
+/// (`start`'s end casts an action removing a buff whose end casts an
+/// action removing ... `start`), as `a -> b -> a`, or `None`. Unknown
+/// names are left to their own checks.
+fn expire_cycle(simdef: &SimDef, start: &str) -> Option<String> {
+    fn walk<'s>(
+        simdef: &'s SimDef,
+        start: &str,
+        at: &'s str,
+        path: &mut Vec<&'s str>,
+    ) -> Option<String> {
+        let action = simdef.buffs.get(at)?.expire_action.as_deref()?;
+        for next in removed_by(simdef.actions.get(action)?) {
+            if next == start {
+                let mut text = path.join(" -> ");
+                text.push_str(&format!(" -> {next}"));
+                return Some(text);
+            }
+            if path.contains(&next) {
+                continue;
+            }
+            path.push(next);
+            if let Some(c) = walk(simdef, start, next, path) {
+                return Some(c);
+            }
+            path.pop();
+        }
+        None
+    }
+    let mut path = vec![simdef.buffs.get_key_value(start)?.0.as_str()];
+    walk(simdef, start, path[0], &mut path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3305,6 +3388,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
             },
         );
         buffs.insert(
@@ -3326,6 +3410,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
             },
         );
         buffs.insert(
@@ -3336,6 +3421,7 @@ mod tests {
                 bank: None,
                 gather: None,
                 periodic: None,
+                expire_action: None,
                 duration: NumOrExpr::Num(6.0),
                 max_stacks: 1,
                 on_reapply: ReapplyPolicy::Refresh,

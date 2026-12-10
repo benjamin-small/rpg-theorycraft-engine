@@ -96,6 +96,25 @@ until then, per semver's "anything goes" pre-1.0 clause).
   112, 223 at 3.5 s vs 133 with `chain: true`; `casts.tick == 1` 312 vs
   213 with `chain` vs 222 unchained; a `chain_group` 2011 vs 1111).
   Devastation's Disintegrate under Mass Disintegrate.
+- `BuffDef::expire_action` (`"expire_action": "breath_end"`, default
+  absent): an action free-cast when the buff ENDS — its last instance
+  expires, or a `remove_buff` / `remove_stack` / `remove_instance` takes
+  the last one — after the end's state change (a periodic buff's partial
+  tick and a gather's payout first), so it reads the buff down. Not an
+  end: a refresh or added stack, an instance ending while others stay up,
+  an extension, the horizon. A free cast as a periodic tick's (no cost,
+  cooldown or GCD; hit procs only with `free_cast_procs`), traced as
+  triggered by the buff. Fails closed at compile, naming the buff: an
+  unknown or segmented action, an `ev_uptime: expected` buff, and a cycle
+  of expire actions removing buffs back to this one. SimulationCraft's
+  Breath of Sindragosa (two runes at its end, however far Killing Machine
+  extended it) and Enduring Strength (strength when Pillar of Frost
+  ends). Pinned by `tests/expire_action.rs` (up 1 → 6: cast at 6, gains
+  10 not 110, deals 100 not 200; extended by 2: at 8; removed at 2: at 2;
+  refreshed at 2: at 7; two stacks, one popped: at 7, both: at 4;
+  independent instances to 6 and 7: at 7 only; a 5 s fight: none).
+  `BuffDef`, `CompiledBuff` gain a public field. Configs without it are
+  byte-identical.
 - `BankDef::tick_scale`: an expression read at each bank tick that
   scales what the tick credits (the bank still drains `bank / n`), with
   a proc `chance`'s symbols (objectives allowed); a negative or
