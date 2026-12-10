@@ -20797,6 +20797,25 @@ mod tests {
             assert_total(&r, 33.0, "one chain at an instant");
         }
 
+        // --------------------------------------------------------------
+        // The livelock count is per instant: a chain at each of many
+        // DIFFERENT times never trips it. `beam`: two 1 s segments of 1,
+        // `chain_if: "1"`, 200 s. Every landing at 1.0 .. 199.0 is a
+        // boundary that chains (carrying the rest), so 199 chains at 199
+        // instants, far past CHAIN_AT_ONE_INSTANT_LIMIT; one landing a
+        // second, 1.0 .. 200.0: total 200, casts 200.
+        // --------------------------------------------------------------
+        #[test]
+        fn chains_at_many_instants_never_trip_the_livelock_limit() {
+            let def = r#"{ "actions": { "beam": { "segments": [
+                    { "duration": 1, "damage": { "stats": { "dmg": 1 } } },
+                    { "duration": 1, "damage": { "stats": { "dmg": 1 } } } ] } },
+                  "damage_objective": "hit" }"#;
+            let r = cancel_ev(def, r#"[ { "action": "beam", "chain_if": "1" } ]"#, 200.0);
+            assert_total(&r, 200.0, "a chain a second for 200 s");
+            assert_eq!(r.actions["beam"].casts, 200);
+        }
+
         /// The compile error for `rules_json` over the chain fixture.
         fn chain_error(rules_json: &str) -> String {
             let plan = seg_plan();
