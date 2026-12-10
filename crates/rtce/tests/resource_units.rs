@@ -158,8 +158,7 @@ fn expected_mode_matches() {
 }
 
 /// Fail closed, naming the resource: no concurrency; a fractional cap or
-/// initial amount; a fractional cost (run); a gain into the pool
-/// (compile); an unknown key in `units`.
+/// initial amount; a fractional cost (run); an unknown key in `units`.
 #[test]
 fn bad_units_fail_closed() {
     let e = run(r#", "units": { "concurrent": 0 }"#, "", SPEND2, 5.0, MC).unwrap_err();
@@ -182,10 +181,10 @@ fn bad_units_fail_closed() {
     assert!(e.contains("rune") && e.contains("whole"), "{e}");
 }
 
-/// A gain into a unit pool has no defined unit to fill: a compile error
-/// naming the action and the pool. So does a fractional cap.
+/// A fractional cap fails, naming the pool; a whole gain into the pool
+/// compiles and runs (it fills units: `tests/resource_units_gain.rs`).
 #[test]
-fn a_gain_or_fractional_cap_fails_at_compile() {
+fn a_fractional_cap_fails_and_a_gain_runs() {
     let compile = |res: &str, gain: &str| -> String {
         let def = format!(
             r#"{{ "resources": {{ "rune": {{ "max": "{res}", "regen_per_sec": "0.1",
@@ -208,11 +207,7 @@ fn a_gain_or_fractional_cap_fails_at_compile() {
                 .unwrap_or_default(),
         }
     };
-    let e = compile("6", r#", "gain": { "rune": 1.0 }"#);
-    assert!(
-        e.contains("action `a`") && e.contains("unit pool `rune`"),
-        "{e}"
-    );
+    assert_eq!(compile("6", r#", "gain": { "rune": 1.0 }"#), "");
     let e = compile("5.5", "");
     assert!(e.contains("resource `rune`") && e.contains("whole"), "{e}");
     assert_eq!(compile("6", ""), "");

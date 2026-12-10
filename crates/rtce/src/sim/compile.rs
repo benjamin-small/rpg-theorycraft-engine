@@ -2891,21 +2891,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         }
     }
 
-    // A unit pool ([`crate::simdef::UnitsDef`]) has no unit a gain could
-    // fill and no linear amount a `per` tick could integrate.
-    for a in &actions {
-        for (ri, _) in &a.gain {
-            if resources[*ri].units.is_some() {
-                return Err(PlanError {
-                    what: format!(
-                        "action `{}` gains into unit pool `{}`: a pool of discrete \
-                         recharging units takes no `gain`",
-                        a.name, resources[*ri].name
-                    ),
-                });
-            }
-        }
-    }
+    // A unit pool ([`crate::simdef::UnitsDef`]) has no linear amount a
+    // `per` tick could integrate. (A `gain` into one fills whole units:
+    // see `Sim::gain_units`.)
     for (b, name) in buffs.iter().zip(simdef.buffs.keys()) {
         if let Some(ri) = b.tick_objective.and_then(|t| t.per) {
             if resources[ri].units.is_some() {

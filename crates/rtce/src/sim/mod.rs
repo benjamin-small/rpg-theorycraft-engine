@@ -64,7 +64,8 @@
 //!   roll in name order) read it: a combo point generated over the cap.
 //!   Only the gain's own loss counts (a cap lowered at the same instant
 //!   is not overflow), and `overflow.<x>` with no resource `<x>` is
-//!   left to the plan's stats and conditions.
+//!   left to the plan's stats and conditions. A `units` pool's gain
+//!   overflows by the units no spent unit took.
 //! - each resource, by its bare name — the resource's current amount.
 //! - `cooldown.<action>` — seconds remaining before `<action>` is off
 //!   cooldown (`0` = ready).
