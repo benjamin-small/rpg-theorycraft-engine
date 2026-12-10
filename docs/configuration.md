@@ -39,7 +39,9 @@ A timeline simulation adds two documents:
    now (`cast_action`) or seconds later (`delayed_cast`, a projectile's
    travel), and end buffs (`remove_buff`, or one stack with
    `remove_stack`), such as a spender that consumes its proc, or
-   lengthen a live one without reapplying it (`extend_buff`).
+   lengthen a live one without reapplying it (`extend_buff`), or take
+   from a resource where no cost can be paid (`spend`, a periodic
+   tick's drain).
    A buff's `gather` sums the damage dealt while it is up and deals a
    `fraction` of it as one payout when it ends (a delayed sentence).
    `travel` on an action (seconds) makes its hit procs roll at its
