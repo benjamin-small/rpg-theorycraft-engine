@@ -40,6 +40,21 @@ until then, per semver's "anything goes" pre-1.0 clause).
   (`a` line_cd 3 over `b`, 1 s casts, 10 s: 4 and 6; alone at 2.5: 4).
   For Balance Druid's `cooldowns` list (Moonfire `line_cd=20`, Sunfire
   `line_cd=10`).
+- `EffectDef::Spend` (`{ "spend": { "resource": "fury", "amount": 2 } }`):
+  an effect list takes up to `amount` of a resource where the effect
+  runs, on actions, segments and procs, so a free cast (a periodic
+  tick, a `delayed_cast`) can pay what it cannot as a cost. The pool is
+  settled to now, then loses `min(amount, pool)`: never below 0, a no-op
+  on an empty pool. Not a cost: no `spent.<resource>` stamp, no
+  starvation; traced as a `Cost` change. `amount` is a literal (finite,
+  `>= 0`, checked at compile) or an expression read where the effect
+  runs (no `objective.<name>`; a negative value is a run error naming
+  the owner, the resource and the instant). A pool of units is a compile
+  error. Pinned by `tests/spend.rs` (30 from 100: one strike at 1 vs two
+  at 1, 2; 250 leaves 0, strike at 4 not 19; settled 30 → 10 at 3;
+  `mana / 2` twice 100 → 50 → 25; a periodic tick 85, 70, 55, 40; a
+  segment 75, 50; a proc 30). SimulationCraft's Void Metamorphosis
+  drains 2 Fury a tick, and Void Ray's ticks outside it cost 5.
 - Sim word `overflow.<resource>`: what the most recent gain naming the
   resource lost to its cap (`amount + gain - max`, at least 0), stamped
   as the gain is applied by every action whose `gain` names it, rotation

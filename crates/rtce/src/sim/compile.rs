@@ -53,6 +53,9 @@ enum ObjectiveReads {
     /// An `extend_buff` effect's `by`: evaluated where the effect runs,
     /// which may be a proc's, with no action world to read it in.
     Extension,
+    /// A `spend` effect's `amount`: evaluated where the effect runs,
+    /// which may be a proc's, with no action world to read it in.
+    Spend,
 }
 
 impl SimProgram {
@@ -196,6 +199,10 @@ fn compile_sim(
                 ),
                 ObjectiveReads::Extension => Some(
                     "an `extend_buff` `by` is evaluated where its effect runs, outside any \
+                     action's world",
+                ),
+                ObjectiveReads::Spend => Some(
+                    "a `spend` `amount` is evaluated where its effect runs, outside any \
                      action's world",
                 ),
             };
@@ -639,6 +646,26 @@ pub enum CompiledEffect {
     /// Extend a buff as the entry at this index in [`SimPlan::extensions`]
     /// says (see [`crate::simdef::EffectDef::ExtendBuff`]).
     ExtendBuff(usize),
+    /// Take from a resource as the entry at this index in
+    /// [`SimPlan::spends`] says (see [`crate::simdef::EffectDef::Spend`]).
+    Spend(usize),
+}
+
+/// One compiled [`crate::simdef::EffectDef::Spend`]: the resource it
+/// takes from and how much. Indexed by [`CompiledEffect::Spend`].
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub struct CompiledSpend {
+    /// Index into [`SimPlan::resources`] of the resource spent (never a
+    /// pool of units).
+    pub resource: usize,
+    /// How much to take: a validated literal (finite, `>= 0`; a `-0.0`
+    /// is stored as `0.0`) or an expression checked where it is
+    /// evaluated.
+    pub amount: CompiledValue,
+    /// The effect's owner (`action `x``, `action `x` segment 1`, `proc
+    /// `p``), for a run error.
+    pub owner: String,
 }
 
 /// One compiled [`crate::simdef::EffectDef::ExtendBuff`]: the buff it
@@ -886,6 +913,10 @@ pub struct SimPlan {
     /// their segments, then procs). Indexed by
     /// [`CompiledEffect::ExtendBuff`].
     pub extensions: Vec<CompiledExtension>,
+    /// Every [`crate::simdef::EffectDef::Spend`] entry of every action,
+    /// segment and proc, compiled, in compile order (actions with their
+    /// segments, then procs). Indexed by [`CompiledEffect::Spend`].
+    pub spends: Vec<CompiledSpend>,
     /// Swing timers ([`crate::simdef::SimDef::swings`]), compiled, in
     /// name-sorted order.
     pub swings: Vec<CompiledSwing>,
@@ -1739,6 +1770,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     EffectDef::ExtendBuff(x) => {
                         check_extension(&format!("action `{name}` segment {i}"), x, simdef)?;
                     }
+                    EffectDef::Spend(x) => {
+                        check_spend(&format!("action `{name}` segment {i}"), x, simdef)?;
+                    }
                     EffectDef::RemoveInstance(x) => {
                         check_instance_removal(&format!("action `{name}` segment {i}"), x, simdef)?;
                     }
@@ -1796,6 +1830,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 }
                 EffectDef::ExtendBuff(x) => {
                     check_extension(&format!("action `{name}`"), x, simdef)?;
+                }
+                EffectDef::Spend(x) => {
+                    check_spend(&format!("action `{name}`"), x, simdef)?;
                 }
                 EffectDef::RemoveInstance(x) => {
                     check_instance_removal(&format!("action `{name}`"), x, simdef)?;
@@ -2016,6 +2053,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 }
                 EffectDef::ExtendBuff(x) => {
                     check_extension(&format!("proc `{name}`"), x, simdef)?;
+                }
+                EffectDef::Spend(x) => {
+                    check_spend(&format!("proc `{name}`"), x, simdef)?;
                 }
                 EffectDef::RemoveInstance(x) => {
                     check_instance_removal(&format!("proc `{name}`"), x, simdef)?;
@@ -2303,6 +2343,27 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             });
             Ok(CompiledEffect::ExtendBuff(extensions.len() - 1))
         };
+    let mut spends: Vec<CompiledSpend> = Vec::new();
+    let mut spending =
+        |x: &crate::simdef::Spend, owner: String| -> Result<CompiledEffect, PlanError> {
+            let amount = match &x.amount {
+                // `-0.0 + 0.0` is `0.0`: the stored amount is never
+                // negative zero.
+                NumOrExpr::Num(n) => CompiledValue::Const(n + 0.0),
+                NumOrExpr::Expr(src) => CompiledValue::Expr(compile_sim(
+                    src,
+                    &syms,
+                    || format!("{owner}: `spend` of `{}` `amount`", x.resource),
+                    ObjectiveReads::Spend,
+                )?),
+            };
+            spends.push(CompiledSpend {
+                resource: resource_index(&x.resource),
+                amount,
+                owner,
+            });
+            Ok(CompiledEffect::Spend(spends.len() - 1))
+        };
     let mut actions = Vec::new();
     for (name, a) in &simdef.actions {
         let cast_time = match &a.cast_time {
@@ -2344,6 +2405,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         EffectDef::ExtendBuff(x) => {
                             extension(x, format!("action `{name}` segment {i}"))?
                         }
+                        EffectDef::Spend(x) => spending(x, format!("action `{name}` segment {i}"))?,
                         EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                             unreachable!("free casts on a segment rejected above")
                         }
@@ -2404,6 +2466,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                             rank: x.rank,
                         },
                         EffectDef::ExtendBuff(x) => extension(x, format!("action `{name}`"))?,
+                        EffectDef::Spend(x) => spending(x, format!("action `{name}`"))?,
                         EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                             unreachable!("free casts on an action rejected above")
                         }
@@ -2688,6 +2751,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                             rank: x.rank,
                         },
                         EffectDef::ExtendBuff(x) => extension(x, format!("proc `{name}`"))?,
+                        EffectDef::Spend(x) => spending(x, format!("proc `{name}`"))?,
                         EffectDef::DelayedCast(d) => {
                             delayed_casts.push(CompiledDelayedCast {
                                 action: action_index(&d.action),
@@ -3014,6 +3078,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         procs,
         delayed_casts,
         extensions,
+        spends,
         swings,
         impact_scales,
         tick_scales,
@@ -3174,7 +3239,44 @@ fn effect_key(e: &EffectDef) -> &'static str {
         EffectDef::RemoveInstance(_) => "remove_instance",
         EffectDef::DelayedCast(_) => "delayed_cast",
         EffectDef::ExtendBuff(_) => "extend_buff",
+        EffectDef::Spend(_) => "spend",
     }
+}
+
+/// Validate an [`crate::simdef::EffectDef::Spend`] entry of `owner`
+/// (`action `x``, `action `x` segment 1`, `proc `p``): its resource must
+/// exist and be a continuous pool, and a literal amount be finite and
+/// `>= 0`.
+fn check_spend(owner: &str, x: &crate::simdef::Spend, simdef: &SimDef) -> Result<(), PlanError> {
+    let Some(r) = simdef.resources.get(&x.resource) else {
+        return Err(PlanError {
+            what: format!(
+                "{owner}: unknown resource `{}` in a `spend` effect",
+                x.resource
+            ),
+        });
+    };
+    if r.units.is_some() {
+        return Err(PlanError {
+            what: format!(
+                "{owner}: `spend` of `{}`, a pool of discrete units; a spend takes \
+                 from a continuous pool only",
+                x.resource
+            ),
+        });
+    }
+    if let NumOrExpr::Num(amount) = x.amount {
+        if !amount.is_finite() || amount < 0.0 {
+            return Err(PlanError {
+                what: format!(
+                    "{owner}: `spend` of `{}` has `amount: {amount}`; it must be a finite \
+                     number >= 0",
+                    x.resource
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Validate an [`crate::simdef::EffectDef::ExtendBuff`] entry of `owner`

@@ -3509,6 +3509,7 @@ impl<'a> Sim<'a, '_> {
                     self.remove_instance(buff, rank)?
                 }
                 CompiledEffect::ExtendBuff(ei) => self.extend_buff(ei)?,
+                CompiledEffect::Spend(si) => self.spend(si)?,
                 // `sim::compile` rejects a `cast_action` effect on an
                 // action (an action free-casting an action reopens the
                 // A→B→A recursion the free-cast guard closed), so no
@@ -3654,6 +3655,39 @@ impl<'a> Sim<'a, '_> {
                 generation,
             },
         )
+    }
+
+    /// Take from a resource now — the
+    /// [`crate::simdef::EffectDef::Spend`] effect at index `si` of
+    /// [`crate::sim::SimPlan::spends`]: the amount is evaluated first,
+    /// then the pool, settled to now, loses `min(amount, pool)` (never
+    /// below 0). Not a cost: `spent.<resource>` and the starvation clock
+    /// are untouched. The time-varying slots are refreshed after, so the
+    /// rest of the list reads the lowered pool.
+    fn spend(&mut self, si: usize) -> Result<(), PlanError> {
+        let sim_plan = self.sim_plan;
+        let x = &sim_plan.spends[si];
+        let ri = x.resource;
+        let now = self.time;
+        let amount = match &x.amount {
+            CompiledValue::Const(amount) => *amount,
+            value => self.eval_quantity(value, || {
+                format!(
+                    "{}: `spend` of `{}` `amount` at t={now}",
+                    x.owner, sim_plan.resources[ri].name
+                )
+            })?,
+        };
+        self.settle_resource(ri, now);
+        let pool = &mut self.resources[ri].amount;
+        let taken = amount.min(*pool);
+        if taken == 0.0 {
+            return Ok(());
+        }
+        *pool -= taken;
+        self.trace_resource(ri, ResourceChange::Cost, self.traced_cast_id());
+        self.refresh_time_varying_slots();
+        Ok(())
     }
 
     /// Push every live instance of a buff's expiry out — the
@@ -6664,6 +6698,7 @@ impl<'a> Sim<'a, '_> {
                     self.remove_instance(buff, rank)?
                 }
                 CompiledEffect::ExtendBuff(ei) => self.extend_buff(ei)?,
+                CompiledEffect::Spend(si) => self.spend(si)?,
                 CompiledEffect::DelayedCast(di) => {
                     let d = sim_plan.delayed_casts[di];
                     self.schedule(

@@ -3647,7 +3647,95 @@ pub enum EffectDef {
     /// - An extension does not reapply: `on_reapply` is not consulted,
     ///   no snapshot is re-captured, and no reaction delay starts.
     ExtendBuff(ExtendBuff),
+    /// Take up to [`Spend::amount`] of a resource NOW, from any effect
+    /// list — a cost paid by something that is not a rotation cast
+    /// starting (SimulationCraft's Void Metamorphosis: each tick of the
+    /// form's Fury drain, a periodic buff's free cast, takes 2 Fury; a
+    /// Void Ray tick outside the form takes 5).
+    ///
+    /// # Default
+    ///
+    /// None; the entry names its resource and its amount explicitly.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Where the effect sits in its list, like every effect (an action's
+    /// or segment's effects run at its landing, after its damage and
+    /// gains; a proc's when it fires). The pool is settled to now (its
+    /// regen credited), then loses `min(amount, pool)`: a spend never
+    /// takes the pool below 0, and on an empty pool it does nothing.
+    /// Later entries of the same list, and everything after, read the
+    /// lowered pool.
+    ///
+    /// # Interactions
+    ///
+    /// - Not a cost: it never gates or delays a cast, does not stamp
+    ///   `spent.<resource>` (which stays the most recent rotation cast's
+    ///   payment), and does not count as starving the pool.
+    /// - Allowed on actions, segments and procs (it free-casts nothing),
+    ///   so a periodic tick's or a `delayed_cast`'s free cast can spend.
+    /// - A pool of discrete units ([`ResourceDef::units`]) cannot be
+    ///   spent this way (a compile error naming the owner).
+    /// - Traced as a `Cost` resource change of the cast or proc that ran
+    ///   the list.
+    Spend(Spend),
 }
+
+/// The payload of [`EffectDef::Spend`]: which resource, and how much.
+///
+/// Equality compares a literal `amount` bitwise (`f64::to_bits`), as
+/// [`ExtendBuff`]'s `by`, and an expression as text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spend {
+    /// The resource the spend takes from.
+    ///
+    /// # Default
+    ///
+    /// Required (no default).
+    ///
+    /// # Evaluation instant
+    ///
+    /// Resolved at `sim::compile`: an unknown resource, or a pool of
+    /// discrete units, is a compile error naming the owner.
+    ///
+    /// # Interactions
+    ///
+    /// See [`EffectDef::Spend`].
+    pub resource: String,
+    /// How much to take: a literal or an expression.
+    ///
+    /// # Default
+    ///
+    /// Required (no default).
+    ///
+    /// # Evaluation instant
+    ///
+    /// A literal is checked at `sim::compile`: it must be finite and
+    /// `>= 0`, or the compile fails naming the owner. An expression (a
+    /// proc `chance`'s symbols, but no `objective.<name>` read: a compile
+    /// error) is evaluated every time the effect runs, before the pool
+    /// changes; a non-finite or negative value is a run error naming the
+    /// owner, the resource and the instant. More than the pool holds
+    /// empties it.
+    ///
+    /// # Interactions
+    ///
+    /// See [`EffectDef::Spend`].
+    pub amount: NumOrExpr,
+}
+
+impl PartialEq for Spend {
+    fn eq(&self, other: &Self) -> bool {
+        self.resource == other.resource
+            && match (&self.amount, &other.amount) {
+                (NumOrExpr::Num(a), NumOrExpr::Num(b)) => a.to_bits() == b.to_bits(),
+                (NumOrExpr::Expr(a), NumOrExpr::Expr(b)) => a == b,
+                _ => false,
+            }
+    }
+}
+impl Eq for Spend {}
 
 /// The payload of [`EffectDef::ExtendBuff`]: which buff, and by how much.
 ///
@@ -3820,6 +3908,7 @@ impl<'de> Deserialize<'de> for EffectDef {
             "remove_instance",
             "delayed_cast",
             "extend_buff",
+            "spend",
         ];
         struct V;
         impl<'de> serde::de::Visitor<'de> for V {
@@ -3827,7 +3916,7 @@ impl<'de> Deserialize<'de> for EffectDef {
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str(
                     "an effect entry: `{ \"apply_buff\": … }`, `{ \"cast_action\": … }`, \
-                     `{ \"remove_buff\": … }`, `{ \"remove_stack\": … }`, `{ \"remove_instance\": … }`, `{ \"delayed_cast\": … }` or `{ \"extend_buff\": … }`",
+                     `{ \"remove_buff\": … }`, `{ \"remove_stack\": … }`, `{ \"remove_instance\": … }`, `{ \"delayed_cast\": … }`, `{ \"extend_buff\": … }` or `{ \"spend\": … }`",
                 )
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -3845,6 +3934,7 @@ impl<'de> Deserialize<'de> for EffectDef {
                         "remove_instance" => EffectDef::RemoveInstance(map.next_value()?),
                         "delayed_cast" => EffectDef::DelayedCast(map.next_value()?),
                         "extend_buff" => EffectDef::ExtendBuff(map.next_value()?),
+                        "spend" => EffectDef::Spend(map.next_value()?),
                         _ if key.starts_with('_') => {
                             map.next_value::<serde::de::IgnoredAny>()?;
                             continue;
@@ -3861,7 +3951,7 @@ impl<'de> Deserialize<'de> for EffectDef {
                         return Err(A::Error::custom(
                             "an effect entry takes exactly one of `apply_buff`, \
                              `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, \
-                             `delayed_cast` or `extend_buff`, got more than one",
+                             `delayed_cast`, `extend_buff` or `spend`, got more than one",
                         ));
                     }
                     effect = Some(parsed);
@@ -3869,8 +3959,8 @@ impl<'de> Deserialize<'de> for EffectDef {
                 effect.ok_or_else(|| {
                     A::Error::custom(
                         "an effect entry needs exactly one of `apply_buff`, `cast_action`, \
-                         `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast` or \
-                         `extend_buff`",
+                         `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast`, \
+                         `extend_buff` or `spend`",
                     )
                 })
             }
@@ -4891,7 +4981,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string().contains(
-                "an effect entry needs exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast` or `extend_buff`"
+                "an effect entry needs exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast`, `extend_buff` or `spend`"
             ),
             "got: {e}"
         );
@@ -4906,7 +4996,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string()
-                .contains("an effect entry takes exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast` or `extend_buff`, got more than one"),
+                .contains("an effect entry takes exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast`, `extend_buff` or `spend`, got more than one"),
             "got: {e}"
         );
     }
