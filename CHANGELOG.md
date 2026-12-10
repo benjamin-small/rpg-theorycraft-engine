@@ -68,6 +68,19 @@ until then, per semver's "anything goes" pre-1.0 clause).
   follows the bank's expiry; a rule waiting on the spark's gain casts
   at 2). SimulationCraft's Master Marksman ticks trigger Blood
   Fletching's extra hit.
+- A `gain` into a `units` pool (`"gain": { "rune": 1.0 }`; it was a
+  compile error): each gained unit fills a spent unit WAITING for a
+  recharge slot if there is one, else the RECHARGING unit with the least
+  progress; the other recharges keep their clocks, and a full pool is
+  capped. A fractional gain is a run error naming the action, the pool
+  and the instant. SimulationCraft's death knight rune refunds
+  (Murderous Efficiency, Runic Empowerment, Breath of Sindragosa's end)
+  fill runes this way (black box: `runes: rrrdF...` debug lines). Pinned
+  by `tests/resource_units_gain.rs` (a gain at 7 with recharges due at
+  10 and 15 fills the 15: six full at 10, vs 15 without it; a waiting
+  unit is filled before a recharge: 12 vs 20; a gain of two: 11; a full
+  pool stays 6; `overflow.rune` reads the units refused, a gain of two
+  into one spent: 1). Configs that compiled before are unchanged.
 - `BankDef::tick_scale`: an expression read at each bank tick that
   scales what the tick credits (the bank still drains `bank / n`), with
   a proc `chance`'s symbols (objectives allowed); a negative or

@@ -4278,16 +4278,50 @@ impl<'a> Sim<'a, '_> {
         let gains = self.eval_gains(action, now)?;
         for (ri, amt) in gains {
             self.settle_resource(ri, now);
-            let max = self.resource_max[ri];
-            // `overflow.<resource>`: what the cap cut off THIS gain. A cap
-            // lowered at this instant may leave the pool above it; that
-            // excess is the cap's cut, not the gain's.
-            let total = self.resources[ri].amount.min(max) + amt;
-            self.resources[ri].overflow = (total - max).max(0.0);
-            self.resources[ri].amount = total.min(max);
+            if self.sim_plan.resources[ri].units.is_some() {
+                if amt.fract() != 0.0 {
+                    return Err(PlanError {
+                        what: format!(
+                            "action `{}` gains {amt} of unit pool `{}` at {now}: a gain \
+                             into a pool of discrete units must be a whole number of \
+                             units",
+                            self.sim_plan.actions[action].name, self.sim_plan.resources[ri].name
+                        ),
+                    });
+                }
+                // `overflow.<resource>`: the units no spent unit took.
+                self.resources[ri].overflow = self.gain_units(ri, amt);
+            } else {
+                let max = self.resource_max[ri];
+                // `overflow.<resource>`: what the cap cut off THIS gain. A cap
+                // lowered at this instant may leave the pool above it; that
+                // excess is the cap's cut, not the gain's.
+                let total = self.resources[ri].amount.min(max) + amt;
+                self.resources[ri].overflow = (total - max).max(0.0);
+                self.resources[ri].amount = total.min(max);
+            }
             self.trace_resource(ri, ResourceChange::Gain, self.traced_cast_id());
         }
         Ok(())
+    }
+
+    /// Fill `n` units of a unit pool (settled to now by the caller): each
+    /// takes a spent unit still WAITING for a slot if there is one, else
+    /// the RECHARGING unit with the least progress (the last lane: lanes
+    /// hold the progress still needed, ascending), whose slot goes to
+    /// nobody (nothing waits). The other recharges keep their clocks. A
+    /// full pool takes no more (capped): returns the units it refused.
+    fn gain_units(&mut self, ri: usize, n: f64) -> f64 {
+        let r = &mut self.resources[ri];
+        for k in 0..(n as u32) {
+            if r.waiting > 0 {
+                r.waiting -= 1;
+            } else if r.lanes.pop().is_none() {
+                return n - f64::from(k);
+            }
+            r.amount += 1.0;
+        }
+        0.0
     }
 
     /// Refresh the sim slot array's TIME-VARYING tail (everything past the

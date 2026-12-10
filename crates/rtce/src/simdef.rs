@@ -1061,9 +1061,10 @@ pub struct ResourceDef {
     /// With it, `max` is the number of units (a whole number, fixed for
     /// the run), `regen_per_sec` is the rate ONE recharging unit
     /// progresses at (the reciprocal of its recharge time), `initial` is
-    /// a whole number of full units, and every cost on the pool must be
-    /// a whole number. Nothing may `gain` into the pool, and no
-    /// `tick_objective` may be `per` it (compile errors).
+    /// a whole number of full units, and every cost and `gain` on the
+    /// pool must be a whole number. A gain fills units (see
+    /// [`UnitsDef`]); no `tick_objective` may be `per` the pool (a
+    /// compile error).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<UnitsDef>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
@@ -1104,14 +1105,21 @@ impl ResourceDef {
 /// - The pool is CAPPED while every unit is full (`time_capped`).
 /// - `initial` units start full; the rest start recharging (up to
 ///   `concurrent`, at progress 0) or waiting.
+/// - A `gain` of `n` fills `n` units, at the landing, one at a time:
+///   each a WAITING unit if there is one, else the RECHARGING unit with
+///   the least progress (whose slot nobody takes, since nothing waits).
+///   The other recharges keep their clocks. A full pool takes no more
+///   (capped). SimulationCraft's rune refunds (Murderous Efficiency,
+///   Runic Empowerment) fill runes this way.
 ///
 /// # Fail closed
 ///
 /// `concurrent` must be at least 1 (compile). `max` and `initial` must be
 /// whole numbers and `max` may not change during the run; a cost must be
-/// a whole number (run errors naming the resource). A `gain` into the
-/// pool, and a `tick_objective` `per` it, are compile errors. Unknown
-/// keys fail closed at `sim::compile`.
+/// a whole number, and so must a `gain` (run errors naming the resource;
+/// a gain's also names the action and the instant). A `tick_objective`
+/// `per` the pool is a compile error. Unknown keys fail closed at
+/// `sim::compile`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnitsDef {
     /// How many units recharge at once. No default: name it.
