@@ -209,3 +209,75 @@ fn the_key_parses_and_round_trips() {
         .unwrap()
         .contains("ends_when_empty"));
 }
+
+/// Review thread 1: an end whose expire action spends the same pool
+/// could end, re-apply and re-end at one instant (here `refill` refunds
+/// mana, re-applies `form` and spends it again). Fails closed at
+/// compile as an expire cycle, the spend named as the path.
+#[test]
+fn an_expire_action_spending_its_own_pool_is_a_cycle() {
+    let refill = def(50.0, 0.0, &format!(r#"{ON_MANA}, "expire_action": "refill""#)).replace(
+        r#""wait": {"#,
+        r#""refill": { "cast_time": "0", "gain": { "mana": 10 },
+                       "effects": [ { "apply_buff": "form" }, { "spend": { "resource": "mana", "amount": 10 } } ] },
+            "wait": {"#,
+    );
+    let e = try_run(&refill, STRIKES, 4.0).unwrap_err();
+    assert!(e.contains("expire cycle"), "{e}");
+    assert!(e.contains("form -> `refill` -> form"), "{e}");
+}
+
+/// Review thread 2: which buffs end is settled from the pools right
+/// after the payment, before any expire action runs. `both` costs 100
+/// mana and 100 rage at 1, emptying both; `form` (on mana) ends and its
+/// expire action `top_up` refunds 50 rage and applies `glow` (also on
+/// mana); `aura` (on rage) still ends, and `glow`, applied after the
+/// emptying, stays up.
+#[test]
+fn ends_are_settled_after_the_payment() {
+    let d = def(
+        50.0,
+        0.0,
+        &format!(r#"{ON_MANA}, "expire_action": "top_up""#),
+    )
+    .replace(
+        r#""wait": {"#,
+        r#""both": { "cast_time": "0", "cost": { "mana": 100, "rage": 100 }, "apply_buff": [] },
+            "lift": { "cast_time": "0", "cooldown": 100, "apply_buff": ["aura"] },
+            "top_up": { "cast_time": "0", "gain": { "rage": 50 }, "apply_buff": ["glow"] },
+            "wait": {"#,
+    )
+    .replace(
+        r#""torment": {"#,
+        r#""aura": { "duration": 50, "ends_when_empty": "rage" },
+                      "glow": { "duration": 50, "ends_when_empty": "mana" },
+                      "torment": {"#,
+    );
+    let rules =
+        r#"{ "action": "go" }, { "action": "lift" }, { "action": "both" }, { "action": "wait" }"#;
+    let out = run(&d, rules, 20.0);
+    assert_eq!(ends(&out, "form"), [(2.0, BuffChange::Removed)]);
+    assert_eq!(ends(&out, "aura"), [(2.0, BuffChange::Removed)]);
+    assert_eq!(ends(&out, "glow"), []);
+}
+
+/// Review thread 3: a positive spend that finds the pool already empty
+/// takes nothing but still ends the buff (the drain has nothing to pay
+/// with, as Void Metamorphosis's drain ends the form at 0 Fury). Strikes
+/// at 0 and 1 empty mana; `go` at 4 applies the ticking `form`; its
+/// first tick at 5 ends it. A spend of 0 ends nothing: `zero` ticks
+/// keep it up.
+#[test]
+fn a_spend_from_an_empty_pool_ends_the_buff() {
+    let ticking = r#", "periodic": { "action": "tick", "period": "1" }"#;
+    let rules =
+        r#"{ "action": "strike" }, { "action": "go", "when": "time >= 4" }, { "action": "wait" }"#;
+    let out = run(
+        &def(50.0, 30.0, &format!("{ticking}{ON_MANA}")),
+        rules,
+        20.0,
+    );
+    assert_eq!(ends(&out, "form"), [(5.0, BuffChange::Removed)]);
+    let out = run(&def(50.0, 0.0, &format!("{ticking}{ON_MANA}")), rules, 20.0);
+    assert_eq!(ends(&out, "form"), []);
+}

@@ -3423,8 +3423,32 @@ fn removals(effects: &[crate::simdef::EffectDef]) -> impl Iterator<Item = &str> 
     })
 }
 
+/// The buffs an effect list can end through a pool: every buff whose
+/// [`crate::simdef::BuffDef::ends_when_empty`] names a resource the list
+/// `spend`s (a spend may empty it).
+fn emptied_ends<'a>(
+    simdef: &'a SimDef,
+    effects: &'a [crate::simdef::EffectDef],
+) -> impl Iterator<Item = &'a str> {
+    use crate::simdef::EffectDef;
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            EffectDef::Spend(x) => Some(x.resource.as_str()),
+            _ => None,
+        })
+        .flat_map(move |r| {
+            simdef
+                .buffs
+                .iter()
+                .filter(move |(_, b)| b.ends_when_empty.as_deref() == Some(r))
+                .map(|(n, _)| n.as_str())
+        })
+}
+
 /// The buffs a free cast of `action` can end at its own instant, each
-/// with the path that ends it: the action's own effects, and, when it
+/// with the path that ends it: the action's own effects (removals, and
+/// spends of a pool a buff ends on), and, when it
 /// rolls hit procs ([`crate::simdef::ActionDef::free_cast_procs`]), the
 /// effects of every hit proc that considers it, through every action
 /// such a proc free-casts at once (`cast_action`, or a `delayed_cast`
@@ -3439,7 +3463,11 @@ fn ended_by(simdef: &SimDef, action: &str) -> Vec<(String, String)> {
         let Some(a) = simdef.actions.get(&name) else {
             continue;
         };
-        out.extend(removals(&a.effects).map(|b| (b.to_string(), path.clone())));
+        out.extend(
+            removals(&a.effects)
+                .chain(emptied_ends(simdef, &a.effects))
+                .map(|b| (b.to_string(), path.clone())),
+        );
         if !a.free_cast_procs {
             continue;
         }
@@ -3452,7 +3480,11 @@ fn ended_by(simdef: &SimDef, action: &str) -> Vec<(String, String)> {
                 continue;
             }
             let via = format!("{path} -> proc `{pn}`");
-            out.extend(removals(&p.effects).map(|b| (b.to_string(), via.clone())));
+            out.extend(
+                removals(&p.effects)
+                    .chain(emptied_ends(simdef, &p.effects))
+                    .map(|b| (b.to_string(), via.clone())),
+            );
             let casts = p.effects.iter().filter_map(|e| match e {
                 EffectDef::CastAction(c) => Some(c.as_str()),
                 EffectDef::DelayedCast(d) if d.after <= 0.0 => Some(d.action.as_str()),
