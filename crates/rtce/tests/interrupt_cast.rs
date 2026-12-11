@@ -221,13 +221,51 @@ fn a_landing_cooldown_stays_unarmed() {
 #[test]
 fn the_key_parses_and_round_trips() {
     let e: EffectDef = serde_json::from_str(STOP).unwrap();
-    assert_eq!(e, EffectDef::InterruptCast(InterruptCast { refund: false }));
+    assert_eq!(
+        e,
+        EffectDef::InterruptCast(InterruptCast {
+            refund: false,
+            actions: Vec::new()
+        })
+    );
     let e: EffectDef = serde_json::from_str(REFUND).unwrap();
-    assert_eq!(e, EffectDef::InterruptCast(InterruptCast { refund: true }));
+    assert_eq!(
+        e,
+        EffectDef::InterruptCast(InterruptCast {
+            refund: true,
+            actions: Vec::new()
+        })
+    );
     let back: EffectDef = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
     assert_eq!(back, e);
     let bad = serde_json::from_str::<EffectDef>(r#"{ "interrupt_cast": { "refnud": true } }"#)
         .unwrap_err()
         .to_string();
     assert!(bad.contains("refnud"), "{bad}");
+}
+
+/// `actions` limits it to the casts named: `only: ["ray"]` leaves the
+/// bolt begun at 1 alone (it lands at 2, then 3 and 4, as with no
+/// effect), while `only: ["bolt"]` cuts it as before.
+#[test]
+fn actions_limits_what_it_interrupts() {
+    let ray_only = r#"{ "interrupt_cast": { "actions": ["ray"] } }"#;
+    let s = run(&def(1.5, ray_only, "", ""), BOLTS, 4.5);
+    assert_eq!(at(&s.lands), [2.0, 3.0, 4.0]);
+    assert_eq!(s.cancels, []);
+    let bolt_only = r#"{ "interrupt_cast": { "actions": ["bolt"] } }"#;
+    let s = run(&def(1.5, bolt_only, "", ""), BOLTS, 4.5);
+    assert_eq!(at(&s.lands), [3.0, 4.0]);
+}
+
+/// An unknown action in `actions` fails closed at compile, naming the
+/// owner.
+#[test]
+fn an_unknown_action_fails_closed() {
+    let bad = r#"{ "interrupt_cast": { "actions": ["blot"] } }"#;
+    let e = try_run(&def(1.5, bad, "", ""), BOLTS, 4.5).err().unwrap();
+    assert!(
+        e.contains("action `stop`: unknown action `blot` in an `interrupt_cast` effect"),
+        "{e}"
+    );
 }

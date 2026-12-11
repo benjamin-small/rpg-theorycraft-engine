@@ -36,8 +36,9 @@ until then, per semver's "anything goes" pre-1.0 clause).
   No damage, gain, effects or procs of the rest; a `cooldown_from:
   landing` cooldown stays unarmed; no `channel_lag` follows. Counted in
   `cancelled`, traced as a `CastCancelled` with an empty replacement;
-  `refund` gives back the cast-start cost. With nothing in flight it does
-  nothing. A pending landing is guarded by a cast generation, so the
+  `refund` gives back the cast-start cost; `actions` limits it to casts
+  of the actions named (an unknown one is a compile error). With nothing
+  in flight it does nothing. A pending landing is guarded by a cast generation, so the
   stale one lands nothing. Pinned by `tests/interrupt_cast.rs`.
   SimulationCraft's Void Metamorphosis: the form ending interrupts the
   cast in progress.

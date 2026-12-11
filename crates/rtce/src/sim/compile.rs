@@ -664,12 +664,22 @@ pub enum CompiledEffect {
     /// Take from a resource as the entry at this index in
     /// [`SimPlan::spends`] says (see [`crate::simdef::EffectDef::Spend`]).
     Spend(usize),
-    /// Stop the actor's in-flight cast, giving back its cost when
-    /// `refund` (see [`crate::simdef::EffectDef::InterruptCast`]).
-    InterruptCast {
-        /// [`crate::simdef::InterruptCast::refund`].
-        refund: bool,
-    },
+    /// Stop the actor's in-flight cast as the entry at this index in
+    /// [`SimPlan::interrupts`] says (see
+    /// [`crate::simdef::EffectDef::InterruptCast`]).
+    InterruptCast(usize),
+}
+
+/// One compiled [`crate::simdef::EffectDef::InterruptCast`]. Indexed by
+/// [`CompiledEffect::InterruptCast`].
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub struct CompiledInterrupt {
+    /// [`crate::simdef::InterruptCast::refund`].
+    pub refund: bool,
+    /// Indices into [`SimPlan::actions`] of the casts it interrupts;
+    /// empty: any.
+    pub actions: Vec<usize>,
 }
 
 /// One compiled [`crate::simdef::EffectDef::Spend`]: the resource it
@@ -951,6 +961,9 @@ pub struct SimPlan {
     /// segment and proc, compiled, in compile order (actions with their
     /// segments, then procs). Indexed by [`CompiledEffect::Spend`].
     pub spends: Vec<CompiledSpend>,
+    /// Every [`crate::simdef::EffectDef::InterruptCast`] entry, compiled,
+    /// in compile order. Indexed by [`CompiledEffect::InterruptCast`].
+    pub interrupts: Vec<CompiledInterrupt>,
     /// Swing timers ([`crate::simdef::SimDef::swings`]), compiled, in
     /// name-sorted order.
     pub swings: Vec<CompiledSwing>,
@@ -1883,7 +1896,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     EffectDef::Spend(x) => {
                         check_spend(&format!("action `{name}` segment {i}"), x, simdef)?;
                     }
-                    EffectDef::InterruptCast(_) => {}
+                    EffectDef::InterruptCast(x) => {
+                        check_interrupt(&format!("action `{name}` segment {i}"), x, simdef)?;
+                    }
                     EffectDef::RemoveInstance(x) => {
                         check_instance_removal(&format!("action `{name}` segment {i}"), x, simdef)?;
                     }
@@ -1945,7 +1960,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 EffectDef::Spend(x) => {
                     check_spend(&format!("action `{name}`"), x, simdef)?;
                 }
-                EffectDef::InterruptCast(_) => {}
+                EffectDef::InterruptCast(x) => {
+                    check_interrupt(&format!("action `{name}`"), x, simdef)?;
+                }
                 EffectDef::RemoveInstance(x) => {
                     check_instance_removal(&format!("action `{name}`"), x, simdef)?;
                 }
@@ -2169,7 +2186,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 EffectDef::Spend(x) => {
                     check_spend(&format!("proc `{name}`"), x, simdef)?;
                 }
-                EffectDef::InterruptCast(_) => {}
+                EffectDef::InterruptCast(x) => {
+                    check_interrupt(&format!("proc `{name}`"), x, simdef)?;
+                }
                 EffectDef::RemoveInstance(x) => {
                     check_instance_removal(&format!("proc `{name}`"), x, simdef)?;
                 }
@@ -2477,6 +2496,14 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             });
             Ok(CompiledEffect::Spend(spends.len() - 1))
         };
+    let mut interrupts: Vec<CompiledInterrupt> = Vec::new();
+    let mut interrupting = |x: &crate::simdef::InterruptCast| -> CompiledEffect {
+        interrupts.push(CompiledInterrupt {
+            refund: x.refund,
+            actions: x.actions.iter().map(|a| action_index(a)).collect(),
+        });
+        CompiledEffect::InterruptCast(interrupts.len() - 1)
+    };
     let mut actions = Vec::new();
     for (name, a) in &simdef.actions {
         let cast_time = match &a.cast_time {
@@ -2519,9 +2546,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                             extension(x, format!("action `{name}` segment {i}"))?
                         }
                         EffectDef::Spend(x) => spending(x, format!("action `{name}` segment {i}"))?,
-                        EffectDef::InterruptCast(x) => {
-                            CompiledEffect::InterruptCast { refund: x.refund }
-                        }
+                        EffectDef::InterruptCast(x) => interrupting(x),
                         EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                             unreachable!("free casts on a segment rejected above")
                         }
@@ -2583,9 +2608,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         },
                         EffectDef::ExtendBuff(x) => extension(x, format!("action `{name}`"))?,
                         EffectDef::Spend(x) => spending(x, format!("action `{name}`"))?,
-                        EffectDef::InterruptCast(x) => {
-                            CompiledEffect::InterruptCast { refund: x.refund }
-                        }
+                        EffectDef::InterruptCast(x) => interrupting(x),
                         EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                             unreachable!("free casts on an action rejected above")
                         }
@@ -2928,9 +2951,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         },
                         EffectDef::ExtendBuff(x) => extension(x, format!("proc `{name}`"))?,
                         EffectDef::Spend(x) => spending(x, format!("proc `{name}`"))?,
-                        EffectDef::InterruptCast(x) => {
-                            CompiledEffect::InterruptCast { refund: x.refund }
-                        }
+                        EffectDef::InterruptCast(x) => interrupting(x),
                         EffectDef::DelayedCast(d) => {
                             delayed_casts.push(CompiledDelayedCast {
                                 action: action_index(&d.action),
@@ -3286,6 +3307,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         delayed_casts,
         extensions,
         spends,
+        interrupts,
         swings,
         impact_scales,
         tick_scales,
@@ -3449,6 +3471,23 @@ fn effect_key(e: &EffectDef) -> &'static str {
         EffectDef::Spend(_) => "spend",
         EffectDef::InterruptCast(_) => "interrupt_cast",
     }
+}
+
+/// Validate an [`crate::simdef::EffectDef::InterruptCast`] entry of
+/// `owner`: every action it names must exist.
+fn check_interrupt(
+    owner: &str,
+    x: &crate::simdef::InterruptCast,
+    simdef: &SimDef,
+) -> Result<(), PlanError> {
+    for a in &x.actions {
+        if !simdef.actions.contains_key(a) {
+            return Err(PlanError {
+                what: format!("{owner}: unknown action `{a}` in an `interrupt_cast` effect"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Validate an [`crate::simdef::EffectDef::Spend`] entry of `owner`

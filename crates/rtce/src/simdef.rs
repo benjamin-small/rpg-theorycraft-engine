@@ -3919,6 +3919,26 @@ pub struct InterruptCast {
     /// nothing re-applies a buff its cost ended.
     #[serde(default)]
     pub refund: bool,
+    /// Interrupt only a cast of one of these actions; any other cast in
+    /// flight goes on (SimulationCraft's Void Metamorphosis ending
+    /// interrupts Predator's Wake and Devour, while a Collapsing Star
+    /// being cast finishes).
+    ///
+    /// # Default
+    ///
+    /// Empty: whatever cast is in flight.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Resolved at `sim::compile`: an unknown action is a compile error
+    /// naming the owner. Checked against the in-flight cast where the
+    /// effect runs.
+    ///
+    /// # Interactions
+    ///
+    /// See [`EffectDef::InterruptCast`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
 }
 
 /// The payload of [`EffectDef::Spend`]: which resource, and how much.

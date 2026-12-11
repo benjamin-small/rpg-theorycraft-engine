@@ -3586,7 +3586,7 @@ impl<'a> Sim<'a, '_> {
                 }
                 CompiledEffect::ExtendBuff(ei) => self.extend_buff(ei)?,
                 CompiledEffect::Spend(si) => self.spend(si)?,
-                CompiledEffect::InterruptCast { refund } => self.interrupt_cast(refund)?,
+                CompiledEffect::InterruptCast(ii) => self.interrupt_cast(ii)?,
                 // `sim::compile` rejects a `cast_action` effect on an
                 // action (an action free-casting an action reopens the
                 // A→B→A recursion the free-cast guard closed), so no
@@ -3741,11 +3741,15 @@ impl<'a> Sim<'a, '_> {
     /// replacement, clear the in-flight state (a pending `landing`
     /// cooldown and cast-start snapshot included), count it in
     /// `cancelled` and, with `refund`, give back what the cast paid at
-    /// its start. The GCD runs on.
-    fn interrupt_cast(&mut self, refund: bool) -> Result<(), PlanError> {
+    /// its start. The GCD runs on. A cast its `actions` list leaves out
+    /// goes on.
+    fn interrupt_cast(&mut self, ii: usize) -> Result<(), PlanError> {
         if !self.mid_cast {
             return Ok(());
         }
+        let sim_plan = self.sim_plan;
+        let x = &sim_plan.interrupts[ii];
+        let refund = x.refund;
         let now = self.time;
         if self.in_cast {
             return Err(PlanError {
@@ -3760,6 +3764,9 @@ impl<'a> Sim<'a, '_> {
             // its next start: nothing pending to interrupt.
             return Ok(());
         };
+        if !x.actions.is_empty() && !x.actions.contains(&action) {
+            return Ok(());
+        }
         self.cast_generation += 1;
         if let Some(cast_id) = self.in_flight_trace_id {
             self.emit(SimEventKind::CastCancelled {
@@ -6944,7 +6951,7 @@ impl<'a> Sim<'a, '_> {
                 }
                 CompiledEffect::ExtendBuff(ei) => self.extend_buff(ei)?,
                 CompiledEffect::Spend(si) => self.spend(si)?,
-                CompiledEffect::InterruptCast { refund } => self.interrupt_cast(refund)?,
+                CompiledEffect::InterruptCast(ii) => self.interrupt_cast(ii)?,
                 CompiledEffect::DelayedCast(di) => {
                     let d = sim_plan.delayed_casts[di];
                     self.schedule(
