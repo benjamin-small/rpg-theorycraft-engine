@@ -1765,8 +1765,9 @@ struct Sim<'a, 'sink> {
     /// [`Sim::try_cancel`] at a non-last segment boundary. `None` before
     /// the first rotation cast.
     cast_rule: Option<usize>,
-    /// Per rule ([`crate::simdef::Rule::line_cd`]): when it may next
-    /// begin a cast. `-inf` for a rule that has none or has not cast.
+    /// Per `line_cd` timer ([`crate::simdef::Rule::line_cd`], one a
+    /// rule or a [`crate::simdef::Rule::line_cd_group`]): when its rules
+    /// may next begin a cast. `-inf` before any arms it.
     line_ready_at: Vec<f64>,
     /// The rotation cast in flight and when its in-flight part lands
     /// (the cast's completion, or for a segmented cast its in-flight
@@ -1993,7 +1994,7 @@ impl<'a> Sim<'a, '_> {
             chain_carry: 0,
             chain_instant: (f64::NAN, 0),
             cast_rule: None,
-            line_ready_at: vec![f64::NEG_INFINITY; sim_plan.rules.len()],
+            line_ready_at: vec![f64::NEG_INFINITY; sim_plan.line_cd_timers],
             pending_snapshot: None,
             impact_deposits: Vec::new(),
             last_impact: 0,
@@ -5133,8 +5134,8 @@ impl<'a> Sim<'a, '_> {
         }
         // A channel's lag holds every rule, on or off the GCD.
         .max(self.lag_until)
-        // So does the rule's own `line_cd`, for this rule alone.
-        .max(self.line_ready_at[ridx]);
+        // So does the rule's `line_cd` timer (its own, or its group's).
+        .max(self.line_ready_at[sim_plan.rules[ridx].line_cd_slot]);
         let words = sim_plan.segments_done_slot;
         let live_words = cancel_scan.then(|| {
             let live = [self.scratch.slots[words], self.scratch.slots[words + 1]];
@@ -5435,8 +5436,9 @@ impl<'a> Sim<'a, '_> {
         let now = self.time;
         // Every caller begins a rule's cast: arm its `line_cd`.
         if let Some(r) = self.cast_rule {
-            if let Some(cd) = self.sim_plan.rules[r].line_cd {
-                self.line_ready_at[r] = now + cd;
+            let rule = &self.sim_plan.rules[r];
+            if let Some(cd) = rule.line_cd {
+                self.line_ready_at[rule.line_cd_slot] = now + cd;
             }
         }
         self.refresh_time_varying_slots();
@@ -8203,6 +8205,7 @@ mod tests {
                 chain_if: None,
                 chain_group: None,
                 line_cd: None,
+                line_cd_group: None,
                 set: None,
                 extra: Default::default(),
                 action: "filler".into(),
@@ -8341,6 +8344,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -8435,6 +8439,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "spender".into(),
@@ -8503,6 +8508,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "nova".into(),
@@ -8611,6 +8617,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "spender".into(),
@@ -8625,6 +8632,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "generator".into(),
@@ -8699,6 +8707,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "beam".into(),
@@ -8892,6 +8901,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "charge_gen".into(),
@@ -8906,6 +8916,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -8997,6 +9008,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "spam".into(),
@@ -9118,6 +9130,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "spender".into(),
@@ -9287,6 +9300,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "empower".into(),
@@ -9301,6 +9315,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "filler".into(),
@@ -9415,6 +9430,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "a".into(),
@@ -9504,6 +9520,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "instant_nop".into(),
@@ -9680,6 +9697,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "empower".into(),
@@ -9694,6 +9712,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "filler".into(),
@@ -9791,6 +9810,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "spam".into(),
@@ -9899,6 +9919,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "filler".into(),
@@ -10060,6 +10081,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -10198,6 +10220,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -10547,6 +10570,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "spam".into(),
@@ -10675,6 +10699,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "spam".into(),
@@ -10791,6 +10816,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "trigger".into(),
@@ -10874,6 +10900,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "spam".into(),
@@ -10958,6 +10985,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "spam".into(),
@@ -11198,6 +11226,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -11375,6 +11404,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "strike".into(),
@@ -12031,6 +12061,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -12162,6 +12193,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "spend".into(),
@@ -12595,6 +12627,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "charge_gen".into(),
@@ -12609,6 +12642,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "nuke".into(),
@@ -12623,6 +12657,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "filler".into(),
@@ -12770,6 +12805,7 @@ mod tests {
                 chain_if: None,
                 chain_group: None,
                 line_cd: None,
+                line_cd_group: None,
                 set: None,
                 extra: Default::default(),
                 action: action.into(),
@@ -12788,6 +12824,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "charge_gen".into(),
@@ -12804,6 +12841,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "filler".into(),
@@ -13232,6 +13270,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "opener".into(),
@@ -13246,6 +13285,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "filler".into(),
@@ -14185,6 +14225,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: action.into(),
@@ -15443,6 +15484,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "a".into(),
@@ -15457,6 +15499,7 @@ mod tests {
                         chain_if: None,
                         chain_group: None,
                         line_cd: None,
+                        line_cd_group: None,
                         set: None,
                         extra: Default::default(),
                         action: "b".into(),
@@ -16051,6 +16094,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "filler".into(),
@@ -18988,6 +19032,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "venom".into(),
@@ -19221,6 +19266,7 @@ mod tests {
                             chain_if: None,
                             chain_group: None,
                             line_cd: None,
+                            line_cd_group: None,
                             set: None,
                             extra: Default::default(),
                             action: "venom".into(),
@@ -19235,6 +19281,7 @@ mod tests {
                             chain_if: None,
                             chain_group: None,
                             line_cd: None,
+                            line_cd_group: None,
                             set: None,
                             extra: Default::default(),
                             action: "filler".into(),
@@ -19355,6 +19402,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "shout".into(),
@@ -23688,6 +23736,52 @@ mod tests {
                 { "action": "a", "when": "time < 2" },
                 { "action": "b" } ] }"#;
             assert_eq!(casts(rot, 10.0), (4, 6));
+        }
+
+        /// Rules sharing a `line_cd_group` share one timer (SimC's one
+        /// line reached from two call sites): rules 0 and 1 both cast `a`
+        /// with line_cd 3, so `a` at 0, 3, 6, 9 and `b` fills. Timed
+        /// apart, rule 1 would cast `a` at 1, 4, 7 too: (7, 3).
+        #[test]
+        fn a_line_cd_group_shares_one_timer() {
+            let rot = r#"{ "rules": [
+                { "action": "a", "line_cd": 3, "line_cd_group": "g" },
+                { "action": "a", "line_cd": 3, "line_cd_group": "g" },
+                { "action": "b" } ] }"#;
+            assert_eq!(casts(rot, 10.0), (4, 6));
+            let apart = r#"{ "rules": [
+                { "action": "a", "line_cd": 3, "line_cd_group": "g" },
+                { "action": "a", "line_cd": 3, "line_cd_group": "h" },
+                { "action": "b" } ] }"#;
+            assert_eq!(casts(apart, 10.0), (7, 3));
+        }
+
+        /// A `line_cd_group` needs a `line_cd`, the same one across the
+        /// group; a `set` rule takes none. Each fails closed, naming the
+        /// rule.
+        #[test]
+        fn a_line_cd_group_fails_closed() {
+            let plan = minimal_plan();
+            let simdef: SimDef = serde_json::from_str(AB).unwrap();
+            for (rot, want) in [
+                (
+                    r#"{ "rules": [ { "action": "b" }, { "action": "a", "line_cd_group": "g" } ] }"#,
+                    "rotation rule 1 (action `a`): `line_cd_group` needs a `line_cd`",
+                ),
+                (
+                    r#"{ "rules": [ { "action": "a", "line_cd": 3, "line_cd_group": "g" },
+                        { "action": "b", "line_cd": 2, "line_cd_group": "g" } ] }"#,
+                    "rotation rule 1 (action `b`): `line_cd_group` `g` has line_cd 3 at rule 0, not 2",
+                ),
+                (
+                    r#"{ "variables": { "y": 0 }, "rules": [ { "set": { "var": "y", "value": "1" }, "line_cd_group": "g" } ] }"#,
+                    "rotation rule 0: a `set` rule takes no `line_cd_group`",
+                ),
+            ] {
+                let rot: Rotation = serde_json::from_str(rot).unwrap();
+                let e = sim_compile(&plan, &simdef, &rot).unwrap_err();
+                assert!(e.what.contains(want), "{}", e.what);
+            }
         }
 
         /// A line_cd that is not finite and positive fails closed, naming

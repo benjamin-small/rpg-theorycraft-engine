@@ -4736,12 +4736,23 @@ pub struct Rule {
     ///   in-cast action); read by the rule's gates like a cooldown, so
     ///   the decision's wake time sees it.
     /// - **Interactions:** the rule's own: another rule casting the
-    ///   same action neither arms nor reads it, and the action's own
-    ///   cooldown is unchanged. Must be finite and positive (a
-    ///   positioned compile error otherwise). Each iteration starts with
-    ///   every rule ready.
+    ///   same action neither arms nor reads it (unless they share a
+    ///   [`Rule::line_cd_group`]), and the action's own cooldown is
+    ///   unchanged. Must be finite and positive (a positioned compile
+    ///   error otherwise). Each iteration starts with every rule ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_cd: Option<f64>,
+    /// Rules sharing a `line_cd` timer — SimulationCraft's one action
+    /// line reached through several `call_action_list`s.
+    ///
+    /// - **Default:** absent: the rule's `line_cd` is its own.
+    /// - **Instant:** any rule of the group beginning a cast arms the
+    ///   group's timer; every rule of the group reads it.
+    /// - **Interactions:** needs a [`Rule::line_cd`], the same one in
+    ///   every rule of the group; a `set` rule takes none (positioned
+    ///   compile errors).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_cd_group: Option<String>,
     /// Make this rule a variable assignment instead of a cast —
     /// SimulationCraft's `variable,name=X,value=E` entry: when the
     /// decision scan reaches the rule and its `when` holds, the
@@ -4784,6 +4795,7 @@ impl Rule {
         "chain_if",
         "chain_group",
         "line_cd",
+        "line_cd_group",
         "set",
     ];
 }

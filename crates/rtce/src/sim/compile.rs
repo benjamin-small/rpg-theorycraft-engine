@@ -852,6 +852,10 @@ pub struct CompiledRule {
     /// [`crate::simdef::Rule::line_cd`]: seconds after this rule begins
     /// a cast before it may begin another.
     pub line_cd: Option<f64>,
+    /// The `line_cd` timer this rule arms and reads: its own, or its
+    /// [`crate::simdef::Rule::line_cd_group`]'s (shared). Indexes
+    /// [`SimPlan::line_cd_timers`] slots.
+    pub line_cd_slot: usize,
     /// [`crate::simdef::Rule::set`]: the variable's slot and the compiled
     /// value. A set rule casts nothing: its `action` is `usize::MAX`, so
     /// any cast path that reached it would fail at once.
@@ -984,6 +988,10 @@ pub struct SimPlan {
     /// Rotation rules, compiled, in priority (source) order, with
     /// resolved action indices.
     pub rules: Vec<CompiledRule>,
+    /// How many `line_cd` timers the rules arm: one a rule, but one a
+    /// [`crate::simdef::Rule::line_cd_group`] (see
+    /// [`CompiledRule::line_cd_slot`]).
+    pub line_cd_timers: usize,
     /// Index into the `Plan`'s objective slice for `damage_objective`.
     pub damage_objective: usize,
     /// The coincident-event ordering for the whole run (P8d) —
@@ -1593,6 +1601,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             ("chain_if", rule.chain_if.is_some()),
             ("chain_group", rule.chain_group.is_some()),
             ("line_cd", rule.line_cd.is_some()),
+            ("line_cd_group", rule.line_cd_group.is_some()),
         ];
         if let Some((o, _)) = options.iter().find(|(_, on)| *on) {
             return Err(PlanError {
@@ -1692,6 +1701,48 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     rule.action
                 ),
             });
+        }
+    }
+
+    // `line_cd_group`: shares one timer; needs a `line_cd`, the same
+    // across the group. Each rule gets its timer's slot.
+    let mut line_cd_slots = Vec::with_capacity(rotation.rules.len());
+    let mut groups: BTreeMap<&str, (usize, usize, Option<f64>)> = BTreeMap::new();
+    let mut line_cd_timers = 0usize;
+    for (i, rule) in rotation.rules.iter().enumerate() {
+        let Some(g) = rule.line_cd_group.as_deref() else {
+            line_cd_slots.push(line_cd_timers);
+            line_cd_timers += 1;
+            continue;
+        };
+        if rule.set.is_none() && rule.line_cd.is_none() {
+            return Err(PlanError {
+                what: format!(
+                    "rotation rule {i} (action `{}`): `line_cd_group` needs a `line_cd`",
+                    rule.action
+                ),
+            });
+        }
+        match groups.get(g) {
+            Some(&(slot, first, cd)) => {
+                if rule.line_cd != cd {
+                    return Err(PlanError {
+                        what: format!(
+                            "rotation rule {i} (action `{}`): `line_cd_group` `{g}` has \
+                             line_cd {} at rule {first}, not {}",
+                            rule.action,
+                            cd.unwrap_or(0.0),
+                            rule.line_cd.unwrap_or(0.0)
+                        ),
+                    });
+                }
+                line_cd_slots.push(slot);
+            }
+            None => {
+                groups.insert(g, (line_cd_timers, i, rule.line_cd));
+                line_cd_slots.push(line_cd_timers);
+                line_cd_timers += 1;
+            }
         }
     }
 
@@ -3089,7 +3140,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
     }
 
     let mut rules = Vec::new();
-    for rule in &rotation.rules {
+    for (ri, rule) in rotation.rules.iter().enumerate() {
         // A rule condition is the one place `react.<buff>` is legal.
         syms.react_legal.set(true);
         let when = match &rule.when {
@@ -3167,6 +3218,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             chain_if,
             chain_set,
             line_cd: rule.line_cd,
+            line_cd_slot: line_cd_slots[ri],
         });
     }
 
@@ -3291,6 +3343,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         buffs: syms.react_reads.borrow().iter().copied().collect(),
     });
     Ok(SimPlan {
+        line_cd_timers,
         reaction,
         ev_inexact_removal,
         condition_expected,
@@ -3960,6 +4013,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "frost_nova".into(),
@@ -3974,6 +4028,7 @@ mod tests {
                     chain_if: None,
                     chain_group: None,
                     line_cd: None,
+                    line_cd_group: None,
                     set: None,
                     extra: Default::default(),
                     action: "fireball".into(),
@@ -4056,6 +4111,7 @@ mod tests {
             chain_if: None,
             chain_group: None,
             line_cd: None,
+            line_cd_group: None,
             set: None,
             extra: Default::default(),
             action: "mystery_action".into(),
@@ -4862,6 +4918,7 @@ mod tests {
             chain_if: None,
             chain_group: None,
             line_cd: None,
+            line_cd_group: None,
             set: None,
             extra: Default::default(),
             action: "basic_bolt".into(),
@@ -5451,6 +5508,7 @@ mod tests {
                 chain_if: None,
                 chain_group: None,
                 line_cd: None,
+                line_cd_group: None,
                 set: None,
                 extra: Default::default(),
                 action: "fireball".into(),
