@@ -30,6 +30,14 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `Rule::line_cd_group`: rules naming one group share one `line_cd`
+  timer: any of them beginning a cast arms it, and each reads it.
+  SimulationCraft's one action line reached through several
+  `call_action_list`s (a translator inlines a copy per call site). The
+  group needs a `line_cd`, the same in every rule of it, and a `set` rule
+  takes none: positioned compile errors. Pinned by
+  `sim::exec::tests::line_cd` (two rules of group `g` with line_cd 3:
+  `a` 4 casts in 10 s, `b` 6; in groups `g` and `h`, 7 and 3).
 - `EventDef::unless`: events this one cannot fire with. A `crit` with
   `"unless": ["miss"]` never fires on a hit whose `miss` fired, so
   `on_crit` never sees a missed swing (it rolled apart before, and a
