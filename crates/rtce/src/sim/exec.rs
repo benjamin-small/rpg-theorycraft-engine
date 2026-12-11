@@ -897,6 +897,9 @@ enum Event {
     Impact {
         action: usize,
         crit: CritOutcome,
+        /// The landing's sampled fired mask, for `unless` procs (`None`
+        /// when its hits were sampled apart).
+        mask: Option<u32>,
         hits: f64,
         measured_at: f64,
         cast_id: Option<u64>,
@@ -1574,6 +1577,11 @@ struct DamageMeasure {
     /// `None` in `Mode::MonteCarlo` (the branch is sampled outright) and
     /// for a proc-triggered free cast (which rolls no procs).
     crit_chance: Option<f64>,
+    /// `Mode::Expected` only, and only when a proc has an `unless`
+    /// ([`crate::simdef::ProcDef::unless`]): each event's raw chance for
+    /// one hit ([`crate::plan::Plan::event_chances`]), weighing those
+    /// procs' rolls. `None` otherwise.
+    event_chances: Option<[f64; crate::plan::MAX_EVENTS]>,
     /// The wall-clock instant this measurement was TAKEN — the capture's
     /// `now`, which under `measure: "cast_start"` precedes the completion
     /// (and therefore the proc rolls) by the cast time. Carried so a
@@ -5762,6 +5770,10 @@ impl<'a> Sim<'a, '_> {
         // What the part's sampled crit looked like, for the crit-gated
         // proc rolls (MC only; EV never reads it).
         let mut crit = CritOutcome::Shared(false);
+        // The landing's one sampled fired mask (MC, per_cast crit
+        // sampling): what an `unless` proc is gated on. `None` when the
+        // hits were sampled apart (`Counted`) or nothing was sampled.
+        let mut landing_mask: Option<u32> = None;
         let complete = match part {
             Part::Whole => "at cast complete",
             Part::Segment(_) => "at segment landing",
@@ -5830,6 +5842,7 @@ impl<'a> Sim<'a, '_> {
                             let (dmg, c, mask) =
                                 self.eval_action_damage_sampled(&s.build, &s.phase, d.hits)?;
                             crit = CritOutcome::Shared(c);
+                            landing_mask = Some(mask);
                             mask_hits[mask as usize] += d.hits;
                             dmg
                         }
@@ -5912,7 +5925,7 @@ impl<'a> Sim<'a, '_> {
         if self.rng.is_some() {
             let always = CritOutcome::Shared(true);
             if first {
-                self.roll_procs_mc(Trigger::OnCast, always, action, None)?;
+                self.roll_procs_mc(Trigger::OnCast, always, None, action, None)?;
             }
             if let Some(d) = damage_measure {
                 let travel = self.sim_plan.actions[action].travel;
@@ -5921,6 +5934,7 @@ impl<'a> Sim<'a, '_> {
                     let impact = Event::Impact {
                         action,
                         crit,
+                        mask: landing_mask,
                         hits: d.hits,
                         measured_at: d.measured_at,
                         cast_id: self.traced_cast_id(),
@@ -5928,7 +5942,7 @@ impl<'a> Sim<'a, '_> {
                     };
                     self.schedule(self.time + travel, impact)?;
                 } else {
-                    self.roll_hit_procs_mc(crit, action, d)?;
+                    self.roll_hit_procs_mc(crit, landing_mask, action, d)?;
                 }
             }
         } else {
@@ -6132,11 +6146,21 @@ impl<'a> Sim<'a, '_> {
             } else {
                 None
             };
+            let event_chances =
+                if needs_crit_chance && self.rng.is_none() && self.sim_plan.any_proc_unless {
+                    let mut out = [0.0; crate::plan::MAX_EVENTS];
+                    self.plan
+                        .event_chances(&build, &phase, &mut self.scratch.eval, &mut out)?;
+                    Some(out)
+                } else {
+                    None
+                };
             (
                 build,
                 Some(DamageMeasure {
                     hits,
                     crit_chance,
+                    event_chances,
                     measured_at: now,
                     part,
                 }),
@@ -6493,6 +6517,24 @@ impl<'a> Sim<'a, '_> {
             if !self.proc_considers(pi, action) {
                 continue;
             }
+            // `unless`: this proc's own weight, the probability the hit's
+            // outcome qualifies AND none of its named events fired.
+            // Hits sampled apart (MC's `Counted`) fail closed here too,
+            // whatever the trigger, so both modes accept the same configs.
+            let weight = if self.sim_plan.procs[pi].unless == 0 {
+                weight
+            } else {
+                let sampled_apart = match measure {
+                    Some(d) => self.per_hit_sample_count(action, d)?.is_some(),
+                    None => true,
+                };
+                match measure.and_then(|d| d.event_chances) {
+                    Some(chances) if !sampled_apart => {
+                        CritWeight::Shared(self.unless_weight(pi, trigger, &chances))
+                    }
+                    _ => return Err(self.unless_unsampled(pi, action)),
+                }
+            };
             // Before the ICD gate, so a per_hit/fractional-hits config
             // contradiction surfaces on the FIRST qualifying cast, not
             // whenever the ICD happens to be open.
@@ -6568,6 +6610,48 @@ impl<'a> Sim<'a, '_> {
             }
         }
         Ok(())
+    }
+
+    /// EV weight of `unless` proc `pi`'s roll on `trigger` (see
+    /// [`crate::simdef::ProcDef::unless`]), from one hit's raw event
+    /// `chances`. The named events have no `unless` of their own
+    /// (compile), so each fires at its own chance, independently, and
+    /// "none of a set fired" is the product of their complements.
+    /// `on_crit`: the crit's raw chance times "none fired" over the named
+    /// events together with the crit's own `unless` events (zero if the
+    /// crit itself is named); `on_non_crit`: the `on_hit` weight minus the
+    /// `on_crit` one.
+    fn unless_weight(&self, pi: usize, trigger: Trigger, chances: &[f64]) -> f64 {
+        let unless = self.sim_plan.procs[pi].unless;
+        let none = |bits: u32| -> f64 {
+            (0..crate::plan::MAX_EVENTS)
+                .filter(|i| bits & (1 << i) != 0)
+                .map(|i| 1.0 - chances[i])
+                .product()
+        };
+        let on_crit = || match self.plan.event_index("crit") {
+            None => 0.0,
+            Some(c) if unless & (1 << c) != 0 => 0.0,
+            Some(c) => chances[c] * none(unless | self.plan.event_unless(c)),
+        };
+        match trigger {
+            Trigger::OnCrit => on_crit(),
+            Trigger::OnNonCrit => (none(unless) - on_crit()).max(0.0),
+            _ => none(unless),
+        }
+    }
+
+    /// The positioned error for `unless` proc `pi` on a hit of `action`
+    /// that kept no one sampled mask (hits sampled apart under a per_hit
+    /// `crit_rolls`).
+    fn unless_unsampled(&self, pi: usize, action: usize) -> PlanError {
+        PlanError {
+            what: format!(
+                "proc `{}` has an `unless`, but `{}` at t={} samples its hits apart \
+                 (crit_rolls per_hit), so there is no one outcome to exclude",
+                self.sim_plan.procs[pi].name, self.sim_plan.actions[action].name, self.time
+            ),
+        }
     }
 
     /// Fold proc `pi`'s roll (`trigger`, its resolved [`ProcRolls`], the
@@ -6820,6 +6904,7 @@ impl<'a> Sim<'a, '_> {
         &mut self,
         trigger: Trigger,
         outcome: CritOutcome,
+        mask: Option<u32>,
         action: usize,
         measure: Option<&DamageMeasure>,
     ) -> Result<(), PlanError> {
@@ -6833,6 +6918,16 @@ impl<'a> Sim<'a, '_> {
             }
             if !self.proc_considers(pi, action) {
                 continue;
+            }
+            // `unless`: an excluded hit is no event for this proc — no
+            // ICD check, no draw (like a filtered-out cast).
+            let unless = self.sim_plan.procs[pi].unless;
+            if unless != 0 {
+                match mask {
+                    Some(m) if m & unless != 0 => continue,
+                    Some(_) => {}
+                    None => return Err(self.unless_unsampled(pi, action)),
+                }
             }
             // Before the ICD gate — see `roll_procs_ev`.
             let rolls = match outcome {
@@ -7018,7 +7113,13 @@ impl<'a> Sim<'a, '_> {
     /// entry.
     fn roll_start_procs(&mut self, action: usize) -> Result<(), PlanError> {
         if self.rng.is_some() {
-            self.roll_procs_mc(Trigger::OnStart, CritOutcome::Shared(true), action, None)
+            self.roll_procs_mc(
+                Trigger::OnStart,
+                CritOutcome::Shared(true),
+                None,
+                action,
+                None,
+            )
         } else {
             self.roll_procs_ev(Trigger::OnStart, CritWeight::Shared(1.0), action, None)?;
             self.log_expected_rolls(CritModel::None)
@@ -7031,26 +7132,34 @@ impl<'a> Sim<'a, '_> {
     fn roll_hit_procs_mc(
         &mut self,
         crit: CritOutcome,
+        mask: Option<u32>,
         action: usize,
         d: &DamageMeasure,
     ) -> Result<(), PlanError> {
-        self.roll_procs_mc(Trigger::OnHit, CritOutcome::Shared(true), action, Some(d))?;
-        self.roll_procs_mc(Trigger::OnCrit, crit, action, Some(d))?;
+        self.roll_procs_mc(
+            Trigger::OnHit,
+            CritOutcome::Shared(true),
+            mask,
+            action,
+            Some(d),
+        )?;
+        self.roll_procs_mc(Trigger::OnCrit, crit, mask, action, Some(d))?;
         // The non-crit gate is the complement of the SAME outcome.
         let non_crit = match crit {
             CritOutcome::Shared(b) => CritOutcome::Shared(!b),
             counted @ CritOutcome::Counted { .. } => counted,
         };
-        self.roll_procs_mc(Trigger::OnNonCrit, non_crit, action, Some(d))
+        self.roll_procs_mc(Trigger::OnNonCrit, non_crit, mask, action, Some(d))
     }
 
     /// [`Event::Impact`]: a travelling cast's held bank deposits are
     /// made (`impact_scale`), then its hit procs roll, all traced under
-    /// the landing cast's id.
+    /// the landing cast's id — against the crit outcome and fired mask
+    /// sampled at its landing (the mask gates `unless` procs).
     fn impact(
         &mut self,
         action: usize,
-        crit: CritOutcome,
+        (crit, mask): (CritOutcome, Option<u32>),
         hits: f64,
         measured_at: f64,
         cast_id: Option<u64>,
@@ -7066,10 +7175,11 @@ impl<'a> Sim<'a, '_> {
         let d = DamageMeasure {
             hits,
             crit_chance: None,
+            event_chances: None,
             measured_at,
             part: Part::Whole,
         };
-        self.roll_hit_procs_mc(crit, action, &d)?;
+        self.roll_hit_procs_mc(crit, mask, action, &d)?;
         if let Some(trace) = &mut self.trace {
             trace.cast_id = outer;
         }
@@ -7137,7 +7247,7 @@ impl<'a> Sim<'a, '_> {
         // it): the damage is sampled like a landing's, and its outcome
         // feeds the hit procs below.
         let sampled = self.sim_plan.actions[action].free_cast_procs && self.rng.is_some();
-        let mut rolled: Option<(bool, f64)> = None;
+        let mut rolled: Option<(bool, f64, u32)> = None;
         if let Some(s) = &snap {
             if let Some(d) = &s.damage {
                 let hits = d.hits * scale;
@@ -7156,7 +7266,7 @@ impl<'a> Sim<'a, '_> {
                     let mut mask_hits = [0.0f64; 1 << crate::plan::MAX_EVENTS];
                     mask_hits[mask as usize] += hits;
                     self.bank_deposits(action, &s.build, &s.phase, Some(&mask_hits), hits, None)?;
-                    rolled = Some((c, d.hits));
+                    rolled = Some((c, d.hits, mask));
                     dmg
                 } else {
                     let dmg = self.eval_action_damage(&s.build, &s.phase, hits)?;
@@ -7183,19 +7293,20 @@ impl<'a> Sim<'a, '_> {
                     .as_ref()
                     .and_then(|s| s.damage.as_ref())
                     .map(|d| d.hits * scale),
-                crit: rolled.map(|(critical, _)| SimCrit::Shared { critical }),
+                crit: rolled.map(|(critical, _, _)| SimCrit::Shared { critical }),
             });
         }
         // Under THIS free cast's own world — see the doc comment.
         self.apply_action_buffs(action, Part::Whole, snap.as_ref())?;
-        if let Some((critical, hits)) = rolled {
+        if let Some((critical, hits, mask)) = rolled {
             let d = DamageMeasure {
                 hits,
                 crit_chance: None,
+                event_chances: None,
                 measured_at: now,
                 part: Part::Whole,
             };
-            self.roll_hit_procs_mc(CritOutcome::Shared(critical), action, &d)?;
+            self.roll_hit_procs_mc(CritOutcome::Shared(critical), Some(mask), action, &d)?;
         }
         if let Some(trace) = &mut self.trace {
             trace.cast_id = parent_cast_id;
@@ -7768,11 +7879,12 @@ impl<'a> Sim<'a, '_> {
                 Event::Impact {
                     action,
                     crit,
+                    mask,
                     hits,
                     measured_at,
                     cast_id,
                     deposits,
-                } => self.impact(action, crit, hits, measured_at, cast_id, deposits)?,
+                } => self.impact(action, (crit, mask), hits, measured_at, cast_id, deposits)?,
                 Event::BankTick { buff, generation } => {
                     decide = self.bank_tick(buff, generation)?;
                 }
@@ -8312,6 +8424,7 @@ mod tests {
                 extra: Default::default(),
                 rolls: None,
                 seen: None,
+                unless: Vec::new(),
                 trigger: Trigger::OnCast,
                 chance: "1".into(),
                 icd,
@@ -8866,6 +8979,7 @@ mod tests {
                 extra: Default::default(),
                 rolls: None,
                 seen: None,
+                unless: Vec::new(),
                 trigger: Trigger::OnCast,
                 chance: pulse_chance.into(),
                 icd: pulse_icd,
@@ -9268,6 +9382,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 10.0,
@@ -9665,6 +9780,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 10.0,
@@ -10294,6 +10410,7 @@ mod tests {
                 extra: Default::default(),
                 rolls: None,
                 seen: None,
+                unless: Vec::new(),
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
                 icd: 0.0,
@@ -10361,6 +10478,7 @@ mod tests {
                 extra: Default::default(),
                 rolls: None,
                 seen: None,
+                unless: Vec::new(),
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
                 icd: 4.0,
@@ -10431,6 +10549,7 @@ mod tests {
                 extra: Default::default(),
                 rolls: None,
                 seen: None,
+                unless: Vec::new(),
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
                 icd: 5.0,
@@ -10539,6 +10658,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCrit,
                     chance: "1".into(),
                     icd: 0.0,
@@ -10668,6 +10788,7 @@ mod tests {
                         extra: Default::default(),
                         rolls: None,
                         seen: None,
+                        unless: Vec::new(),
                         trigger: Trigger::OnCrit,
                         chance: "1".into(),
                         icd: 0.0,
@@ -10785,6 +10906,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 0.0,
@@ -11036,6 +11158,7 @@ mod tests {
                 extra: Default::default(),
                 rolls: None,
                 seen: None,
+                unless: Vec::new(),
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
                 icd: 0.0,
@@ -11179,6 +11302,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 0.0,
@@ -11194,6 +11318,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     // Reads sim state `a_cast` moves in this same batch.
                     chance: "casts.ping".into(),
@@ -11358,6 +11483,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnHit,
                     chance: "1".into(),
                     icd: 100.0, // fires on the first hit only
@@ -11373,6 +11499,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCrit,
                     chance: "1".into(),
                     icd: 0.0,
@@ -12030,6 +12157,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 100.0,
@@ -12162,6 +12290,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 0.0,
@@ -13063,6 +13192,7 @@ mod tests {
                 extra: Default::default(),
                 rolls: None,
                 seen: None,
+                unless: Vec::new(),
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
                 icd: 4.0,
@@ -13235,6 +13365,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: chance.into(),
                     icd: 0.0,
@@ -13326,6 +13457,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "time >= 10".into(),
                     icd: 0.0,
@@ -14519,6 +14651,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "buff.window".into(),
                     icd: 0.0,
@@ -14717,6 +14850,7 @@ mod tests {
                             extra: Default::default(),
                             rolls: None,
                             seen: None,
+                            unless: Vec::new(),
                             trigger: Trigger::OnCast,
                             chance: "1".into(),
                             icd: 0.0,
@@ -15034,6 +15168,7 @@ mod tests {
                         extra: Default::default(),
                         rolls: None,
                         seen: None,
+                        unless: Vec::new(),
                         trigger: Trigger::OnCast,
                         chance: "1".into(),
                         icd,
@@ -15123,6 +15258,7 @@ mod tests {
                         extra: Default::default(),
                         rolls: None,
                         seen: None,
+                        unless: Vec::new(),
                         trigger: Trigger::OnHit,
                         chance: chance.into(),
                         icd: 0.0,
@@ -15373,6 +15509,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
                     icd: 1000.0,
@@ -15449,6 +15586,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger,
                     chance: chance.into(),
                     icd: 0.0,
@@ -16059,6 +16197,7 @@ mod tests {
                     extra: Default::default(),
                     rolls: None,
                     seen: None,
+                    unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "time == 1".into(),
                     icd: 0.0,
@@ -19244,6 +19383,7 @@ mod tests {
                         extra: Default::default(),
                         rolls: None,
                         seen: None,
+                        unless: Vec::new(),
                         trigger: Trigger::OnCast,
                         chance: "time == 2".into(),
                         icd: 0.0,

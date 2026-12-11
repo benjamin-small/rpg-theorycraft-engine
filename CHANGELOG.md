@@ -30,6 +30,25 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `ProcDef::unless`: damage events a proc cannot roll with. A hit whose
+  sampled outcome fired any named event presents the proc no roll, so
+  `"unless": ["miss"]` keeps an `on_hit` proc to landed hits (an attack
+  table's miss). Monte Carlo gates on the landing's fired mask before
+  the ICD check and the draw (no draw for an excluded hit), and a
+  travelling cast's impact uses the mask sampled at its landing.
+  Expected value weighs the roll by the chance the trigger's outcome
+  holds and no named event fired: `on_hit` the product of `(1 − p)`
+  over the named events, `on_crit` the crit's raw chance times that
+  product over the named events and the crit's own `unless` events,
+  `on_non_crit` the difference. Fail closed at compile: an unknown event,
+  an event with an `unless` of its own, a non-hit trigger, and a proc
+  applying an `ev_uptime: expected` buff; at run time, hits sampled apart
+  (`crit_rolls: "per_hit"` with several hits), naming the proc and action.
+  Pinned by `tests/proc_unless.rs` (miss 100: `on_hit` unless miss 0 of 4
+  bolts; EV crit 50 miss 50: 4 / 2 / 2 of 8 for on_hit / on_crit /
+  on_non_crit; MC 50 / 25 / 25 of 100; on_crit unless block with the
+  crit unless miss: 2 of 8). SimulationCraft's auto attack procs that
+  need a landed swing (Windfury, Flametongue, Maelstrom Weapon).
 - `Rule::line_cd_group`: rules naming one group share one `line_cd`
   timer: any of them beginning a cast arms it, and each reads it.
   SimulationCraft's one action line reached through several
