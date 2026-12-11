@@ -1050,6 +1050,9 @@ fn gates_pass_now(cooldown_ready_at: f64, afford: Afford, now: f64) -> bool {
 /// Per-action runtime state.
 struct ActionRt {
     cooldown_ready_at: f64,
+    /// A `cooldown_from: landing` cast's cooldown, evaluated at its
+    /// start and armed at its landing ([`crate::simdef::ActionDef::cooldown_from`]).
+    cooldown_pending: Option<f64>,
     casts: u64,
     /// Casts of this action cut short by a player cancel (slice 5) —
     /// [`ActionReport::cancelled`].
@@ -1958,6 +1961,7 @@ impl<'a> Sim<'a, '_> {
             actions: (0..n_actions)
                 .map(|_| ActionRt {
                     cooldown_ready_at: 0.0,
+                    cooldown_pending: None,
                     casts: 0,
                     cancelled: 0,
                     damage: 0.0,
@@ -5345,9 +5349,11 @@ impl<'a> Sim<'a, '_> {
             })?),
             None => None,
         };
+        let from_landing =
+            self.sim_plan.actions[action].cooldown_from == crate::simdef::CooldownFrom::Landing;
         self.trace_cast_start(
             action,
-            Some(now + cooldown),
+            (!from_landing).then_some(now + cooldown),
             gcd.map(|seconds| now + seconds),
             None,
         );
@@ -5359,7 +5365,11 @@ impl<'a> Sim<'a, '_> {
             self.resources[ri].spent = amt;
         }
         self.pay_cost(&costs, now);
-        self.actions[action].cooldown_ready_at = now + cooldown;
+        if from_landing {
+            self.actions[action].cooldown_pending = Some(cooldown);
+        } else {
+            self.actions[action].cooldown_ready_at = now + cooldown;
+        }
         if let Some(gcd) = gcd {
             self.gcd_ready_at = now + gcd;
             self.prev_gcd = Some(action);
@@ -5572,6 +5582,11 @@ impl<'a> Sim<'a, '_> {
         // taken FIRST, so nothing later in this transaction (a proc's
         // free cast, notably) could ever see a stale one.
         let pending = self.pending_snapshot.take();
+        // A landing-armed cooldown: first in the landing transaction
+        // (`ActionDef::cooldown_from`). Only an unsegmented cast has one.
+        if let Some(cd) = self.actions[action].cooldown_pending.take() {
+            self.actions[action].cooldown_ready_at = now + cd;
+        }
         // The consumer half of the producer asserts: a pending snapshot
         // can only belong to THIS part (one in flight), and this part
         // only produced one if its resolved measure says so.
@@ -7941,6 +7956,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -8065,6 +8081,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -8192,6 +8209,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -8258,6 +8276,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -8341,6 +8360,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -8364,6 +8384,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -8448,6 +8469,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -8574,6 +8596,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -8594,6 +8617,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -8741,6 +8765,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8860,6 +8885,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -8964,6 +8990,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -8984,6 +9011,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9151,6 +9179,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9241,6 +9270,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -9352,6 +9382,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -9372,6 +9403,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9519,6 +9551,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9605,6 +9638,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9784,6 +9818,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -9920,6 +9955,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10232,6 +10268,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10358,6 +10395,7 @@ mod tests {
                         travel: None,
                         free_cast_procs: false,
                         swing_hold: None,
+                        cooldown_from: crate::simdef::CooldownFrom::Start,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("1".into()),
@@ -10469,6 +10507,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10489,6 +10528,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -10586,6 +10626,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10668,6 +10709,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10833,6 +10875,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10856,6 +10899,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -11009,6 +11053,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -11701,6 +11746,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -11830,6 +11876,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -12302,6 +12349,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -12478,6 +12526,7 @@ mod tests {
                         travel: None,
                         free_cast_procs: false,
                         swing_hold: None,
+                        cooldown_from: crate::simdef::CooldownFrom::Start,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("0".into()),
@@ -12863,6 +12912,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -12885,6 +12935,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -13946,6 +13997,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some(cast_time.into()),
@@ -13974,6 +14026,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some(cast_time.into()),
@@ -15676,6 +15729,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -15699,6 +15753,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -18651,6 +18706,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -18880,6 +18936,7 @@ mod tests {
                         travel: None,
                         free_cast_procs: false,
                         swing_hold: None,
+                        cooldown_from: crate::simdef::CooldownFrom::Start,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("1".into()),
@@ -19036,6 +19093,7 @@ mod tests {
                     travel: None,
                     free_cast_procs: false,
                     swing_hold: None,
+                    cooldown_from: crate::simdef::CooldownFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
