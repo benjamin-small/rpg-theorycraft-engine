@@ -30,6 +30,17 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `ActionDef::damage_needs_impact` (default `false`, unchanged): a
+  travelling action's damage counts only if its impact happens. A
+  landing, or a free cast (proc `cast_action`, `delayed_cast`, periodic
+  tick, swing), whose impact `travel` seconds later falls past the fight
+  horizon credits `0`; one exactly at the horizon counts. The damage is
+  still measured and sampled at the landing (RNG draws unchanged); gain,
+  effects, procs and bank deposits are untouched. Needs `travel > 0` (a
+  compile error otherwise). Pinned by `tests/damage_needs_impact.rs`
+  (1 s casts, 10 s fight: travel 1.5 deals 800 of 1000, travel 1 900;
+  free casts 800 and 700). SimulationCraft drops a projectile in flight
+  at the iteration's end (Demonology's Wild Imp bolts and Demonbolts).
 - `interrupt_cast` effect (`{ "interrupt_cast": { "refund": true } }`):
   stops the actor's in-flight cast where the effect runs. A hard cast
   never lands; a channel keeps the segments it landed and lands no more.

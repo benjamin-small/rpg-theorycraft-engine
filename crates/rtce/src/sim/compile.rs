@@ -421,6 +421,8 @@ pub struct CompiledAction {
     pub crit_rolls: ProcRolls,
     /// [`crate::simdef::ActionDef::travel`], `0.0` when absent.
     pub travel: f64,
+    /// [`crate::simdef::ActionDef::damage_needs_impact`].
+    pub damage_needs_impact: bool,
     /// [`crate::simdef::ActionDef::free_cast_procs`].
     pub free_cast_procs: bool,
     /// [`crate::simdef::ActionDef::swing_hold`].
@@ -1844,6 +1846,14 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             }
             _ => {}
         }
+        if action.damage_needs_impact && action.travel.is_none_or(|t| t <= 0.0) {
+            return Err(PlanError {
+                what: format!(
+                    "action `{name}`: `damage_needs_impact` needs a `travel` > 0 (without \
+                     one there is no impact to wait for)"
+                ),
+            });
+        }
         if let Some(t) = action.travel {
             if !t.is_finite() || t < 0.0 {
                 return Err(PlanError {
@@ -2628,6 +2638,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             measure: action_measure,
             crit_rolls: a.crit_rolls.unwrap_or(simdef.defaults.proc_rolls),
             travel: a.travel.unwrap_or(0.0),
+            damage_needs_impact: a.damage_needs_impact,
             free_cast_procs: a.free_cast_procs,
             swing_hold: a.swing_hold,
             cooldown_from: a.cooldown_from,
@@ -3782,6 +3793,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -3806,6 +3818,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -4811,6 +4824,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,

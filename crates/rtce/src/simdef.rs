@@ -1356,6 +1356,35 @@ pub struct ActionDef {
     ///   landing, so travel does nothing for it either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub travel: Option<f64>,
+    /// Whether this action's damage needs its IMPACT: a projectile still
+    /// in flight when the fight ends deals nothing (SimulationCraft drops
+    /// a travel event pending at the iteration's end).
+    ///
+    /// # Default
+    ///
+    /// `false`: the damage is credited at the landing whatever the
+    /// [`ActionDef::travel`], exactly as before this field existed.
+    ///
+    /// # Evaluation instant
+    ///
+    /// A plain bool, read at `sim::compile`. At run time the damage is
+    /// still measured and sampled at the landing (its RNG draws
+    /// unchanged); when the impact, `travel` seconds later, falls past
+    /// the fight horizon, the landing credits `0` instead. An impact
+    /// exactly at the horizon happens, as for [`ActionDef::travel`].
+    ///
+    /// # Interactions
+    ///
+    /// - Applies to a FREE cast of this action too (a proc's
+    ///   `cast_action`, a [`EffectDef::DelayedCast`], a periodic tick, a
+    ///   swing): its impact is `travel` seconds after its instant, though
+    ///   a free cast rolls no impact procs (see [`ActionDef::travel`]).
+    /// - Only the damage: `gain`, effects, procs and bank deposits are
+    ///   unchanged.
+    /// - Requires `travel > 0` (a compile error otherwise: there is no
+    ///   impact to wait for).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub damage_needs_impact: bool,
     /// Whether a FREE cast of this action (an [`EffectDef::CastAction`] or
     /// [`EffectDef::DelayedCast`] landing, or a swing of a
     /// [`SimDef::swings`] timer) samples its crit and rolls its
@@ -1639,6 +1668,7 @@ impl ActionDef {
         "effects",
         "crit_rolls",
         "travel",
+        "damage_needs_impact",
         "free_cast_procs",
         "swing_hold",
         "segments",
