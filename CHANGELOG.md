@@ -46,6 +46,16 @@ until then, per semver's "anything goes" pre-1.0 clause).
   `var.<name>`. Each iteration starts at the declared values; cancels,
   chains and in-cast scans skip set rules. Malformed sets and variables
   fail closed at compile.
+- `on_reapply: "add_keep"` (`ReapplyPolicy::AddKeep`): a stacking buff
+  whose later applications add a stack (none at `max_stacks`) without
+  moving the expiry the first one set, so the whole stack falls off
+  `duration` after it opened (SimulationCraft's non-refreshing stacks;
+  Balance's Starlord, 20 s from its first stack). Pinned by `mod stacks`
+  in `sim/exec.rs`: duration 5, applications every 2 s, max 3 → uptime
+  0.85, avg_stacks 1.45 (`add_refresh_all` never falls off); max 2 →
+  avg_stacks 1.3. A reapplication keeps the pending expiry event, queue
+  position included, so a periodic tick queued for the same instant
+  still lands after it (`mod add_keep_expiry`).
 - `Rule::line_cd`: a per-rule cooldown, SimulationCraft's `line_cd`.
   After the rule begins a cast (a decision, a cancel's or chain's
   replacement, an in-cast action) it may not begin another for that

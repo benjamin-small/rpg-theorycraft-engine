@@ -1847,6 +1847,15 @@ pub enum ReapplyPolicy {
     /// a continuously-refreshed capped stack can therefore ride a rate
     /// captured arbitrarily long ago.
     AddRefreshAll,
+    /// Count `+1` up to [`BuffDef::max_stacks`] on ONE shared clock that
+    /// only the FIRST application starts: a later application adds a
+    /// stack (none at the cap) but leaves the expiry where it is, so the
+    /// whole stack falls off `duration` after it was opened
+    /// (SimulationCraft's stacking buffs that do not refresh: Balance's
+    /// Starlord). Snapshot rates behave as under
+    /// [`ReapplyPolicy::AddRefreshAll`]: an added instance captures, an
+    /// application at the cap captures nothing.
+    AddKeep,
     /// A new instance with its OWN duration, expiring independently
     /// (PoE2 poison). At [`BuffDef::max_stacks`] the earliest-expiring
     /// instance is evicted to make room — the earliest-EXPIRING, not the
