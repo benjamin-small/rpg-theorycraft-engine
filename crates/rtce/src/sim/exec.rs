@@ -1792,6 +1792,11 @@ struct Sim<'a, 'sink> {
     /// interruption with `refund` gives back. Rewritten at every cast
     /// start.
     in_flight_costs: Vec<(usize, f64)>,
+    /// Whether the in-flight cast started the GCD now running (an
+    /// off-GCD cast leaves an earlier cast's in place): only such a GCD
+    /// is shortened by an interruption's `gcd_after`. Rewritten at every
+    /// cast start.
+    in_flight_gcd: bool,
     /// The in-flight rotation cast's trace id (`None` untraced): what an
     /// interruption's `CastCancelled` names, since the effect that
     /// interrupts runs under another cast's id. Set at every rotation
@@ -1974,6 +1979,7 @@ impl<'a> Sim<'a, '_> {
             in_cast: false,
             cast_generation: 0,
             in_flight_costs: Vec::new(),
+            in_flight_gcd: false,
             in_flight_trace_id: None,
             committed: None,
             lag_until: 0.0,
@@ -3751,7 +3757,7 @@ impl<'a> Sim<'a, '_> {
     /// replacement, clear the in-flight state (a pending `landing`
     /// cooldown and cast-start snapshot included), count it in
     /// `cancelled` and, with `refund`, give back what the cast paid at
-    /// its start. The GCD runs on, or ends by `gcd_after`. A cast its `actions` list leaves out
+    /// its start. The GCD runs on, or, if this cast started it, ends by `gcd_after`. A cast its `actions` list leaves out
     /// goes on.
     fn interrupt_cast(&mut self, ii: usize) -> Result<(), PlanError> {
         let Some(action) = self.committed else {
@@ -3791,7 +3797,9 @@ impl<'a> Sim<'a, '_> {
         self.cast_rule = None;
         self.actions[action].cooldown_pending = None;
         self.actions[action].cancelled += 1;
-        if let Some(g) = gcd_after {
+        // Only a GCD the cut cast started: an off-GCD cast runs under an
+        // earlier cast's GCD, which goes on.
+        if let (Some(g), true) = (gcd_after, self.in_flight_gcd) {
             self.gcd_ready_at = self.gcd_ready_at.min(now + g);
         }
         if refund {
@@ -5469,6 +5477,7 @@ impl<'a> Sim<'a, '_> {
         if !self.in_cast {
             self.in_flight_trace_id = self.traced_cast_id();
             self.committed = Some(action);
+            self.in_flight_gcd = gcd.is_some();
         }
         // An interruption from here to the cast's registration (its cost
         // ending a buff whose expiry interrupts, a start proc) bumps the

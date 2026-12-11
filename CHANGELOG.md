@@ -34,7 +34,9 @@ until then, per semver's "anything goes" pre-1.0 clause).
   cast's GCD ends no later than this many seconds after the
   interruption, as SimulationCraft acts again ~0.2 s after the form's
   end cuts a cast. A literal, finite and `>= 0`, else a compile error
-  naming the owner. `InterruptCast` equality compares it bitwise.
+  naming the owner. Only a GCD the cut cast started is shortened: an
+  off-GCD cast runs under an earlier cast's GCD, which goes on.
+  `InterruptCast` equality compares it bitwise.
   Pinned by `tests/interrupt_cast.rs` (cut at 1.5 with `gcd_after:
   0.25`: bolts land at 2.75 and 3.75; with 2, the GCD's own end comes
   first: 3 and 4).

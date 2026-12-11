@@ -408,3 +408,24 @@ fn gcd_after_parses_and_fails_closed() {
         "{e}"
     );
 }
+
+/// `gcd_after` shortens only a GCD the cut cast itself started. `go`
+/// (instant) begins at 0 and starts a GCD to 1; `quick` (off the GCD, a
+/// 1 s cast, cooldown 100) begins at 0 under it, and `form` ends at 0.5
+/// and cuts it with `gcd_after: 0.25`. `go`'s GCD still holds `bolt` to
+/// 1: bolts land at 2, 3 and 4. Shortened to 0.75, they would land at
+/// 1.75, 2.75 and 3.75.
+#[test]
+fn gcd_after_leaves_an_earlier_casts_gcd() {
+    let soon = r#"{ "interrupt_cast": { "gcd_after": 0.25 } }"#;
+    let quick = r#"{ "action": "go" }, { "action": "bolt" }, { "action": "quick" }"#;
+    let d = def(0.5, soon, "", "").replacen(
+        r#""bolt":"#,
+        r#""quick": { "cast_time": "1", "gcd": 0, "cooldown": 100 },
+            "bolt":"#,
+        1,
+    );
+    let s = run(&d, quick, 4.5);
+    assert_eq!(s.cancelled, ["quick"]);
+    assert_eq!(at(&s.lands), [2.0, 3.0, 4.0]);
+}

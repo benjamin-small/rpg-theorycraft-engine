@@ -3997,8 +3997,9 @@ pub struct InterruptCast {
     /// # Interactions
     ///
     /// Nothing when the effect interrupts nothing (an idle actor, or a
-    /// cast its `actions` leaves out). Cooldowns and a channel's lag are
-    /// untouched.
+    /// cast its `actions` leaves out), and nothing to a GCD the cut cast
+    /// did not start: an off-GCD cast runs under an earlier cast's GCD,
+    /// which goes on. Cooldowns and a channel's lag are untouched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gcd_after: Option<f64>,
 }
