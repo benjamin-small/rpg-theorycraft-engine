@@ -42,7 +42,8 @@ A timeline simulation adds two documents:
    lengthen a live one without reapplying it (`extend_buff`), or take
    from a resource where no cost can be paid (`spend`, a periodic
    tick's drain), or stop the cast in progress (`interrupt_cast`, with
-   `refund` to give its cost back), as a form ending cuts a cast.
+   `refund` to give its cost back and `gcd_after` to end its GCD that
+   soon after), as a form ending cuts a cast.
    A buff's `gather` sums the damage dealt while it is up and deals a
    `fraction` of it as one payout when it ends (a delayed sentence).
    `travel` on an action (seconds) makes its hit procs roll at its
