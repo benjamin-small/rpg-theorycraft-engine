@@ -30,6 +30,22 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `interrupt_cast` effect (`{ "interrupt_cast": { "refund": true } }`):
+  stops the actor's in-flight cast where the effect runs. A hard cast
+  never lands; a channel keeps the segments it landed and lands no more.
+  No damage, gain, effects or procs of the rest; a `cooldown_from:
+  landing` cooldown stays unarmed; no `channel_lag` follows. Counted in
+  `cancelled`, traced as a `CastCancelled` with an empty replacement;
+  `refund` gives back the cast-start cost; `actions` limits it to casts
+  of the actions named (an unknown one is a compile error). With nothing
+  in flight it does nothing. A cast counts from its start: one whose own
+  cost (or a start proc) ends the buff that interrupts is stopped before
+  it goes further, and an instant opening segment can cut its own
+  channel; an in-cast action never takes the outer cast's place; later
+  effects read the cast as gone. A pending landing is guarded by a cast generation, so the
+  stale one lands nothing. Pinned by `tests/interrupt_cast.rs`.
+  SimulationCraft's Void Metamorphosis: the form ending interrupts the
+  cast in progress.
 - `ActionDef::cooldown_from`: `"start"` (the default, as before) or
   `"landing"`, where a cast-time action's cooldown is armed. With
   `landing` the cooldown (still evaluated at cast start) is armed first
