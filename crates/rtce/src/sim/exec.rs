@@ -1823,6 +1823,11 @@ struct Sim<'a, 'sink> {
     /// [`crate::simdef::SimDefaults::channel_lag`]. `0.0` until a
     /// channel ends (and always without the block).
     lag_until: f64,
+    /// Times (as `f64` bits) of the rotation wakes now on the heap: a
+    /// request for a wake already pending at that instant reuses it
+    /// ([`Sim::schedule_wake`]), so the GCD wake and a cooldown wake
+    /// can't breed duplicates. Cleared as each wake fires.
+    wakes_pending: std::collections::HashSet<u64>,
     /// Monte Carlo with `channel_lag`: its own delay stream, split off
     /// the iteration's generator before anything draws. `None` in EV and
     /// without the block.
@@ -1992,6 +1997,7 @@ impl<'a> Sim<'a, '_> {
             in_flight_trace_id: None,
             committed: None,
             lag_until: 0.0,
+            wakes_pending: std::collections::HashSet::new(),
             lag_rng: sim_plan
                 .channel_lag
                 .and(rng.as_ref())
@@ -2314,6 +2320,16 @@ impl<'a> Sim<'a, '_> {
     fn schedule(&mut self, time: f64, event: Event) -> Result<(), PlanError> {
         self.seq += 1;
         self.schedule_with_seq(time, event, self.seq)
+    }
+
+    /// Schedule a rotation wake at `time` unless one is already pending
+    /// then: repeated requests (a decision with nothing eligible re-asks
+    /// for its cooldown's wake at every scan) share one event.
+    fn schedule_wake(&mut self, time: f64) -> Result<(), PlanError> {
+        if self.wakes_pending.insert(time.to_bits()) {
+            self.schedule(time, Event::Wake)?;
+        }
+        Ok(())
     }
 
     /// [`Sim::schedule`] with a caller-chosen `seq` and no `seq`
@@ -4794,7 +4810,7 @@ impl<'a> Sim<'a, '_> {
         };
         if lag > 0.0 {
             self.lag_until = self.time + lag;
-            self.schedule(self.lag_until, Event::Wake)?;
+            self.schedule_wake(self.lag_until)?;
         }
         Ok(())
     }
@@ -5040,7 +5056,18 @@ impl<'a> Sim<'a, '_> {
                         }
                     }
                 }
-                self.schedule(t, Event::Wake)?;
+                self.schedule_wake(t)?;
+            }
+            // SimulationCraft's actor re-reads its list when its GCD
+            // ends, whether or not a rule is waiting on a cooldown or
+            // cost: a rule reading `gcd_remaining` (or anything else that
+            // holds only once the actor is ready) is otherwise never
+            // asked again until an unrelated event.
+            if !in_cast_scan
+                && self.gcd_ready_at > now
+                && wake.is_none_or(|(t, _)| t > self.gcd_ready_at)
+            {
+                self.schedule_wake(self.gcd_ready_at)?;
             }
             return Ok(());
         }
@@ -7688,7 +7715,12 @@ impl<'a> Sim<'a, '_> {
             let share = (now - inst.tick_last) / inst.tick_period;
             inst.tick_last = now;
             if share > 1e-9 {
-                self.free_cast_scaled(pd.action, FreeBy::Periodic(bi), share.min(1.0))?;
+                let share = if pd.last_tick_full {
+                    1.0
+                } else {
+                    share.min(1.0)
+                };
+                self.free_cast_scaled(pd.action, FreeBy::Periodic(bi), share)?;
             }
         }
         Ok(())
@@ -7709,7 +7741,11 @@ impl<'a> Sim<'a, '_> {
         if share <= 1e-9 {
             return Ok(());
         }
-        let share = share.min(1.0);
+        let share = if pd.last_tick_full {
+            1.0
+        } else {
+            share.min(1.0)
+        };
         self.buffs[bi].periodic_last = self.time;
         self.free_cast_scaled(pd.action, FreeBy::Periodic(bi), share)
     }
@@ -7847,7 +7883,9 @@ impl<'a> Sim<'a, '_> {
                     self.trace_phase();
                     self.refresh_after_change()?;
                 }
-                Event::Wake => {}
+                Event::Wake => {
+                    self.wakes_pending.remove(&self.time.to_bits());
+                }
                 Event::ReactWake { buff, generation } => {
                     let each = self
                         .sim_plan
@@ -24123,6 +24161,95 @@ mod tests {
                 "{}",
                 e.what
             );
+        }
+    }
+
+    // ==================================================================
+    // The decision wakes when the GCD ends: SimulationCraft's actor
+    // re-reads its list when it is ready again, even with no rule
+    // eligible before then.
+    // ==================================================================
+    mod gcd_wake {
+        use super::*;
+        use crate::scenario::Scenario;
+
+        fn dummy(seconds: f64) -> Scenario {
+            serde_json::from_str(&format!(
+                r#"{{ "phases": [ {{ "name": "p", "weight": {seconds} }} ] }}"#
+            ))
+            .unwrap()
+        }
+
+        /// `g`: instant, a 1.5 s GCD. `o`: instant, off the GCD.
+        const GO: &str = r#"{ "actions": {
+            "g": { "cast_time": "0", "gcd": "1.5", "damage": { "stats": {} } },
+            "o": { "cast_time": "0", "damage": { "stats": {} } } },
+            "damage_objective": "hit" }"#;
+
+        fn casts(rotation: &str, seconds: f64) -> (u64, u64) {
+            let plan = minimal_plan();
+            let simdef: SimDef = serde_json::from_str(GO).unwrap();
+            let rotation: Rotation = serde_json::from_str(rotation).unwrap();
+            let sp = sim_compile(&plan, &simdef, &rotation).unwrap();
+            let r = run(
+                &plan,
+                &sp,
+                &minimal_build(),
+                &dummy(seconds),
+                Mode::Expected,
+            )
+            .unwrap();
+            let n = |x: &str| r.actions.get(x).map_or(0, |a| a.casts);
+            (n("g"), n("o"))
+        }
+
+        /// `g` once at 0; `o`, once, waits for the GCD to end
+        /// (`gcd_remaining <= 0`). Nothing else happens in the fight, so
+        /// only a wake at 1.5 casts `o`: without it `o` never comes.
+        #[test]
+        fn an_off_gcd_rule_waiting_on_the_gcd_is_cast_when_it_ends() {
+            let rot = r#"{ "rules": [
+                { "action": "o", "when": "and(and(casts.g >= 1, casts.o == 0), gcd_remaining <= 0)" },
+                { "action": "g", "when": "casts.g == 0" } ] }"#;
+            assert_eq!(casts(rot, 10.0), (1, 1));
+        }
+
+        /// One instant action on a 10 s cooldown with a 1.5 s GCD, for
+        /// 150 s: the GCD wake and the cooldown wake must not breed
+        /// duplicate wakes (they doubled each cast and hit the horizon
+        /// drain bound), in either mode.
+        #[test]
+        fn wakes_do_not_breed_duplicates() {
+            let simdef: SimDef = serde_json::from_str(
+                r#"{ "actions": {
+                "c": { "cast_time": "0", "gcd": "1.5", "cooldown": "10", "damage": { "stats": {} } } },
+                "damage_objective": "hit" }"#,
+            )
+            .unwrap();
+            let rotation: Rotation =
+                serde_json::from_str(r#"{ "rules": [ { "action": "c" } ] }"#).unwrap();
+            let plan = minimal_plan();
+            let sp = sim_compile(&plan, &simdef, &rotation).unwrap();
+            for mode in [
+                Mode::Expected,
+                Mode::MonteCarlo {
+                    iterations: 1,
+                    seed: 1,
+                },
+            ] {
+                let r = run(&plan, &sp, &minimal_build(), &dummy(150.0), mode).unwrap();
+                assert_eq!(r.actions["c"].casts, 15, "{mode:?}");
+            }
+        }
+
+        /// The wake reads the list at the GCD's end, not before: `o`
+        /// waits for `time >= 1.5` too, and is cast exactly once.
+        #[test]
+        fn the_wake_is_at_the_gcd_end() {
+            let rot = r#"{ "rules": [
+                { "action": "o", "when": "and(and(casts.g >= 1, casts.o == 0), and(time >= 1.5, time < 1.6))" },
+                { "action": "g", "when": "casts.g == 0" } ] }"#;
+            assert_eq!(casts(rot, 10.0), (1, 1));
         }
     }
 }

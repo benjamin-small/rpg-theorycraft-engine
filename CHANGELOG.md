@@ -30,6 +30,24 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `PeriodicDef::last_tick_full`: with `partial`, the expiry's tick is
+  a whole tick, not a share — a SimulationCraft channel whose ticks slow
+  mid-way keeps its length and still ticks at its end at full damage.
+  Only an expiry ticks, and a tick already landed at that instant means
+  none, as with `partial`. Setting it without `partial` fails closed at
+  `sim::compile`. Pinned by `tests/periodic.rs` (5 s, period 2: ticks
+  at 2, 4 and a whole one at 5, 300 vs 250; at a 4 s expiry nothing
+  more, 200; hasted to period 1 over 6.5 s: 600).
+- A rotation decision that finds nothing to cast while the GCD is held
+  now wakes again when the GCD ends (SimulationCraft's actor re-reads
+  its list when it is ready). A rule waiting only on `gcd_remaining <= 0`
+  (an off-GCD action's "only when ready") was otherwise asked again only
+  at an unrelated event. Pinned by `gcd_wake` in `sim/exec.rs` (an
+  off-GCD `o` after a 1.5 s GCD is cast at 1.5; without the wake, never).
+  A request for a rotation wake already pending at the same instant now
+  reuses it, so the GCD wake and a cooldown wake can't breed duplicates
+  (they doubled each cast until the horizon drain bound aborted the run;
+  pinned by `wakes_do_not_breed_duplicates`).
 - `ProcDef::unless`: damage events a proc cannot roll with. A hit whose
   sampled outcome fired any named event presents the proc no roll, so
   `"unless": ["miss"]` keeps an `on_hit` proc to landed hits (an attack
