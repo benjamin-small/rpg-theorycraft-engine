@@ -1794,8 +1794,17 @@ struct Sim<'a, 'sink> {
     in_flight_costs: Vec<(usize, f64)>,
     /// The in-flight rotation cast's trace id (`None` untraced): what an
     /// interruption's `CastCancelled` names, since the effect that
-    /// interrupts runs under another cast's id. Set at every cast start.
+    /// interrupts runs under another cast's id. Set at every rotation
+    /// cast start (never an in-cast action's).
     in_flight_trace_id: Option<u64>,
+    /// The rotation cast committed and not yet ended: set by
+    /// [`Sim::begin_cast`] as soon as the cast is traced (before its cost
+    /// is paid, so an interruption that payment sets off sees it, and
+    /// before an instant opening segment lands), cleared when it lands
+    /// its last part, is cancelled, chained or interrupted. An in-cast
+    /// action ([`crate::simdef::Rule::while_casting`]) never sets it.
+    /// What [`Sim::interrupt_cast`] interrupts.
+    committed: Option<usize>,
     /// No rule may start before this time: the end of the latest
     /// [`crate::simdef::SimDefaults::channel_lag`]. `0.0` until a
     /// channel ends (and always without the block).
@@ -1966,6 +1975,7 @@ impl<'a> Sim<'a, '_> {
             cast_generation: 0,
             in_flight_costs: Vec::new(),
             in_flight_trace_id: None,
+            committed: None,
             lag_until: 0.0,
             lag_rng: sim_plan
                 .channel_lag
@@ -3744,9 +3754,9 @@ impl<'a> Sim<'a, '_> {
     /// its start. The GCD runs on. A cast its `actions` list leaves out
     /// goes on.
     fn interrupt_cast(&mut self, ii: usize) -> Result<(), PlanError> {
-        if !self.mid_cast {
+        let Some(action) = self.committed else {
             return Ok(());
-        }
+        };
         let sim_plan = self.sim_plan;
         let x = &sim_plan.interrupts[ii];
         let refund = x.refund;
@@ -3759,11 +3769,6 @@ impl<'a> Sim<'a, '_> {
                 ),
             });
         }
-        let Some((action, _)) = self.in_flight else {
-            // A segmented cast between an instant segment's landing and
-            // its next start: nothing pending to interrupt.
-            return Ok(());
-        };
         if !x.actions.is_empty() && !x.actions.contains(&action) {
             return Ok(());
         }
@@ -3777,8 +3782,10 @@ impl<'a> Sim<'a, '_> {
         }
         self.mid_cast = false;
         self.in_flight = None;
+        self.committed = None;
         self.segments_done = 0;
         self.segments_total = 0;
+        self.chain_carry = 0;
         self.pending_snapshot = None;
         self.cast_rule = None;
         self.actions[action].cooldown_pending = None;
@@ -3800,8 +3807,9 @@ impl<'a> Sim<'a, '_> {
                 }
             }
             self.in_flight_costs = costs;
-            self.refresh_time_varying_slots();
         }
+        // Later effects, and the decision after, read the cast as gone.
+        self.refresh_time_varying_slots();
         Ok(())
     }
 
@@ -5238,6 +5246,7 @@ impl<'a> Sim<'a, '_> {
             }
             self.mid_cast = false;
             self.in_flight = None;
+            self.committed = None;
             self.segments_done = 0;
             self.segments_total = 0;
             self.chain_carry = carry;
@@ -5365,6 +5374,7 @@ impl<'a> Sim<'a, '_> {
         }
         self.mid_cast = false;
         self.in_flight = None;
+        self.committed = None;
         self.segments_done = 0;
         self.segments_total = 0;
         self.actions[action].cancelled += 1;
@@ -5452,7 +5462,14 @@ impl<'a> Sim<'a, '_> {
             gcd.map(|seconds| now + seconds),
             None,
         );
-        self.in_flight_trace_id = self.traced_cast_id();
+        if !self.in_cast {
+            self.in_flight_trace_id = self.traced_cast_id();
+            self.committed = Some(action);
+        }
+        // An interruption from here to the cast's registration (its cost
+        // ending a buff whose expiry interrupts, a start proc) bumps the
+        // generation: the cast then goes no further.
+        let generation = self.cast_generation;
         // `spent.<resource>`: every resource, 0 where this cast pays none.
         for r in &mut self.resources {
             r.spent = 0.0;
@@ -5461,8 +5478,10 @@ impl<'a> Sim<'a, '_> {
             self.resources[ri].spent = amt;
         }
         self.pay_cost(&costs, now);
-        self.in_flight_costs.clear();
-        self.in_flight_costs.extend_from_slice(&costs);
+        if !self.in_cast {
+            self.in_flight_costs.clear();
+            self.in_flight_costs.extend_from_slice(&costs);
+        }
         if from_landing {
             self.actions[action].cooldown_pending = Some(cooldown);
         } else {
@@ -5474,10 +5493,16 @@ impl<'a> Sim<'a, '_> {
         }
         let paid: Vec<usize> = costs.iter().map(|&(ri, _)| ri).collect();
         self.end_emptied(&paid)?;
+        if self.cast_generation != generation {
+            return Ok(());
+        }
         // `Trigger::OnStart`: the cast is committed; nothing else of it
         // has happened yet, so the refresh below (and everything after
         // it: `cast_time`, the snapshot, an instant landing) sees a fire.
         self.roll_start_procs(action)?;
+        if self.cast_generation != generation {
+            return Ok(());
+        }
 
         self.refresh_time_varying_slots();
         // A segmented action (no `cast_time`): the cast is in flight from
@@ -5822,6 +5847,7 @@ impl<'a> Sim<'a, '_> {
         if last && !self.in_cast {
             self.mid_cast = false;
             self.in_flight = None;
+            self.committed = None;
             if part != Part::Whole {
                 self.start_channel_lag()?;
             }

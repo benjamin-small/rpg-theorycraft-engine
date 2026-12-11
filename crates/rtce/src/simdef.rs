@@ -3870,9 +3870,13 @@ pub enum EffectDef {
     ///
     /// # Evaluation instant
     ///
-    /// Where the effect sits in its list. With no cast in flight (the
-    /// actor idle, or the cast already landing its last part) it does
-    /// nothing. Otherwise the cast ends at once: its pending completion or
+    /// Where the effect sits in its list. With no rotation cast
+    /// committed (the actor idle, or the cast already landing its last
+    /// part) it does nothing. A cast is committed from its start: one
+    /// whose own cost, or a start proc, sets the interruption off is
+    /// interrupted before it goes further, and an instant opening
+    /// segment can interrupt its own channel. Otherwise the cast ends at
+    /// once: its pending completion or
     /// next segment never lands (no damage, `gain`, effects or procs of
     /// it from here; segments already landed stay landed), a
     /// [`ActionDef::cooldown_from`] `landing` cooldown it has not armed
@@ -3888,6 +3892,10 @@ pub enum EffectDef {
     ///   end by landing), as for a cancelled channel.
     /// - Counted in the action's `cancelled`, and traced as a
     ///   `CastCancelled` with no replacement.
+    /// - Later entries of the same list, and the decision after, read the
+    ///   cast as gone (`casting.<action>` 0).
+    /// - An in-cast action never takes the outer cast's place: the outer
+    ///   cast is what is interrupted, and its cost what is refunded.
     /// - Allowed on actions, segments and procs (it free-casts nothing).
     ///   Inside an in-cast action ([`Rule::while_casting`]) it is a run
     ///   error: the outer cast is set aside there.

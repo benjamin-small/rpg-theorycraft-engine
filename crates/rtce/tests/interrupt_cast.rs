@@ -269,3 +269,100 @@ fn an_unknown_action_fails_closed() {
         "{e}"
     );
 }
+
+/// A fixture of the test's own: `go` applies `form` (`form_extra`
+/// added) and `tick` (ends at 1.2, waking a decision); `form`
+/// free-casts `stop` (its effects `stop`) when it ends; `actions` adds
+/// actions.
+fn own_def(form_extra: &str, stop: &str, actions: &str) -> String {
+    format!(
+        r#"{{ "defaults": {{ "gcd": 1 }},
+          "resources": {{ "mana": {{ "max": "100", "regen_per_sec": "0" }} }},
+          "actions": {{
+            "go": {{ "cast_time": "0", "cooldown": 100, "apply_buff": ["form", "tick"] }},
+            "stop": {{ "cast_time": "0", "effects": [ {stop} ] }},
+            {actions} }},
+          "buffs": {{ "form": {{ "expire_action": "stop" {form_extra} }},
+                      "tick": {{ "duration": 1.2 }} }},
+          "damage_objective": "hit" }}"#
+    )
+}
+
+const BOLT: &str = r#""bolt": { "cast_time": "1", "cost": { "mana": 10 }, "damage": {} }"#;
+
+/// An in-cast action does not take the outer cast's place: `zap`
+/// (instant, off the GCD, 30 mana) runs inside the bolt begun at 1, at
+/// the decision `tick`'s end wakes (90, then 60 at 1.2). `form` ends at 1.5 and interrupts the bolt with
+/// `refund`: the bolt's 10 comes back (70), and the cancel names it.
+#[test]
+fn an_in_cast_action_leaves_the_outer_casts_refund() {
+    let zap = r#""zap": { "cast_time": "0", "gcd": 0, "cooldown": 100, "cost": { "mana": 30 } }"#;
+    let def = own_def(r#", "duration": 1.5"#, REFUND, &format!("{BOLT}, {zap}"));
+    let rules = r#"{ "action": "go" },
+                   { "action": "zap", "while_casting": true, "when": "casting.bolt" },
+                   { "action": "bolt" }"#;
+    let s = run(&def, rules, 1.9);
+    assert_eq!(
+        &s.mana[1..],
+        [
+            (1.0, ResourceChange::Cost, 90.0),
+            (1.2, ResourceChange::Cost, 60.0),
+            (1.5, ResourceChange::Gain, 70.0),
+        ]
+    );
+    assert_eq!(s.cancelled, ["bolt"]);
+}
+
+/// A cast whose own cost ends the form is interrupted by it: the bolt
+/// begun at 1 pays the last 100 mana, `form` ends (`ends_when_empty`)
+/// and its `stop` interrupts that bolt, which never lands. Contrast,
+/// `stop` with no effect: it lands at 2.
+#[test]
+fn a_cost_that_ends_the_form_interrupts_its_own_cast() {
+    let bolt = r#""bolt": { "cast_time": "1", "cost": { "mana": 100 }, "damage": {} }"#;
+    let form = r#", "duration": 50, "ends_when_empty": "mana""#;
+    let s = run(&own_def(form, STOP, bolt), BOLTS, 4.0);
+    assert_eq!(at(&s.lands), Vec::<f64>::new());
+    assert_eq!(s.cancels, [(1.0, 0, String::new())]);
+    assert_eq!(s.cancelled, ["bolt"]);
+    let s = run(&own_def(form, "", bolt), BOLTS, 4.0);
+    assert_eq!(at(&s.lands), [2.0]);
+}
+
+/// An instant opening segment can interrupt its own channel: `ray`'s
+/// segment 0 (instant) lands at 0 and interrupts; its timed segments
+/// (due at 1 and 2) never land. Contrast, no effect: 0, 1 and 2.
+#[test]
+fn an_instant_opener_can_interrupt_its_channel() {
+    let ray = |fx: &str| {
+        format!(
+            r#""ray": {{ "segments": [ {{ "duration": 0, "damage": {{}}, "effects": [ {fx} ] }},
+                                      {{ "duration": 1, "damage": {{}} }},
+                                      {{ "duration": 1, "damage": {{}} }} ] }}"#
+        )
+    };
+    let rules = r#"{ "action": "ray", "when": "time < 0.5" }"#;
+    let s = run(&own_def(r#", "duration": 1"#, "", &ray(STOP)), rules, 4.0);
+    assert_eq!(at(&s.lands), [0.0]);
+    assert_eq!(s.cancels, [(0.0, 1, String::new())]);
+    let s = run(&own_def(r#", "duration": 1"#, "", &ray("")), rules, 4.0);
+    assert_eq!(at(&s.lands), [0.0, 1.0, 2.0]);
+}
+
+/// Later effects in the list read the world after the interruption:
+/// `stop` interrupts the bolt begun at 1 (90 mana), then spends
+/// `10 * casting.bolt`, which is now 0, so mana stays 90 until the next
+/// bolt at 2 (80).
+#[test]
+fn later_effects_read_the_interrupted_world() {
+    let stop = r#"{ "interrupt_cast": {} },
+                  { "spend": { "resource": "mana", "amount": "10 * casting.bolt" } }"#;
+    let s = run(&own_def(r#", "duration": 1.5"#, stop, BOLT), BOLTS, 2.5);
+    assert_eq!(
+        &s.mana[1..],
+        [
+            (1.0, ResourceChange::Cost, 90.0),
+            (2.0, ResourceChange::Cost, 80.0),
+        ]
+    );
+}
