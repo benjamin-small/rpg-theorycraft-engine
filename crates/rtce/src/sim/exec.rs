@@ -5822,6 +5822,7 @@ impl<'a> Sim<'a, '_> {
                 } else {
                     self.eval_action_damage(&s.build, &s.phase, d.hits)?
                 };
+                let dmg = self.lost_in_flight(action, now, dmg);
                 self.total_damage += dmg;
                 self.phase_damage[self.current_phase] += dmg;
                 self.actions[action].damage += dmg;
@@ -7084,6 +7085,18 @@ impl<'a> Sim<'a, '_> {
     /// [`Sim::free_cast`], its damage (and so its bank deposits and the
     /// hits it reports) scaled by `scale`: a periodic buff's partial last
     /// tick ([`crate::simdef::PeriodicDef`]). `1.0` is the plain free cast.
+    /// `dmg`, or `0` when `action` needs its impact
+    /// ([`crate::simdef::ActionDef::damage_needs_impact`]) and the impact
+    /// of a landing at `now` falls past the fight horizon.
+    fn lost_in_flight(&self, action: usize, now: f64, dmg: f64) -> f64 {
+        let a = &self.sim_plan.actions[action];
+        if a.damage_needs_impact && now + a.travel > self.duration {
+            0.0
+        } else {
+            dmg
+        }
+    }
+
     fn free_cast_scaled(&mut self, action: usize, by: FreeBy, scale: f64) -> Result<(), PlanError> {
         let now = self.time;
         let parent_cast_id = self.traced_cast_id();
@@ -7137,6 +7150,7 @@ impl<'a> Sim<'a, '_> {
                     }
                     dmg
                 };
+                let dmg = self.lost_in_flight(action, now, dmg);
                 self.total_damage += dmg;
                 self.phase_damage[self.current_phase] += dmg;
                 self.actions[action].damage += dmg;
@@ -8111,6 +8125,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -8236,6 +8251,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -8364,6 +8380,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -8431,6 +8448,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -8515,6 +8533,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -8539,6 +8558,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -8624,6 +8644,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -8751,6 +8772,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -8772,6 +8794,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -8920,6 +8943,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -9040,6 +9064,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -9145,6 +9170,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -9166,6 +9192,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -9334,6 +9361,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -9425,6 +9453,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -9537,6 +9566,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -9558,6 +9588,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -9706,6 +9737,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -9793,6 +9825,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -9973,6 +10006,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -10110,6 +10144,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -10423,6 +10458,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -10550,6 +10586,7 @@ mod tests {
                         gcd: None,
                         crit_rolls: None,
                         travel: None,
+                        damage_needs_impact: false,
                         free_cast_procs: false,
                         swing_hold: None,
                         cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -10662,6 +10699,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -10683,6 +10721,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -10781,6 +10820,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -10864,6 +10904,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -11030,6 +11071,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -11054,6 +11096,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -11208,6 +11251,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -11901,6 +11945,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -12031,6 +12076,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -12504,6 +12550,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -12681,6 +12728,7 @@ mod tests {
                         gcd: None,
                         crit_rolls: None,
                         travel: None,
+                        damage_needs_impact: false,
                         free_cast_procs: false,
                         swing_hold: None,
                         cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -13067,6 +13115,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -13090,6 +13139,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -14152,6 +14202,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -14181,6 +14232,7 @@ mod tests {
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
+                damage_needs_impact: false,
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -15884,6 +15936,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -15908,6 +15961,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -18861,6 +18915,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -19091,6 +19146,7 @@ mod tests {
                         gcd: None,
                         crit_rolls: None,
                         travel: None,
+                        damage_needs_impact: false,
                         free_cast_procs: false,
                         swing_hold: None,
                         cooldown_from: crate::simdef::CooldownFrom::Start,
@@ -19248,6 +19304,7 @@ mod tests {
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
+                    damage_needs_impact: false,
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
