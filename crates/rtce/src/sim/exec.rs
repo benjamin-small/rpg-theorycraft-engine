@@ -7036,7 +7036,7 @@ impl<'a> Sim<'a, '_> {
             }
         }
         // A skipped swing rolls nothing, its replacement included.
-        if !self.channel_skips_swings() {
+        if self.sim_plan.swings[si].ignore_hold || !self.channel_skips_swings() {
             let action = self.swing_action(si)?;
             self.free_cast(action, FreeBy::Swing(si))?;
         }
@@ -7070,7 +7070,7 @@ impl<'a> Sim<'a, '_> {
     fn push_swings(&mut self, by: f64) -> Result<(), PlanError> {
         for si in 0..self.swings.len() {
             let rt = &mut self.swings[si];
-            if !rt.active {
+            if !rt.active || self.sim_plan.swings[si].ignore_hold {
                 continue;
             }
             rt.next_at += by;

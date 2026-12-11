@@ -180,3 +180,35 @@ fn a_hold_without_its_cast_shape_fails_closed() {
     .unwrap();
     assert!(e.contains("unknown variant `pause`"), "{e}");
 }
+
+/// `fixture` plus a second swing, `pet` (also `melee`, 100 a hit, every
+/// 2 s from 0.5), with `ignore_hold` set to `ignore`.
+fn with_pet(hold: &str, ignore: bool) -> String {
+    fixture(0.5, hold).replace(
+        r#""swings": {"#,
+        &format!(
+            r#""swings": {{ "pet": {{ "action": "melee", "period": "2", "start": 0.5,
+                              "ignore_hold": {ignore} }},"#
+        ),
+    )
+}
+
+/// A swing with `ignore_hold` lands through both holds (a hunter's pet
+/// keeps biting through the hunter's channel): the pet's 0.5, 2.5, 4.5,
+/// 6.5 all land beside the held swing — `push` 300 + 400, `skip` 200 +
+/// 400. Without it the pet is held too: 300 + 300, 200 + 200.
+#[test]
+fn a_swing_that_ignores_holds_lands_through_them() {
+    let (dmg, swings) = run(&with_pet("push", true), HUNT, 7.0);
+    assert_eq!(swings, [0.5, 2.0, 2.5, 4.0, 4.5, 6.0, 6.5]);
+    assert_eq!(dmg, 700.0);
+    let (dmg, _) = run(&with_pet("push", false), HUNT, 7.0);
+    assert_eq!(dmg, 600.0);
+    let (dmg, swings) = run(&with_pet("skip", true), BEAM, 7.0);
+    assert_eq!(swings, [0.5, 2.5, 4.5, 4.5, 6.5, 6.5]);
+    assert_eq!(dmg, 600.0);
+    let (dmg, _) = run(&with_pet("skip", false), BEAM, 7.0);
+    assert_eq!(dmg, 400.0);
+    let (dmg, _) = run_mode(&with_pet("skip", true), BEAM, 7.0, sim::Mode::Expected);
+    assert_eq!(dmg, 600.0);
+}

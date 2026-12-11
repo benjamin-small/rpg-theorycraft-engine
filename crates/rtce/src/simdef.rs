@@ -1395,6 +1395,8 @@ pub struct ActionDef {
     ///   nothing.
     /// - Buff-gated swings ([`SwingDef::buff`]) are held like any other
     ///   while running; an idle one has nothing to hold.
+    /// - A swing with [`SwingDef::ignore_hold`] is never held (a pet's
+    ///   melee through its owner's channel).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swing_hold: Option<SwingHold>,
     /// Buffs this action applies when its cast COMPLETES — one
@@ -3395,6 +3397,28 @@ pub struct SwingDef {
     ///   replacement leaves every other draw of the run unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace: Option<SwingReplace>,
+    /// Whether this swing ignores every cast's [`ActionDef::swing_hold`]:
+    /// SimulationCraft holds a player's own auto attacks around its
+    /// casts, but not its pet's (a Survival Hunter's pet keeps biting
+    /// through Boomstick).
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`false`): the swing is held like every other, exactly as
+    /// before this field existed.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Read at `sim::compile`. With `true`, a `push` cast leaves this
+    /// swing's pending landing where it was, and a `skip` channel in
+    /// flight does not stop it landing.
+    ///
+    /// # Interactions
+    ///
+    /// - Only the holds are ignored: [`SwingDef::buff`] still gates the
+    ///   swing, and its period still rescales.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_hold: bool,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this swing.
@@ -3404,8 +3428,14 @@ pub struct SwingDef {
 
 impl SwingDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
-        &["action", "period", "start", "buff", "replace"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &[
+        "action",
+        "period",
+        "start",
+        "buff",
+        "replace",
+        "ignore_hold",
+    ];
 }
 
 /// The payload of [`SwingDef::replace`]: which attack takes the swing's
