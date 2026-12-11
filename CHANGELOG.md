@@ -44,6 +44,10 @@ until then, per semver's "anything goes" pre-1.0 clause).
   (an off-GCD action's "only when ready") was otherwise asked again only
   at an unrelated event. Pinned by `gcd_wake` in `sim/exec.rs` (an
   off-GCD `o` after a 1.5 s GCD is cast at 1.5; without the wake, never).
+  A request for a rotation wake already pending at the same instant now
+  reuses it, so the GCD wake and a cooldown wake can't breed duplicates
+  (they doubled each cast until the horizon drain bound aborted the run;
+  pinned by `wakes_do_not_breed_duplicates`).
 - `ProcDef::unless`: damage events a proc cannot roll with. A hit whose
   sampled outcome fired any named event presents the proc no roll, so
   `"unless": ["miss"]` keeps an `on_hit` proc to landed hits (an attack
