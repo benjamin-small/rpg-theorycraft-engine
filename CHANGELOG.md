@@ -38,7 +38,10 @@ until then, per semver's "anything goes" pre-1.0 clause).
   the excluded bit, so a config whose excluding event never fires keeps
   its draw stream; expected value weighs the excluded branch 0, and the
   `on_crit` weight is `chance × Π (1 − named chance)`. An unknown event,
-  the event itself and a chain fail closed at `plan::compile`. Pinned
+  the event itself and a chain fail closed at `plan::compile`. With
+  several branched stages each draws its own mask, and the merged mask
+  a sampled hit reports (what `on_crit` reads) honours `unless` too: a
+  miss in one stage clears a crit in another. Pinned
   by `tests/event_unless.rs` (crit 100 / miss 100: no `on_crit`, four
   `on_non_crit`; EV crit 50 / miss 50 over 8 bolts: 2 marks vs 4; MC
   2000 × 100: 25 vs 50). `EventDef` gained a public field: exhaustive
