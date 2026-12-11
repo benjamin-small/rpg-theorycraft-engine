@@ -810,6 +810,10 @@ pub struct CompiledProc {
     /// [`crate::simdef::ProcDef::seen`], compiled; `None` when absent
     /// (every gain this proc makes takes the reaction delay).
     pub seen: Option<SimProgram>,
+    /// [`crate::simdef::ProcDef::unless`], resolved to plan event bits:
+    /// a hit whose sampled mask has any of them presents no roll. `0`
+    /// when absent (every qualifying hit rolls).
+    pub unless: u32,
 }
 
 /// One compiled [`crate::simdef::Rule`]: the action index it casts and its
@@ -915,6 +919,9 @@ pub struct SimPlan {
     pub queue_window: Option<f64>,
     /// [`crate::simdef::SimDefaults::settle`].
     pub settle: bool,
+    /// Whether any proc has an `unless` ([`CompiledProc::unless`]): EV
+    /// then measures each damaging cast's raw event chances to weigh it.
+    pub any_proc_unless: bool,
     /// [`crate::simdef::SimDefaults::interrupt_before_landing`].
     pub interrupt_before_landing: bool,
     /// [`crate::simdef::SimDefaults::channel_lag`] as `(mean, stddev)`,
@@ -3041,6 +3048,41 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             .collect();
         expected_buffs.sort_unstable();
         expected_buffs.dedup();
+        let mut unless = 0u32;
+        if !p.unless.is_empty() {
+            let fail = |what: String| PlanError {
+                what: format!("proc `{name}` unless: {what}"),
+            };
+            if !matches!(
+                p.trigger,
+                Trigger::OnHit | Trigger::OnCrit | Trigger::OnNonCrit
+            ) {
+                return Err(fail(
+                    "needs a hit trigger (on_hit, on_crit, on_non_crit): only a hit has \
+                     sampled events to exclude"
+                        .to_string(),
+                ));
+            }
+            if let Some(&bi) = expected_buffs.first() {
+                return Err(fail(format!(
+                    "the proc applies `ev_uptime: expected` buff `{}`, whose uptime model has \
+                     no exclusions",
+                    buffs[bi].name
+                )));
+            }
+            for e in &p.unless {
+                let Some(ei) = plan.event_index(e) else {
+                    return Err(fail(format!("unknown event `{e}`")));
+                };
+                if plan.event_unless(ei) != 0 {
+                    return Err(fail(format!(
+                        "event `{e}` has an `unless` of its own, so its rate depends on other \
+                         events"
+                    )));
+                }
+                unless |= 1 << ei;
+            }
+        }
         procs.push(CompiledProc {
             name: name.clone(),
             trigger: p.trigger,
@@ -3054,6 +3096,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             rolls: p.rolls.unwrap_or(simdef.defaults.proc_rolls),
             expected_buffs,
             seen,
+            unless,
         });
     }
 
@@ -3342,7 +3385,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         base: syms.react_base,
         buffs: syms.react_reads.borrow().iter().copied().collect(),
     });
+    let any_proc_unless = procs.iter().any(|p| p.unless != 0);
     Ok(SimPlan {
+        any_proc_unless,
         line_cd_timers,
         reaction,
         ev_inexact_removal,
@@ -3970,6 +4015,7 @@ mod tests {
                 extra: Default::default(),
                 rolls: None,
                 seen: None,
+                unless: Vec::new(),
                 trigger: Trigger::OnCrit,
                 chance: "lucky_hit_chance / 100 * 0.3".into(),
                 icd: 2.0,

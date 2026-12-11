@@ -4450,6 +4450,42 @@ pub struct ProcDef {
     /// would mean nothing), and the expression errors `chance` has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<String>,
+    /// Damage events (`GameDef` `events`) this proc cannot roll with: a
+    /// hit whose sampled outcome fired any of them presents this proc no
+    /// roll. Written `"unless": ["miss"]` for a proc on landed hits only.
+    ///
+    /// # Default
+    ///
+    /// EMPTY: every qualifying hit rolls, as before.
+    ///
+    /// # Semantics
+    ///
+    /// - **Monte Carlo:** the hit's sampled fired mask (the one its
+    ///   damage was priced with, `EventDef::unless` exclusions applied)
+    ///   gates the proc BEFORE the ICD check and the draw, so an excluded
+    ///   hit consumes no RNG draw — exactly as a filtered-out cast.
+    ///   A travelling cast's impact rolls against the mask sampled at
+    ///   its landing.
+    /// - **Expected value:** the roll is weighted by the probability that
+    ///   the trigger's own outcome holds AND none of the named events
+    ///   fired. The named events have no `unless` of their own (compile),
+    ///   so each fires at its own chance, independently: `on_hit` weighs
+    ///   `Π (1 − p)` over the named events, `on_crit` weighs the crit's
+    ///   raw chance times `Π (1 − p)` over the named events together with
+    ///   the events the crit itself is `unless` (each counted once), and
+    ///   `on_non_crit` weighs the `on_hit` weight minus the `on_crit` one.
+    ///
+    /// # Fail-closed
+    ///
+    /// At `sim::compile`: an unknown event name; an event with an
+    /// `unless` of its own (its rate would depend on other events); a
+    /// trigger that is not a hit (`on_cast`, `on_start`: no sampled
+    /// outcome); and a proc applying an `ev_uptime: expected` buff (its
+    /// uptime model has no exclusions). At run time, a hit sampled per
+    /// hit (`crit_rolls: "per_hit"` with several hits), which keeps no
+    /// per-hit mask — a positioned error naming the proc and action.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unless: Vec<String>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this proc.
@@ -4471,6 +4507,7 @@ impl ProcDef {
         "rolls",
         "effects",
         "seen",
+        "unless",
     ];
 }
 

@@ -1975,6 +1975,44 @@ impl Plan {
         Ok(p)
     }
 
+    /// pub(crate): the index of the event named `name`, if declared.
+    pub(crate) fn event_index(&self, name: &str) -> Option<usize> {
+        self.event_names.iter().position(|n| n == name)
+    }
+
+    /// pub(crate): the bits of the events event `ei` is `unless`
+    /// (`EventDef::unless`).
+    pub(crate) fn event_unless(&self, ei: usize) -> u32 {
+        self.events[ei].unless
+    }
+
+    /// pub(crate): each event's own `chance`, clamped to `[0, 1]`, for
+    /// one hit against `phase` — the raw per-event uniforms' thresholds,
+    /// before any `unless` exclusion — written to `out[..n_events]`.
+    /// Evaluated against the same prefix as [`Plan::crit_chance`] (see
+    /// its docs, COST included). Used by `sim::exec`'s EV weighting of a
+    /// proc's `unless` (`ProcDef::unless`).
+    pub(crate) fn event_chances(
+        &self,
+        build: &BuildState,
+        phase: &Phase,
+        scratch: &mut EvalScratch,
+        out: &mut [f64; MAX_EVENTS],
+    ) -> Result<(), PlanError> {
+        if self.events.is_empty() {
+            return Ok(());
+        }
+        self.validate_and_resolve_build_for_phase(build, phase, scratch)?;
+        self.fill_prefix_slots(build, phase, scratch)?;
+        for si in 0..self.event_stage_prefix {
+            self.eval_unbranched_stage(si, scratch)?;
+        }
+        for (ei, ev) in self.events.iter().enumerate() {
+            out[ei] = ev.chance.eval(&scratch.slots).clamp(0.0, 1.0);
+        }
+        Ok(())
+    }
+
     /// One Monte Carlo fired mask: a uniform per event, in event order
     /// (the draw stream every event has always had), then every event a
     /// fired `unless` event excludes cleared. The excluding events have
