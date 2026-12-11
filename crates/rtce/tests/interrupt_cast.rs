@@ -46,11 +46,13 @@ fn def(form_for: f64, stop: &str, bolt_extra: &str, defaults: &str) -> String {
 }
 
 /// What a run saw: (time, action) of every damaging landing, (time,
-/// segments landed, replacement) of every cancel, mana's (time, change,
+/// segments landed, replacement) of every cancel, the action each
+/// cancel names, mana's (time, change,
 /// amount) records, and the report.
 struct Seen {
     lands: Vec<(f64, String)>,
     cancels: Vec<(f64, u32, String)>,
+    cancelled: Vec<String>,
     mana: Vec<(f64, ResourceChange, f64)>,
     report: SimReport,
 }
@@ -67,6 +69,7 @@ fn try_run(def: &str, rules: &str, seconds: f64) -> Result<Seen, String> {
     .unwrap();
     let mut lands = Vec::new();
     let mut cancels = Vec::new();
+    let mut cancelled = Vec::new();
     let mut mana = Vec::new();
     let mut names = std::collections::HashMap::new();
     let report = sim::run_with_events(
@@ -88,10 +91,13 @@ fn try_run(def: &str, rules: &str, seconds: f64) -> Result<Seen, String> {
                 ..
             } => lands.push((e.time, names[&cast_id].clone())),
             SimEventKind::CastCancelled {
+                cast_id,
                 segments_landed,
                 replacement,
-                ..
-            } => cancels.push((e.time, segments_landed, replacement.to_string())),
+            } => {
+                cancels.push((e.time, segments_landed, replacement.to_string()));
+                cancelled.push(names[&cast_id].clone());
+            }
             SimEventKind::ResourceChanged {
                 resource: "mana",
                 change,
@@ -105,6 +111,7 @@ fn try_run(def: &str, rules: &str, seconds: f64) -> Result<Seen, String> {
     Ok(Seen {
         lands,
         cancels,
+        cancelled,
         mana,
         report,
     })
@@ -131,6 +138,8 @@ fn the_interrupted_cast_never_lands() {
     let s = run(&def(1.5, STOP, "", ""), BOLTS, 4.5);
     assert_eq!(at(&s.lands), [3.0, 4.0]);
     assert_eq!(s.cancels, [(1.5, 0, String::new())]);
+    // The cancel names the bolt, not `stop`, the free cast that ran it.
+    assert_eq!(s.cancelled, ["bolt"]);
     assert_eq!(s.report.actions["bolt"].cancelled, 1);
     assert_eq!(s.report.actions["bolt"].casts, 2);
     let s = run(&def(1.5, "", "", ""), BOLTS, 4.5);
@@ -187,6 +196,7 @@ fn a_channel_keeps_what_it_landed() {
     let s = run(&def(2.5, STOP, "", lag), RAYS, 6.0);
     assert_eq!(at(&s.lands), [2.0, 3.5, 4.5, 5.5]);
     assert_eq!(s.cancels, [(2.5, 1, String::new())]);
+    assert_eq!(s.cancelled, ["ray"]);
     let s = run(&def(2.5, "", "", lag), RAYS, 6.0);
     assert_eq!(at(&s.lands), [2.0, 3.0, 4.0, 5.25]);
 }

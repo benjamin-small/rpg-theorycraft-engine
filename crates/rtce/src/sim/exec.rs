@@ -1792,6 +1792,10 @@ struct Sim<'a, 'sink> {
     /// interruption with `refund` gives back. Rewritten at every cast
     /// start.
     in_flight_costs: Vec<(usize, f64)>,
+    /// The in-flight rotation cast's trace id (`None` untraced): what an
+    /// interruption's `CastCancelled` names, since the effect that
+    /// interrupts runs under another cast's id. Set at every cast start.
+    in_flight_trace_id: Option<u64>,
     /// No rule may start before this time: the end of the latest
     /// [`crate::simdef::SimDefaults::channel_lag`]. `0.0` until a
     /// channel ends (and always without the block).
@@ -1961,6 +1965,7 @@ impl<'a> Sim<'a, '_> {
             in_cast: false,
             cast_generation: 0,
             in_flight_costs: Vec::new(),
+            in_flight_trace_id: None,
             lag_until: 0.0,
             lag_rng: sim_plan
                 .channel_lag
@@ -3756,7 +3761,7 @@ impl<'a> Sim<'a, '_> {
             return Ok(());
         };
         self.cast_generation += 1;
-        if let Some(cast_id) = self.traced_cast_id() {
+        if let Some(cast_id) = self.in_flight_trace_id {
             self.emit(SimEventKind::CastCancelled {
                 cast_id,
                 segments_landed: self.segments_done,
@@ -5440,6 +5445,7 @@ impl<'a> Sim<'a, '_> {
             gcd.map(|seconds| now + seconds),
             None,
         );
+        self.in_flight_trace_id = self.traced_cast_id();
         // `spent.<resource>`: every resource, 0 where this cast pays none.
         for r in &mut self.resources {
             r.spent = 0.0;
