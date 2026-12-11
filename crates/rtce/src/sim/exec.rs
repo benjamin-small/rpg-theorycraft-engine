@@ -3751,7 +3751,7 @@ impl<'a> Sim<'a, '_> {
     /// replacement, clear the in-flight state (a pending `landing`
     /// cooldown and cast-start snapshot included), count it in
     /// `cancelled` and, with `refund`, give back what the cast paid at
-    /// its start. The GCD runs on. A cast its `actions` list leaves out
+    /// its start. The GCD runs on, or ends by `gcd_after`. A cast its `actions` list leaves out
     /// goes on.
     fn interrupt_cast(&mut self, ii: usize) -> Result<(), PlanError> {
         let Some(action) = self.committed else {
@@ -3760,6 +3760,7 @@ impl<'a> Sim<'a, '_> {
         let sim_plan = self.sim_plan;
         let x = &sim_plan.interrupts[ii];
         let refund = x.refund;
+        let gcd_after = x.gcd_after;
         let now = self.time;
         if self.in_cast {
             return Err(PlanError {
@@ -3790,6 +3791,9 @@ impl<'a> Sim<'a, '_> {
         self.cast_rule = None;
         self.actions[action].cooldown_pending = None;
         self.actions[action].cancelled += 1;
+        if let Some(g) = gcd_after {
+            self.gcd_ready_at = self.gcd_ready_at.min(now + g);
+        }
         if refund {
             let costs = std::mem::take(&mut self.in_flight_costs);
             for &(ri, amount) in &costs {

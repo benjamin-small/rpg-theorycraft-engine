@@ -682,6 +682,8 @@ pub struct CompiledInterrupt {
     /// Indices into [`SimPlan::actions`] of the casts it interrupts;
     /// empty: any.
     pub actions: Vec<usize>,
+    /// [`crate::simdef::InterruptCast::gcd_after`], validated.
+    pub gcd_after: Option<f64>,
 }
 
 /// One compiled [`crate::simdef::EffectDef::Spend`]: the resource it
@@ -2511,6 +2513,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         interrupts.push(CompiledInterrupt {
             refund: x.refund,
             actions: x.actions.iter().map(|a| action_index(a)).collect(),
+            gcd_after: x.gcd_after,
         });
         CompiledEffect::InterruptCast(interrupts.len() - 1)
     };
@@ -3495,6 +3498,15 @@ fn check_interrupt(
         if !simdef.actions.contains_key(a) {
             return Err(PlanError {
                 what: format!("{owner}: unknown action `{a}` in an `interrupt_cast` effect"),
+            });
+        }
+    }
+    if let Some(g) = x.gcd_after {
+        if !g.is_finite() || g < 0.0 {
+            return Err(PlanError {
+                what: format!(
+                    "{owner}: `interrupt_cast` `gcd_after` must be finite and >= 0 (got {g})"
+                ),
             });
         }
     }

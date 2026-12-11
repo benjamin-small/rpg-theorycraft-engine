@@ -3914,7 +3914,8 @@ pub enum EffectDef {
     ///
     /// # Interactions
     ///
-    /// - The GCD the cast started runs on; the rotation decides again at
+    /// - The GCD the cast started runs on (or ends early, with
+    ///   [`InterruptCast::gcd_after`]); the rotation decides again at
     ///   this instant, as after any event.
     /// - A cooldown armed at cast start stays armed; the cost paid at
     ///   cast start comes back only with [`InterruptCast::refund`].
@@ -3933,7 +3934,7 @@ pub enum EffectDef {
 }
 
 /// The payload of [`EffectDef::InterruptCast`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InterruptCast {
     /// Give back the cost the interrupted cast paid at its start (each
@@ -3977,7 +3978,40 @@ pub struct InterruptCast {
     /// See [`EffectDef::InterruptCast`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
+    /// End the GCD the interrupted cast started no later than this many
+    /// seconds after the interruption, as SimulationCraft does: the
+    /// actor acts again ~0.2 s after the form's end cuts a cast, not
+    /// when that cast's GCD would have ended.
+    ///
+    /// # Default
+    ///
+    /// `None`: the GCD runs on to its end.
+    ///
+    /// # Evaluation instant
+    ///
+    /// A literal, checked at `sim::compile` (finite, `>= 0`; anything
+    /// else is a compile error naming the owner). Applied only when a
+    /// cast is interrupted: the GCD then ends at the earlier of its own
+    /// end and the interruption plus this.
+    ///
+    /// # Interactions
+    ///
+    /// Nothing when the effect interrupts nothing (an idle actor, or a
+    /// cast its `actions` leaves out). Cooldowns and a channel's lag are
+    /// untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcd_after: Option<f64>,
 }
+
+/// Bitwise on `gcd_after`, as [`DelayedCast`] is on `after`.
+impl PartialEq for InterruptCast {
+    fn eq(&self, other: &Self) -> bool {
+        self.refund == other.refund
+            && self.actions == other.actions
+            && self.gcd_after.map(f64::to_bits) == other.gcd_after.map(f64::to_bits)
+    }
+}
+impl Eq for InterruptCast {}
 
 /// The payload of [`EffectDef::Spend`]: which resource, and how much.
 ///

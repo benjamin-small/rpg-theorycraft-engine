@@ -225,7 +225,8 @@ fn the_key_parses_and_round_trips() {
         e,
         EffectDef::InterruptCast(InterruptCast {
             refund: false,
-            actions: Vec::new()
+            actions: Vec::new(),
+            gcd_after: None
         })
     );
     let e: EffectDef = serde_json::from_str(REFUND).unwrap();
@@ -233,7 +234,8 @@ fn the_key_parses_and_round_trips() {
         e,
         EffectDef::InterruptCast(InterruptCast {
             refund: true,
-            actions: Vec::new()
+            actions: Vec::new(),
+            gcd_after: None
         })
     );
     let back: EffectDef = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
@@ -364,5 +366,45 @@ fn later_effects_read_the_interrupted_world() {
             (1.0, ResourceChange::Cost, 90.0),
             (2.0, ResourceChange::Cost, 80.0),
         ]
+    );
+}
+
+/// `gcd_after` ends the interrupted cast's GCD at most that long after
+/// the interruption (SimulationCraft acts again ~0.2 s after the form's
+/// end cuts a cast, not when its GCD would have ended). `bolt` begins at
+/// 1 (GCD to 2) and is cut at 1.5; with `gcd_after: 0.25` the next bolt
+/// begins at 1.75 and lands at 2.75, then 3.75. With `gcd_after: 2` the
+/// GCD's own end (2) comes first: bolts land at 3 and 4, as with none.
+#[test]
+fn gcd_after_ends_the_gcd_early() {
+    let soon = r#"{ "interrupt_cast": { "gcd_after": 0.25 } }"#;
+    let s = run(&def(1.5, soon, "", ""), BOLTS, 4.5);
+    assert_eq!(at(&s.lands), [2.75, 3.75]);
+    let late = r#"{ "interrupt_cast": { "gcd_after": 2 } }"#;
+    let s = run(&def(1.5, late, "", ""), BOLTS, 4.5);
+    assert_eq!(at(&s.lands), [3.0, 4.0]);
+}
+
+/// `gcd_after` parses and round-trips; a negative or non-finite one
+/// fails closed at compile, naming the owner.
+#[test]
+fn gcd_after_parses_and_fails_closed() {
+    let e: EffectDef =
+        serde_json::from_str(r#"{ "interrupt_cast": { "gcd_after": 0.25 } }"#).unwrap();
+    assert_eq!(
+        e,
+        EffectDef::InterruptCast(InterruptCast {
+            refund: false,
+            actions: Vec::new(),
+            gcd_after: Some(0.25)
+        })
+    );
+    let back: EffectDef = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+    assert_eq!(back, e);
+    let bad = r#"{ "interrupt_cast": { "gcd_after": -1 } }"#;
+    let e = try_run(&def(1.5, bad, "", ""), BOLTS, 4.5).err().unwrap();
+    assert!(
+        e.contains("action `stop`: `interrupt_cast` `gcd_after` must be finite and >= 0 (got -1)"),
+        "{e}"
     );
 }
