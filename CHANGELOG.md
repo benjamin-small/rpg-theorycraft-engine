@@ -30,6 +30,14 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `PeriodicDef::last_tick_full`: with `partial`, the expiry's tick is
+  a whole tick, not a share — a SimulationCraft channel whose ticks slow
+  mid-way keeps its length and still ticks at its end at full damage.
+  Only an expiry ticks, and a tick already landed at that instant means
+  none, as with `partial`. Setting it without `partial` fails closed at
+  `sim::compile`. Pinned by `tests/periodic.rs` (5 s, period 2: ticks
+  at 2, 4 and a whole one at 5, 300 vs 250; at a 4 s expiry nothing
+  more, 200; hasted to period 1 over 6.5 s: 600).
 - A rotation decision that finds nothing to cast while the GCD is held
   now wakes again when the GCD ends (SimulationCraft's actor re-reads
   its list when it is ready). A rule waiting only on `gcd_remaining <= 0`

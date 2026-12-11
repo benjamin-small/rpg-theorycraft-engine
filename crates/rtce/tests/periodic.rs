@@ -370,3 +370,49 @@ fn bad_periodic_buffs_fail_to_compile() {
         "{e}"
     );
 }
+
+/// `dotted` with `partial` and `last_tick_full`: the expiry's tick is a
+/// whole one, as a SimulationCraft channel's last tick at its end.
+fn full_last(dur: &str, period: &str) -> String {
+    dotted(dur, period, true).replace(
+        r#""partial": true"#,
+        r#""partial": true, "last_tick_full": true"#,
+    )
+}
+
+/// `last_tick_full`: 5 s, period 2: ticks at 2 and 4, and the expiry at
+/// 5 a whole tick: 300 (contrast `partial` alone, half a tick: 250).
+/// Where a tick lands at the expiry (4 s), nothing more: 200. With haste
+/// from 1 (period 1 after the tick at 2) over 6.5 s: 2, 3, 4, 5, 6 and a
+/// whole tick at 6.5: 600.
+#[test]
+fn last_tick_full_pays_a_whole_tick_at_the_expiry() {
+    let (r, ticks) = run(&full_last("5.0", "2"), APPLY, 10.0);
+    assert_eq!(times(&ticks), [2.0, 4.0, 5.0]);
+    assert_eq!(damages(&ticks), [100.0, 100.0, 100.0]);
+    assert_eq!(r.total.total_damage, 300.0);
+    let (r, _) = run(&dotted("5.0", "2", true), APPLY, 10.0);
+    assert_eq!(r.total.total_damage, 250.0);
+    let (r, ticks) = run(&full_last("4.0", "2"), APPLY, 10.0);
+    assert_eq!(times(&ticks), [2.0, 4.0]);
+    assert_eq!(r.total.total_damage, 200.0);
+    let haste = rules(r#", { "action": "haste" }"#);
+    let (r, ticks) = run(&full_last("6.5", "2 / (1 + buff.hasted)"), &haste, 10.0);
+    assert_eq!(times(&ticks), [2.0, 3.0, 4.0, 5.0, 6.0, 6.5]);
+    assert_eq!(r.total.total_damage, 600.0);
+}
+
+/// `last_tick_full` without `partial` means nothing: a compile error
+/// naming the buff.
+#[test]
+fn last_tick_full_needs_partial() {
+    let def = dotted("5.0", "2", false).replace(
+        r#""partial": false"#,
+        r#""partial": false, "last_tick_full": true"#,
+    );
+    let e = try_compile(&def, APPLY).err().unwrap();
+    assert!(
+        e.contains("buff `dot` periodic: `last_tick_full` needs `partial`"),
+        "{e}"
+    );
+}

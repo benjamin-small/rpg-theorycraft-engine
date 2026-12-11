@@ -7699,7 +7699,12 @@ impl<'a> Sim<'a, '_> {
             let share = (now - inst.tick_last) / inst.tick_period;
             inst.tick_last = now;
             if share > 1e-9 {
-                self.free_cast_scaled(pd.action, FreeBy::Periodic(bi), share.min(1.0))?;
+                let share = if pd.last_tick_full {
+                    1.0
+                } else {
+                    share.min(1.0)
+                };
+                self.free_cast_scaled(pd.action, FreeBy::Periodic(bi), share)?;
             }
         }
         Ok(())
@@ -7720,7 +7725,11 @@ impl<'a> Sim<'a, '_> {
         if share <= 1e-9 {
             return Ok(());
         }
-        let share = share.min(1.0);
+        let share = if pd.last_tick_full {
+            1.0
+        } else {
+            share.min(1.0)
+        };
         self.buffs[bi].periodic_last = self.time;
         self.free_cast_scaled(pd.action, FreeBy::Periodic(bi), share)
     }

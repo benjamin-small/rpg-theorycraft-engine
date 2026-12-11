@@ -2964,6 +2964,22 @@ pub struct PeriodicDef {
     /// Whether an expiry pays a partial last tick (see the type docs).
     #[serde(default)]
     pub partial: bool,
+    /// With [`PeriodicDef::partial`], the expiry's tick is a WHOLE tick,
+    /// not a share: a SimulationCraft channel whose ticks slow mid-way
+    /// still ticks at its fixed end, at full damage. The rest of
+    /// `partial`'s rules stand: only an expiry ticks, a tick already
+    /// landed at that instant (a share of 0) means none, and with
+    /// [`PeriodicDef::per_instance`] each instance's expiry.
+    ///
+    /// # Default
+    ///
+    /// `false`: the share-scaled tick.
+    ///
+    /// # Fail-closed
+    ///
+    /// At `sim::compile`: setting it without `partial`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_tick_full: bool,
     /// One clock PER INSTANCE instead of one per buff: every instance of
     /// an `add_independent` buff ticks on its own clock, a summoned pet
     /// each of whose attacks is a tick, several alive at once.
@@ -3084,6 +3100,7 @@ impl PeriodicDef {
         "first",
         "ticks",
         "last_action",
+        "last_tick_full",
     ];
 }
 

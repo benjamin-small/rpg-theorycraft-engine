@@ -553,6 +553,9 @@ pub struct CompiledPeriodic {
     pub period: CompiledValue,
     /// Whether an expiry pays a partial last tick.
     pub partial: bool,
+    /// Whether that tick is a whole one
+    /// ([`crate::simdef::PeriodicDef::last_tick_full`]).
+    pub last_tick_full: bool,
     /// One clock per instance ([`crate::simdef::PeriodicDef::per_instance`]).
     pub per_instance: bool,
     /// Seconds to a clock's first tick ([`crate::simdef::PeriodicDef::first`]),
@@ -2814,7 +2817,11 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         Some(i)
                     }
                 };
+                if pd.last_tick_full && !pd.partial {
+                    return Err(fail("`last_tick_full` needs `partial`".into()));
+                }
                 Some(CompiledPeriodic {
+                    last_tick_full: pd.last_tick_full,
                     ticks: pd.ticks,
                     last_action,
                     per_instance: pd.per_instance,
