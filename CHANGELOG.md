@@ -31,6 +31,14 @@ until then, per semver's "anything goes" pre-1.0 clause).
 
 ### Added
 
+- `SwingDef::ignore_hold`: a swing that no cast's `swing_hold` holds. A
+  `push` cast leaves its landing where it was and a `skip` channel does
+  not stop it landing; absent (`false`) holds it as before.
+  SimulationCraft holds a player's own auto attacks around its casts but
+  not its pet's (a Survival Hunter's pet through Boomstick). Pinned by
+  `tests/swing_hold.rs` (a pet beside the held swing: `push` 700 vs 600
+  held, `skip` 600 vs 400).
+
 - `Rule::set` and `Rotation::variables`: rotation variables, state the
   rules keep across decisions (SimulationCraft's APL `variable` entries).
   A `set` rule casts nothing: when a decision scan reaches it and its

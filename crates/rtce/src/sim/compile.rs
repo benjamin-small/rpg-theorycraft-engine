@@ -735,6 +735,9 @@ pub struct CompiledSwing {
     /// The attack that takes a swing's place at a chance
     /// ([`crate::simdef::SwingDef::replace`]), if any.
     pub replace: Option<CompiledSwingReplace>,
+    /// Whether this swing ignores every cast's swing hold
+    /// ([`crate::simdef::SwingDef::ignore_hold`]).
+    pub ignore_hold: bool,
 }
 
 /// A compiled [`crate::simdef::SwingReplace`].
@@ -3014,6 +3017,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             start: w.start + 0.0,
             buff,
             replace,
+            ignore_hold: w.ignore_hold,
         });
     }
 
