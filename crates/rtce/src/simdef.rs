@@ -3857,6 +3857,68 @@ pub enum EffectDef {
     /// - Traced as a `Cost` resource change of the cast or proc that ran
     ///   the list.
     Spend(Spend),
+    /// Stop the actor's in-flight cast NOW — a hard cast before it
+    /// completes, or a channel before its last segment lands — as the
+    /// game does when something ends the state a cast needs
+    /// (SimulationCraft's Void Metamorphosis: the form ending interrupts
+    /// the Predator's Wake or Devour being cast in it). Written
+    /// `{ "interrupt_cast": { "refund": true } }`.
+    ///
+    /// # Default
+    ///
+    /// None; see [`InterruptCast::refund`] for its one field.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Where the effect sits in its list. With no cast in flight (the
+    /// actor idle, or the cast already landing its last part) it does
+    /// nothing. Otherwise the cast ends at once: its pending completion or
+    /// next segment never lands (no damage, `gain`, effects or procs of
+    /// it from here; segments already landed stay landed), a
+    /// [`ActionDef::cooldown_from`] `landing` cooldown it has not armed
+    /// stays unarmed, and its cast-start snapshot is dropped.
+    ///
+    /// # Interactions
+    ///
+    /// - The GCD the cast started runs on; the rotation decides again at
+    ///   this instant, as after any event.
+    /// - A cooldown armed at cast start stays armed; the cost paid at
+    ///   cast start comes back only with [`InterruptCast::refund`].
+    /// - No [`SimDefaults::channel_lag`] follows (the channel did not
+    ///   end by landing), as for a cancelled channel.
+    /// - Counted in the action's `cancelled`, and traced as a
+    ///   `CastCancelled` with no replacement.
+    /// - Allowed on actions, segments and procs (it free-casts nothing).
+    ///   Inside an in-cast action ([`Rule::while_casting`]) it is a run
+    ///   error: the outer cast is set aside there.
+    InterruptCast(InterruptCast),
+}
+
+/// The payload of [`EffectDef::InterruptCast`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterruptCast {
+    /// Give back the cost the interrupted cast paid at its start (each
+    /// resource up to its max), as the game does for a hard cast whose
+    /// cost is taken only when it completes.
+    ///
+    /// # Default
+    ///
+    /// `false`: the cost stays paid.
+    ///
+    /// # Evaluation instant
+    ///
+    /// At the interruption: each resource is settled to now, then
+    /// credited what the cast paid of it (the amounts evaluated at its
+    /// start), clamped to the resource's max; traced as `Gain`s.
+    ///
+    /// # Interactions
+    ///
+    /// `spent.<resource>` keeps the interrupted cast's payment until the
+    /// next rotation cast starts. A refund can lift a pool off empty;
+    /// nothing re-applies a buff its cost ended.
+    #[serde(default)]
+    pub refund: bool,
 }
 
 /// The payload of [`EffectDef::Spend`]: which resource, and how much.
@@ -4087,6 +4149,7 @@ impl<'de> Deserialize<'de> for EffectDef {
             "delayed_cast",
             "extend_buff",
             "spend",
+            "interrupt_cast",
         ];
         struct V;
         impl<'de> serde::de::Visitor<'de> for V {
@@ -4094,7 +4157,7 @@ impl<'de> Deserialize<'de> for EffectDef {
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str(
                     "an effect entry: `{ \"apply_buff\": … }`, `{ \"cast_action\": … }`, \
-                     `{ \"remove_buff\": … }`, `{ \"remove_stack\": … }`, `{ \"remove_instance\": … }`, `{ \"delayed_cast\": … }`, `{ \"extend_buff\": … }` or `{ \"spend\": … }`",
+                     `{ \"remove_buff\": … }`, `{ \"remove_stack\": … }`, `{ \"remove_instance\": … }`, `{ \"delayed_cast\": … }`, `{ \"extend_buff\": … }`, `{ \"spend\": … }` or `{ \"interrupt_cast\": … }`",
                 )
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -4113,6 +4176,7 @@ impl<'de> Deserialize<'de> for EffectDef {
                         "delayed_cast" => EffectDef::DelayedCast(map.next_value()?),
                         "extend_buff" => EffectDef::ExtendBuff(map.next_value()?),
                         "spend" => EffectDef::Spend(map.next_value()?),
+                        "interrupt_cast" => EffectDef::InterruptCast(map.next_value()?),
                         _ if key.starts_with('_') => {
                             map.next_value::<serde::de::IgnoredAny>()?;
                             continue;
@@ -4129,7 +4193,7 @@ impl<'de> Deserialize<'de> for EffectDef {
                         return Err(A::Error::custom(
                             "an effect entry takes exactly one of `apply_buff`, \
                              `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, \
-                             `delayed_cast`, `extend_buff` or `spend`, got more than one",
+                             `delayed_cast`, `extend_buff`, `spend` or `interrupt_cast`, got more than one",
                         ));
                     }
                     effect = Some(parsed);
@@ -4138,7 +4202,7 @@ impl<'de> Deserialize<'de> for EffectDef {
                     A::Error::custom(
                         "an effect entry needs exactly one of `apply_buff`, `cast_action`, \
                          `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast`, \
-                         `extend_buff` or `spend`",
+                         `extend_buff`, `spend` or `interrupt_cast`",
                     )
                 })
             }
@@ -5205,7 +5269,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string().contains(
-                "an effect entry needs exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast`, `extend_buff` or `spend`"
+                "an effect entry needs exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast`, `extend_buff`, `spend` or `interrupt_cast`"
             ),
             "got: {e}"
         );
@@ -5220,7 +5284,7 @@ mod tests {
         .unwrap_err();
         assert!(
             e.to_string()
-                .contains("an effect entry takes exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast`, `extend_buff` or `spend`, got more than one"),
+                .contains("an effect entry takes exactly one of `apply_buff`, `cast_action`, `remove_buff`, `remove_stack`, `remove_instance`, `delayed_cast`, `extend_buff`, `spend` or `interrupt_cast`, got more than one"),
             "got: {e}"
         );
     }

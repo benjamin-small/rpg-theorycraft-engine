@@ -851,11 +851,18 @@ impl Ord for FTime {
 /// this list is shorter than the design spec's six named kinds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Event {
-    /// `action`'s in-flight cast finishes at this time.
-    CastComplete { action: usize },
+    /// `action`'s in-flight cast finishes at this time, IF no
+    /// interruption ([`crate::simdef::EffectDef::InterruptCast`]) has
+    /// bumped the cast generation since it was scheduled.
+    CastComplete { action: usize, generation: u64 },
     /// Segment `segment` of `action`'s in-flight segmented cast lands at
-    /// this time (see [`Sim::land_segment`]).
-    SegmentLand { action: usize, segment: usize },
+    /// this time (see [`Sim::land_segment`]), under the same generation
+    /// guard as [`Event::CastComplete`].
+    SegmentLand {
+        action: usize,
+        segment: usize,
+        generation: u64,
+    },
     /// `buff`'s earliest live instance expires at this time, IF the buff
     /// is still at `generation` (an APPLICATION since this was scheduled
     /// bumps it, making this event stale — processed as a no-op; see
@@ -1776,6 +1783,15 @@ struct Sim<'a, 'sink> {
     /// being cast inside the in-flight cast: its landing must not end
     /// the outer cast ([`Sim::land`]).
     in_cast: bool,
+    /// Bumped by every interruption
+    /// ([`crate::simdef::EffectDef::InterruptCast`]); a pending
+    /// [`Event::CastComplete`] or [`Event::SegmentLand`] scheduled under
+    /// an older value is stale and lands nothing.
+    cast_generation: u64,
+    /// What the in-flight cast paid at its start, per resource: what an
+    /// interruption with `refund` gives back. Rewritten at every cast
+    /// start.
+    in_flight_costs: Vec<(usize, f64)>,
     /// No rule may start before this time: the end of the latest
     /// [`crate::simdef::SimDefaults::channel_lag`]. `0.0` until a
     /// channel ends (and always without the block).
@@ -1943,6 +1959,8 @@ impl<'a> Sim<'a, '_> {
             prev_gcd: None,
             poll_pending: false,
             in_cast: false,
+            cast_generation: 0,
+            in_flight_costs: Vec::new(),
             lag_until: 0.0,
             lag_rng: sim_plan
                 .channel_lag
@@ -3563,6 +3581,7 @@ impl<'a> Sim<'a, '_> {
                 }
                 CompiledEffect::ExtendBuff(ei) => self.extend_buff(ei)?,
                 CompiledEffect::Spend(si) => self.spend(si)?,
+                CompiledEffect::InterruptCast { refund } => self.interrupt_cast(refund)?,
                 // `sim::compile` rejects a `cast_action` effect on an
                 // action (an action free-casting an action reopens the
                 // A→B→A recursion the free-cast guard closed), so no
@@ -3708,6 +3727,70 @@ impl<'a> Sim<'a, '_> {
                 generation,
             },
         )
+    }
+
+    /// Stop the actor's in-flight cast now — the
+    /// [`crate::simdef::EffectDef::InterruptCast`] effect. Nothing when
+    /// no cast is in flight. Otherwise: bump the cast generation (its
+    /// pending landing goes stale), trace a `CastCancelled` with no
+    /// replacement, clear the in-flight state (a pending `landing`
+    /// cooldown and cast-start snapshot included), count it in
+    /// `cancelled` and, with `refund`, give back what the cast paid at
+    /// its start. The GCD runs on.
+    fn interrupt_cast(&mut self, refund: bool) -> Result<(), PlanError> {
+        if !self.mid_cast {
+            return Ok(());
+        }
+        let now = self.time;
+        if self.in_cast {
+            return Err(PlanError {
+                what: format!(
+                    "an `interrupt_cast` effect ran inside an in-cast action \
+                     (`while_casting`) at t={now}; the outer cast is set aside there"
+                ),
+            });
+        }
+        let Some((action, _)) = self.in_flight else {
+            // A segmented cast between an instant segment's landing and
+            // its next start: nothing pending to interrupt.
+            return Ok(());
+        };
+        self.cast_generation += 1;
+        if let Some(cast_id) = self.traced_cast_id() {
+            self.emit(SimEventKind::CastCancelled {
+                cast_id,
+                segments_landed: self.segments_done,
+                replacement: "",
+            });
+        }
+        self.mid_cast = false;
+        self.in_flight = None;
+        self.segments_done = 0;
+        self.segments_total = 0;
+        self.pending_snapshot = None;
+        self.cast_rule = None;
+        self.actions[action].cooldown_pending = None;
+        self.actions[action].cancelled += 1;
+        if refund {
+            let costs = std::mem::take(&mut self.in_flight_costs);
+            for &(ri, amount) in &costs {
+                self.settle_resource(ri, now);
+                let before = self.resources[ri].amount;
+                if self.sim_plan.resources[ri].units.is_some() {
+                    // A unit pool's cost is whole units: refill as many.
+                    self.gain_units(ri, amount);
+                } else {
+                    let max = self.resource_max[ri];
+                    self.resources[ri].amount = (before.min(max) + amount).min(max);
+                }
+                if self.resources[ri].amount != before {
+                    self.trace_resource(ri, ResourceChange::Gain, self.traced_cast_id());
+                }
+            }
+            self.in_flight_costs = costs;
+            self.refresh_time_varying_slots();
+        }
+        Ok(())
     }
 
     /// Take from a resource now — the
@@ -5365,6 +5448,8 @@ impl<'a> Sim<'a, '_> {
             self.resources[ri].spent = amt;
         }
         self.pay_cost(&costs, now);
+        self.in_flight_costs.clear();
+        self.in_flight_costs.extend_from_slice(&costs);
         if from_landing {
             self.actions[action].cooldown_pending = Some(cooldown);
         } else {
@@ -5434,7 +5519,13 @@ impl<'a> Sim<'a, '_> {
             }
             self.mid_cast = true;
             self.in_flight = Some((action, now + ct));
-            self.schedule(now + ct, Event::CastComplete { action })?;
+            self.schedule(
+                now + ct,
+                Event::CastComplete {
+                    action,
+                    generation: self.cast_generation,
+                },
+            )?;
             if self.sim_plan.actions[action].swing_hold == Some(SwingHold::Push) && !self.in_cast {
                 self.push_swings(ct)?;
             }
@@ -5493,7 +5584,14 @@ impl<'a> Sim<'a, '_> {
                 self.capture_world(action, Part::Segment(segment), true, "at segment start")?;
         }
         self.in_flight = Some((action, now + d));
-        self.schedule(now + d, Event::SegmentLand { action, segment })?;
+        self.schedule(
+            now + d,
+            Event::SegmentLand {
+                action,
+                segment,
+                generation: self.cast_generation,
+            },
+        )?;
         Ok(true)
     }
 
@@ -5526,8 +5624,11 @@ impl<'a> Sim<'a, '_> {
             } else {
                 None
             };
+            let generation = self.cast_generation;
             self.land(action, Part::Segment(segment))?;
-            if next == n {
+            if next == n || generation != self.cast_generation {
+                // The last landing, or this landing's own effects
+                // interrupted the cast: nothing more of it lands.
                 return Ok(());
             }
             if let Some(wi) = cut {
@@ -6837,6 +6938,7 @@ impl<'a> Sim<'a, '_> {
                 }
                 CompiledEffect::ExtendBuff(ei) => self.extend_buff(ei)?,
                 CompiledEffect::Spend(si) => self.spend(si)?,
+                CompiledEffect::InterruptCast { refund } => self.interrupt_cast(refund)?,
                 CompiledEffect::DelayedCast(di) => {
                     let d = sim_plan.delayed_casts[di];
                     self.schedule(
@@ -7538,8 +7640,22 @@ impl<'a> Sim<'a, '_> {
             // wake (a restart superseded it: nothing changed here).
             let mut decide = true;
             match item.event {
-                Event::CastComplete { action } => self.complete_cast(action)?,
-                Event::SegmentLand { action, segment } => self.land_segment(action, segment)?,
+                // A stale landing (its cast was interrupted) lands
+                // nothing; the decision still runs, as after any event.
+                Event::CastComplete { action, generation } => {
+                    if generation == self.cast_generation {
+                        self.complete_cast(action)?
+                    }
+                }
+                Event::SegmentLand {
+                    action,
+                    segment,
+                    generation,
+                } => {
+                    if generation == self.cast_generation {
+                        self.land_segment(action, segment)?
+                    }
+                }
                 Event::BuffExpire { buff, generation } => {
                     self.handle_buff_expire(buff, generation)?
                 }
@@ -7664,11 +7780,13 @@ impl<'a> Sim<'a, '_> {
     /// likelihood order.
     fn horizon_drain_error(&self, item: &QueueItem) -> PlanError {
         let culprit = match item.event {
-            Event::CastComplete { action } => format!(
+            Event::CastComplete { action, .. } => format!(
                 "cast completion of action `{}`",
                 self.sim_plan.actions[action].name
             ),
-            Event::SegmentLand { action, segment } => format!(
+            Event::SegmentLand {
+                action, segment, ..
+            } => format!(
                 "landing of segment {segment} of action `{}`",
                 self.sim_plan.actions[action].name
             ),

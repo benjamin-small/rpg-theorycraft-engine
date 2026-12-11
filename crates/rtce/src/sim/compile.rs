@@ -664,6 +664,12 @@ pub enum CompiledEffect {
     /// Take from a resource as the entry at this index in
     /// [`SimPlan::spends`] says (see [`crate::simdef::EffectDef::Spend`]).
     Spend(usize),
+    /// Stop the actor's in-flight cast, giving back its cost when
+    /// `refund` (see [`crate::simdef::EffectDef::InterruptCast`]).
+    InterruptCast {
+        /// [`crate::simdef::InterruptCast::refund`].
+        refund: bool,
+    },
 }
 
 /// One compiled [`crate::simdef::EffectDef::Spend`]: the resource it
@@ -1877,6 +1883,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     EffectDef::Spend(x) => {
                         check_spend(&format!("action `{name}` segment {i}"), x, simdef)?;
                     }
+                    EffectDef::InterruptCast(_) => {}
                     EffectDef::RemoveInstance(x) => {
                         check_instance_removal(&format!("action `{name}` segment {i}"), x, simdef)?;
                     }
@@ -1938,6 +1945,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 EffectDef::Spend(x) => {
                     check_spend(&format!("action `{name}`"), x, simdef)?;
                 }
+                EffectDef::InterruptCast(_) => {}
                 EffectDef::RemoveInstance(x) => {
                     check_instance_removal(&format!("action `{name}`"), x, simdef)?;
                 }
@@ -2161,6 +2169,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 EffectDef::Spend(x) => {
                     check_spend(&format!("proc `{name}`"), x, simdef)?;
                 }
+                EffectDef::InterruptCast(_) => {}
                 EffectDef::RemoveInstance(x) => {
                     check_instance_removal(&format!("proc `{name}`"), x, simdef)?;
                 }
@@ -2510,6 +2519,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                             extension(x, format!("action `{name}` segment {i}"))?
                         }
                         EffectDef::Spend(x) => spending(x, format!("action `{name}` segment {i}"))?,
+                        EffectDef::InterruptCast(x) => {
+                            CompiledEffect::InterruptCast { refund: x.refund }
+                        }
                         EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                             unreachable!("free casts on a segment rejected above")
                         }
@@ -2571,6 +2583,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         },
                         EffectDef::ExtendBuff(x) => extension(x, format!("action `{name}`"))?,
                         EffectDef::Spend(x) => spending(x, format!("action `{name}`"))?,
+                        EffectDef::InterruptCast(x) => {
+                            CompiledEffect::InterruptCast { refund: x.refund }
+                        }
                         EffectDef::CastAction(_) | EffectDef::DelayedCast(_) => {
                             unreachable!("free casts on an action rejected above")
                         }
@@ -2913,6 +2928,9 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         },
                         EffectDef::ExtendBuff(x) => extension(x, format!("proc `{name}`"))?,
                         EffectDef::Spend(x) => spending(x, format!("proc `{name}`"))?,
+                        EffectDef::InterruptCast(x) => {
+                            CompiledEffect::InterruptCast { refund: x.refund }
+                        }
                         EffectDef::DelayedCast(d) => {
                             delayed_casts.push(CompiledDelayedCast {
                                 action: action_index(&d.action),
@@ -3429,6 +3447,7 @@ fn effect_key(e: &EffectDef) -> &'static str {
         EffectDef::DelayedCast(_) => "delayed_cast",
         EffectDef::ExtendBuff(_) => "extend_buff",
         EffectDef::Spend(_) => "spend",
+        EffectDef::InterruptCast(_) => "interrupt_cast",
     }
 }
 

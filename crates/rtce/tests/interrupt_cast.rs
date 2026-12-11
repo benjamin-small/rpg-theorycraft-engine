@@ -1,0 +1,223 @@
+//! `EffectDef::InterruptCast`: an effect stops the actor's in-flight
+//! cast, as SimulationCraft's Void Metamorphosis ending interrupts the
+//! Predator's Wake being cast in it. Every pin is hand-derived from the
+//! schedule in its comment, with a contrast run that changes only the
+//! setting under test.
+//!
+//! The fixture: one stat (`dmg` = 100), a 1 s GCD, `mana` (100, no
+//! regen). `go` (instant, cooldown 100) applies `form` for `form_for`
+//! seconds; `form` free-casts `stop` when it expires, and `stop`'s
+//! effects are the test's. `bolt` (1 s cast) costs 10 mana and deals
+//! 100; `ray` is a 3 × 1 s channel, 100 a segment.
+
+use rtce::build::BuildState;
+use rtce::gamedef::GameDef;
+use rtce::plan;
+use rtce::scenario::Scenario;
+use rtce::sim::{self, ResourceChange, SimEvent, SimEventKind, SimReport};
+use rtce::simdef::{EffectDef, InterruptCast, SimDef};
+
+fn game() -> GameDef {
+    serde_json::from_str(
+        r#"{ "stats": ["dmg"],
+             "pipeline": [ { "name": "hit", "expr": "dmg" } ],
+             "objectives": ["hit"] }"#,
+    )
+    .unwrap()
+}
+
+const STOP: &str = r#"{ "interrupt_cast": {} }"#;
+const REFUND: &str = r#"{ "interrupt_cast": { "refund": true } }"#;
+
+fn def(form_for: f64, stop: &str, bolt_extra: &str, defaults: &str) -> String {
+    format!(
+        r#"{{ "defaults": {{ "gcd": 1 {defaults} }},
+          "resources": {{ "mana": {{ "max": "100", "regen_per_sec": "0" }} }},
+          "actions": {{
+            "go": {{ "cast_time": "0", "cooldown": 100, "apply_buff": ["form"] }},
+            "stop": {{ "cast_time": "0", "effects": [ {stop} ] }},
+            "bolt": {{ "cast_time": "1", "cost": {{ "mana": 10 }}, "damage": {{}} {bolt_extra} }},
+            "ray": {{ "segments": [ {{ "duration": 1, "damage": {{}} }},
+                                    {{ "duration": 1, "damage": {{}} }},
+                                    {{ "duration": 1, "damage": {{}} }} ] }} }},
+          "buffs": {{ "form": {{ "duration": {form_for}, "expire_action": "stop" }} }},
+          "damage_objective": "hit" }}"#
+    )
+}
+
+/// What a run saw: (time, action) of every damaging landing, (time,
+/// segments landed, replacement) of every cancel, mana's (time, change,
+/// amount) records, and the report.
+struct Seen {
+    lands: Vec<(f64, String)>,
+    cancels: Vec<(f64, u32, String)>,
+    mana: Vec<(f64, ResourceChange, f64)>,
+    report: SimReport,
+}
+
+fn try_run(def: &str, rules: &str, seconds: f64) -> Result<Seen, String> {
+    let plan = plan::compile(&game()).unwrap();
+    let simdef: SimDef = serde_json::from_str(def).map_err(|e| e.to_string())?;
+    let rotation = serde_json::from_str(&format!(r#"{{ "rules": [ {rules} ] }}"#)).unwrap();
+    let sp = sim::compile(&plan, &simdef, &rotation).map_err(|e| e.to_string())?;
+    let build: BuildState = serde_json::from_str(r#"{ "stats": { "dmg": 100.0 } }"#).unwrap();
+    let scenario: Scenario = serde_json::from_str(&format!(
+        r#"{{ "phases": [ {{ "name": "p", "weight": {seconds} }} ] }}"#
+    ))
+    .unwrap();
+    let mut lands = Vec::new();
+    let mut cancels = Vec::new();
+    let mut mana = Vec::new();
+    let mut names = std::collections::HashMap::new();
+    let report = sim::run_with_events(
+        &plan,
+        &sp,
+        &build,
+        &scenario,
+        sim::Mode::Expected,
+        0,
+        |e: SimEvent<'_>| match e.kind {
+            SimEventKind::CastStarted {
+                cast_id, action, ..
+            } => {
+                names.insert(cast_id, action.to_string());
+            }
+            SimEventKind::CastLanded {
+                cast_id,
+                damage: Some(_),
+                ..
+            } => lands.push((e.time, names[&cast_id].clone())),
+            SimEventKind::CastCancelled {
+                segments_landed,
+                replacement,
+                ..
+            } => cancels.push((e.time, segments_landed, replacement.to_string())),
+            SimEventKind::ResourceChanged {
+                resource: "mana",
+                change,
+                amount,
+                ..
+            } => mana.push((e.time, change, amount)),
+            _ => {}
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Seen {
+        lands,
+        cancels,
+        mana,
+        report,
+    })
+}
+
+fn run(def: &str, rules: &str, seconds: f64) -> Seen {
+    try_run(def, rules, seconds).unwrap()
+}
+
+const BOLTS: &str = r#"{ "action": "go" }, { "action": "bolt" }"#;
+const RAYS: &str = r#"{ "action": "go" }, { "action": "ray" }"#;
+
+fn at(lands: &[(f64, String)]) -> Vec<f64> {
+    lands.iter().map(|(t, _)| *t).collect()
+}
+
+/// `go` at 0; `bolt` begins at 1 (the GCD), due at 2. `form` ends at
+/// 1.5 and interrupts it: no landing at 2, one cancel with no
+/// replacement. The GCD runs on to 2, so bolts begin at 2 and 3 and land
+/// at 3 and 4 (the one begun at 4 is past the 4.5 s horizon). Contrast,
+/// `stop` with no effect: bolts land at 2, 3 and 4.
+#[test]
+fn the_interrupted_cast_never_lands() {
+    let s = run(&def(1.5, STOP, "", ""), BOLTS, 4.5);
+    assert_eq!(at(&s.lands), [3.0, 4.0]);
+    assert_eq!(s.cancels, [(1.5, 0, String::new())]);
+    assert_eq!(s.report.actions["bolt"].cancelled, 1);
+    assert_eq!(s.report.actions["bolt"].casts, 2);
+    let s = run(&def(1.5, "", "", ""), BOLTS, 4.5);
+    assert_eq!(at(&s.lands), [2.0, 3.0, 4.0]);
+    assert_eq!(s.cancels, []);
+    assert_eq!(s.report.actions["bolt"].cancelled, 0);
+}
+
+/// The cost stays paid unless `refund`: 90 at 1, then 80 at 2 and 70 at
+/// 3. With `refund` the 10 comes back at 1.5 (100), so 90 at 2 and 80
+/// at 3.
+#[test]
+fn refund_gives_the_cost_back() {
+    let s = run(&def(1.5, STOP, "", ""), BOLTS, 3.5);
+    assert_eq!(
+        &s.mana[1..],
+        [
+            (1.0, ResourceChange::Cost, 90.0),
+            (2.0, ResourceChange::Cost, 80.0),
+            (3.0, ResourceChange::Cost, 70.0),
+        ]
+    );
+    let s = run(&def(1.5, REFUND, "", ""), BOLTS, 3.5);
+    assert_eq!(
+        &s.mana[1..],
+        [
+            (1.0, ResourceChange::Cost, 90.0),
+            (1.5, ResourceChange::Gain, 100.0),
+            (2.0, ResourceChange::Cost, 90.0),
+            (3.0, ResourceChange::Cost, 80.0),
+        ]
+    );
+}
+
+/// With nothing in flight it does nothing: `form` ends at 0.5, while the
+/// GCD holds `bolt` back until 1. Bolts land at 2, 3 and 4; no cancel.
+#[test]
+fn an_idle_actor_is_not_interrupted() {
+    let s = run(&def(0.5, STOP, "", ""), BOLTS, 4.5);
+    assert_eq!(at(&s.lands), [2.0, 3.0, 4.0]);
+    assert_eq!(s.cancels, []);
+}
+
+/// A channel keeps the segments it landed: `ray` begins at 1 with
+/// segments due at 2, 3 and 4; `form` ends at 2.5, so only the one at 2
+/// lands, and the cancel says so. The next `ray` begins at 2.5 (the GCD
+/// ended at 2) and lands at 3.5, 4.5 and 5.5 — no channel lag, though
+/// `channel_lag` is 0.25: the cut channel did not end by landing.
+/// Contrast, no effect: landings at 2, 3 and 4, then the lagged next
+/// `ray` at 4.25 lands at 5.25.
+#[test]
+fn a_channel_keeps_what_it_landed() {
+    let lag = r#", "channel_lag": { "mean": 0.25 }"#;
+    let s = run(&def(2.5, STOP, "", lag), RAYS, 6.0);
+    assert_eq!(at(&s.lands), [2.0, 3.5, 4.5, 5.5]);
+    assert_eq!(s.cancels, [(2.5, 1, String::new())]);
+    let s = run(&def(2.5, "", "", lag), RAYS, 6.0);
+    assert_eq!(at(&s.lands), [2.0, 3.0, 4.0, 5.25]);
+}
+
+/// A cooldown armed at the landing is never armed by a cast that does
+/// not land: with `cooldown_from: landing` (10 s) `bolt` begins again at
+/// 2 and lands at 3; then the cooldown holds it to 13. Contrast, the
+/// cooldown armed at the start (1): no bolt until 11, past the 6 s
+/// horizon, so nothing lands at all.
+#[test]
+fn a_landing_cooldown_stays_unarmed() {
+    let landing = r#", "cooldown": 10, "cooldown_from": "landing""#;
+    let s = run(&def(1.5, STOP, landing, ""), BOLTS, 6.0);
+    assert_eq!(at(&s.lands), [3.0]);
+    let start = r#", "cooldown": 10"#;
+    let s = run(&def(1.5, STOP, start, ""), BOLTS, 6.0);
+    assert_eq!(at(&s.lands), Vec::<f64>::new());
+}
+
+/// The key parses (`refund` defaults to false), round-trips, and an
+/// unknown field fails closed.
+#[test]
+fn the_key_parses_and_round_trips() {
+    let e: EffectDef = serde_json::from_str(STOP).unwrap();
+    assert_eq!(e, EffectDef::InterruptCast(InterruptCast { refund: false }));
+    let e: EffectDef = serde_json::from_str(REFUND).unwrap();
+    assert_eq!(e, EffectDef::InterruptCast(InterruptCast { refund: true }));
+    let back: EffectDef = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+    assert_eq!(back, e);
+    let bad = serde_json::from_str::<EffectDef>(r#"{ "interrupt_cast": { "refnud": true } }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(bad.contains("refnud"), "{bad}");
+}
