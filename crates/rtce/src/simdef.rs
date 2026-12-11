@@ -1162,12 +1162,42 @@ pub struct ActionDef {
     /// `cast_time: Some("1".into())`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast_time: Option<String>,
-    /// Cooldown in seconds, starting when the cast begins (`0.0` = none).
+    /// Cooldown in seconds, starting when the cast begins (`0.0` = none)
+    /// or, with [`ActionDef::cooldown_from`] `landing`, when it lands.
     /// Literal or expression; an expression is evaluated AT CAST START
     /// (before the cost is deducted) and must be finite and `>= 0` —
     /// see [`NumOrExpr`].
     #[serde(default)]
     pub cooldown: NumOrExpr,
+    /// Where [`ActionDef::cooldown`] starts: at the cast's start (the
+    /// default) or at its landing. SimulationCraft's Summon Demonic
+    /// Tyrant and Call Dreadstalkers, cast-time spells whose cooldowns run
+    /// from the cast's end.
+    ///
+    /// # Default
+    ///
+    /// [`CooldownFrom::Start`]: armed at cast start, as before this field.
+    ///
+    /// # Evaluation instant
+    ///
+    /// The cooldown's VALUE is still evaluated at cast start (see
+    /// [`ActionDef::cooldown`]); `landing` only moves where it is armed:
+    /// at the landing, first in the landing transaction (before the
+    /// `gain`, the damage and the procs), it becomes ready `cooldown`
+    /// seconds later. Until then the action is not on cooldown:
+    /// `cooldown.<name>` reads what it read before the cast (`0` for a
+    /// first cast), and the trace's `cooldown_ready_at` at cast start is
+    /// `None`.
+    ///
+    /// # Interactions
+    ///
+    /// - An instant cast lands at its start: the same as `start`.
+    /// - A segmented action ([`ActionDef::segments`]) has no single
+    ///   landing: `landing` on one is a compile error naming the action.
+    /// - An unsegmented cast is never cancelled, so every landing-armed
+    ///   cast arms its cooldown.
+    #[serde(default, skip_serializing_if = "CooldownFrom::is_start")]
+    pub cooldown_from: CooldownFrom,
     /// Per-action override of [`SimDefaults::gcd`] — the global cooldown
     /// THIS action triggers when it begins. `0` makes the action OFF the
     /// GCD (it neither waits for nor arms the lock, even when the
@@ -1599,6 +1629,7 @@ impl ActionDef {
     pub(crate) const KNOWN_KEYS: &'static [&'static str] = &[
         "cast_time",
         "cooldown",
+        "cooldown_from",
         "gcd",
         "cost",
         "gain",
@@ -1612,6 +1643,26 @@ impl ActionDef {
         "swing_hold",
         "segments",
     ];
+}
+
+/// Where an action's cooldown starts ([`ActionDef::cooldown_from`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CooldownFrom {
+    /// At the cast's start (the default).
+    #[default]
+    Start,
+    /// At the cast's landing.
+    Landing,
+}
+
+impl CooldownFrom {
+    /// Whether this is the default, [`CooldownFrom::Start`] (left out
+    /// when serialized).
+    #[must_use]
+    pub fn is_start(&self) -> bool {
+        *self == CooldownFrom::Start
+    }
 }
 
 /// How a rotation cast holds the swing timers

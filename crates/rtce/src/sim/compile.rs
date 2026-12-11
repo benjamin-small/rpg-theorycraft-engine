@@ -377,6 +377,9 @@ pub struct CompiledAction {
     /// Cooldown in seconds, starting when the cast begins — evaluated at
     /// cast start (see [`crate::simdef::NumOrExpr`]).
     pub cooldown: CompiledValue,
+    /// Where the cooldown is armed —
+    /// [`crate::simdef::ActionDef::cooldown_from`].
+    pub cooldown_from: crate::simdef::CooldownFrom,
     /// The RESOLVED global cooldown this action arms when it begins —
     /// [`crate::simdef::ActionDef::gcd`] where the config named one, else
     /// [`crate::simdef::SimDefaults::gcd`]. `None` = OFF the GCD (resolved
@@ -1793,6 +1796,16 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             }
             _ => {}
         }
+        if action.cooldown_from == crate::simdef::CooldownFrom::Landing
+            && action.cast_time.is_none()
+        {
+            return Err(PlanError {
+                what: format!(
+                    "action `{name}`: `cooldown_from: landing` needs a `cast_time` (a \
+                     segmented action has no single landing to arm its cooldown at)"
+                ),
+            });
+        }
         match action.swing_hold {
             Some(SwingHold::Push) if action.cast_time.is_none() => {
                 return Err(PlanError {
@@ -2579,6 +2592,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             travel: a.travel.unwrap_or(0.0),
             free_cast_procs: a.free_cast_procs,
             swing_hold: a.swing_hold,
+            cooldown_from: a.cooldown_from,
             segments,
         });
     }
@@ -3712,6 +3726,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1.0 / base_aps".into()),
@@ -3735,6 +3750,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -4739,6 +4755,7 @@ mod tests {
                 travel: None,
                 free_cast_procs: false,
                 swing_hold: None,
+                cooldown_from: crate::simdef::CooldownFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),

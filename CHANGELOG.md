@@ -30,6 +30,16 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `ActionDef::cooldown_from`: `"start"` (the default, as before) or
+  `"landing"`, where a cast-time action's cooldown is armed. With
+  `landing` the cooldown (still evaluated at cast start) is armed first
+  in the landing transaction; until then the action is not on cooldown
+  and the trace's `cooldown_ready_at` at cast start is `None`. An
+  instant cast is unchanged; a segmented action is a compile error
+  naming it. Pinned by `tests/cooldown_from.rs` (a 2 s cast on a 10 s
+  cooldown casts at 0/12/24 instead of 0/10/20; `cooldown.<name>` reads
+  the full 10 at the landing). SimulationCraft's Summon Demonic Tyrant
+  and Call Dreadstalkers.
 
 - `SwingDef::ignore_hold`: a swing that no cast's `swing_hold` holds. A
   `push` cast leaves its landing where it was and a `skip` channel does
