@@ -96,6 +96,28 @@ pub struct EventDef {
     /// INTERACTIONS: the same stage-readability rule and compile error as
     /// `chance`. Configs whose events read no stage are unchanged.
     pub factor: String,
+    /// Events this one cannot fire with: on a hit where any of them
+    /// fires, this one does not, whatever its own roll (an attack table's
+    /// "a crit only on a hit that lands": `"crit": { .., "unless":
+    /// ["miss"] }`).
+    ///
+    /// DEFAULT: empty (independent of every other event, as before).
+    /// EVALUATION: Monte Carlo still draws this event's uniform, in event
+    /// order, then clears it when a named event fired, so the draw
+    /// stream is unchanged; expected value weighs such a branch 0. So
+    /// this event fires with chance `chance × Π (1 − named chance)`,
+    /// which is also the sim's `on_crit` weight for an event named
+    /// `crit`. INTERACTIONS: `on_crit`/`on_non_crit` read the cleared
+    /// outcome, so a crit `unless` a miss never fires `on_crit` on a
+    /// missed hit.
+    ///
+    /// # Fail-closed
+    ///
+    /// At `plan::compile`: an unknown event, the event itself, and an
+    /// event that has an `unless` of its own (no chains: one pass
+    /// settles every branch).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unless: Vec<String>,
     /// Unknown keys collected at parse (P8a). `_`-prefixed keys are the
     /// annotation namespace: accepted at every nesting level and carried
     /// through serde round-trips. Anything else fails closed at
@@ -109,7 +131,7 @@ impl EventDef {
     /// The declared field names, for `plan::compile`'s unknown-key walk.
     /// Staleness here only degrades the did-you-mean, never
     /// correctness — see `config_keys`' module docs ("Staleness").
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["chance", "factor"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["chance", "factor", "unless"];
 }
 
 /// One named stage of the pipeline. The untagged representation preserves the

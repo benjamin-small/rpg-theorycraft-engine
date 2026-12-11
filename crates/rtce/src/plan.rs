@@ -93,6 +93,8 @@ pub struct Plan {
 struct CompiledEvent {
     chance: Program,
     factor: Program,
+    /// Bits of the events this one cannot fire with (`EventDef::unless`).
+    unless: u32,
 }
 
 #[derive(Debug)]
@@ -464,9 +466,33 @@ pub fn compile(def: &GameDef) -> Result<Plan, PlanError> {
     let mut events = Vec::new();
     let mut event_names = Vec::new();
     for (name, ev) in &def.events {
+        let mut unless = 0u32;
+        for other in &ev.unless {
+            let what = |m: String| PlanError {
+                what: format!("event `{name}` unless: {m}"),
+            };
+            if other == name {
+                return Err(what("names itself".into()));
+            }
+            let Some((i, (_, o))) = def
+                .events
+                .iter()
+                .enumerate()
+                .find(|(_, (n, _))| *n == other)
+            else {
+                return Err(what(format!("unknown event `{other}`")));
+            };
+            if !o.unless.is_empty() {
+                return Err(what(format!(
+                    "event `{other}` has an `unless` of its own (no chains)"
+                )));
+            }
+            unless |= 1 << i;
+        }
         events.push(CompiledEvent {
             chance: compile_event_expr(name, "chance", &ev.chance)?,
             factor: compile_event_expr(name, "factor", &ev.factor)?,
+            unless,
         });
         event_names.push(name.clone());
     }
@@ -1261,12 +1287,7 @@ impl Plan {
                     // Monte Carlo: ONE mask, sampled by an independent
                     // Bernoulli draw per event — the branch this hit
                     // actually rolled, not a probability blend.
-                    let mut mask = 0u32;
-                    for (ei, &p) in chances.iter().enumerate().take(n_ev) {
-                        if rng.next_f64() < p {
-                            mask |= 1 << ei;
-                        }
-                    }
+                    let mask = self.draw_mask(&chances, rng);
                     let (value, _factors) =
                         self.eval_branch(build, phase, mask, bucket_base, program, scratch)?;
                     scratch.slots[out_slot] = value;
@@ -1283,10 +1304,22 @@ impl Plan {
                     // EV: full 2^n branch enumeration, probability-weighted.
                     let mut ev_acc = 0.0;
                     for mask in 0u32..(1 << n_ev) {
-                        // Weight = Π fired ? p : 1-p.
+                        // Weight = Π fired ? p : 1-p, an event a fired
+                        // `unless` event clears certain not to fire.
                         let mut weight = 1.0;
                         for (ei, &p) in chances.iter().enumerate().take(n_ev) {
-                            weight *= if mask & (1 << ei) != 0 { p } else { 1.0 - p };
+                            let fired = mask & (1 << ei) != 0;
+                            weight *= if self.events[ei].unless & mask != 0 {
+                                if fired {
+                                    0.0
+                                } else {
+                                    1.0
+                                }
+                            } else if fired {
+                                p
+                            } else {
+                                1.0 - p
+                            };
                         }
                         if weight == 0.0 {
                             continue;
@@ -1873,12 +1906,7 @@ impl Plan {
             chances[ei] = ev.chance.eval(&scratch.slots).clamp(0.0, 1.0);
         }
         for _ in 1..n {
-            let mut mask = 0u32;
-            for (ei, &p) in chances.iter().enumerate().take(n_ev) {
-                if rng.next_f64() < p {
-                    mask |= 1 << ei;
-                }
-            }
+            let mask = self.draw_mask(&chances[..n_ev], rng);
             let value = match seen[mask as usize] {
                 Some(v) => v,
                 None => {
@@ -1935,7 +1963,34 @@ impl Plan {
         for si in 0..self.event_stage_prefix {
             self.eval_unbranched_stage(si, scratch)?;
         }
-        Ok(self.events[ei].chance.eval(&scratch.slots).clamp(0.0, 1.0))
+        let ev = &self.events[ei];
+        let mut p = ev.chance.eval(&scratch.slots).clamp(0.0, 1.0);
+        for (oi, other) in self.events.iter().enumerate() {
+            if ev.unless & (1 << oi) != 0 {
+                p *= 1.0 - other.chance.eval(&scratch.slots).clamp(0.0, 1.0);
+            }
+        }
+        Ok(p)
+    }
+
+    /// One Monte Carlo fired mask: a uniform per event, in event order
+    /// (the draw stream every event has always had), then every event a
+    /// fired `unless` event excludes cleared. The excluding events have
+    /// no `unless` of their own (compile), so one pass settles it.
+    fn draw_mask(&self, chances: &[f64], rng: &mut Pcg32) -> u32 {
+        let mut mask = 0u32;
+        for (ei, &p) in chances.iter().enumerate().take(self.events.len()) {
+            if rng.next_f64() < p {
+                mask |= 1 << ei;
+            }
+        }
+        let mut cleared = mask;
+        for (ei, ev) in self.events.iter().enumerate() {
+            if ev.unless & mask != 0 {
+                cleared &= !(1 << ei);
+            }
+        }
+        cleared
     }
 
     /// Whether the plan declares ANY event. With none, a sampled
@@ -2439,6 +2494,7 @@ mod tests {
                     extra: Default::default(),
                     chance: "0".into(),
                     factor: "1".into(),
+                    unless: Vec::new(),
                 },
             );
         }

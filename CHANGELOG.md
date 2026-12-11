@@ -30,6 +30,19 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `EventDef::unless`: events this one cannot fire with. A `crit` with
+  `"unless": ["miss"]` never fires on a hit whose `miss` fired, so
+  `on_crit` never sees a missed swing (it rolled apart before, and a
+  crit proc had to carry `× (1 − miss)`, which fired on misses and
+  missed landed crits). Monte Carlo draws the same uniforms and clears
+  the excluded bit, so a config whose excluding event never fires keeps
+  its draw stream; expected value weighs the excluded branch 0, and the
+  `on_crit` weight is `chance × Π (1 − named chance)`. An unknown event,
+  the event itself and a chain fail closed at `plan::compile`. Pinned
+  by `tests/event_unless.rs` (crit 100 / miss 100: no `on_crit`, four
+  `on_non_crit`; EV crit 50 / miss 50 over 8 bolts: 2 marks vs 4; MC
+  2000 × 100: 25 vs 50). `EventDef` gained a public field: exhaustive
+  struct literals need `unless: Vec::new()`.
 - `InterruptCast::gcd_after` (default none, unchanged): the interrupted
   cast's GCD ends no later than this many seconds after the
   interruption, as SimulationCraft acts again ~0.2 s after the form's
