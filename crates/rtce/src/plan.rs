@@ -93,6 +93,8 @@ pub struct Plan {
 struct CompiledEvent {
     chance: Program,
     factor: Program,
+    /// Bits of the events this one cannot fire with (`EventDef::unless`).
+    unless: u32,
 }
 
 #[derive(Debug)]
@@ -464,9 +466,33 @@ pub fn compile(def: &GameDef) -> Result<Plan, PlanError> {
     let mut events = Vec::new();
     let mut event_names = Vec::new();
     for (name, ev) in &def.events {
+        let mut unless = 0u32;
+        for other in &ev.unless {
+            let what = |m: String| PlanError {
+                what: format!("event `{name}` unless: {m}"),
+            };
+            if other == name {
+                return Err(what("names itself".into()));
+            }
+            let Some((i, (_, o))) = def
+                .events
+                .iter()
+                .enumerate()
+                .find(|(_, (n, _))| *n == other)
+            else {
+                return Err(what(format!("unknown event `{other}`")));
+            };
+            if !o.unless.is_empty() {
+                return Err(what(format!(
+                    "event `{other}` has an `unless` of its own (no chains)"
+                )));
+            }
+            unless |= 1 << i;
+        }
         events.push(CompiledEvent {
             chance: compile_event_expr(name, "chance", &ev.chance)?,
             factor: compile_event_expr(name, "factor", &ev.factor)?,
+            unless,
         });
         event_names.push(name.clone());
     }
@@ -1261,12 +1287,7 @@ impl Plan {
                     // Monte Carlo: ONE mask, sampled by an independent
                     // Bernoulli draw per event — the branch this hit
                     // actually rolled, not a probability blend.
-                    let mut mask = 0u32;
-                    for (ei, &p) in chances.iter().enumerate().take(n_ev) {
-                        if rng.next_f64() < p {
-                            mask |= 1 << ei;
-                        }
-                    }
+                    let mask = self.draw_mask(&chances, rng);
                     let (value, _factors) =
                         self.eval_branch(build, phase, mask, bucket_base, program, scratch)?;
                     scratch.slots[out_slot] = value;
@@ -1283,10 +1304,22 @@ impl Plan {
                     // EV: full 2^n branch enumeration, probability-weighted.
                     let mut ev_acc = 0.0;
                     for mask in 0u32..(1 << n_ev) {
-                        // Weight = Π fired ? p : 1-p.
+                        // Weight = Π fired ? p : 1-p, an event a fired
+                        // `unless` event clears certain not to fire.
                         let mut weight = 1.0;
                         for (ei, &p) in chances.iter().enumerate().take(n_ev) {
-                            weight *= if mask & (1 << ei) != 0 { p } else { 1.0 - p };
+                            let fired = mask & (1 << ei) != 0;
+                            weight *= if self.events[ei].unless & mask != 0 {
+                                if fired {
+                                    0.0
+                                } else {
+                                    1.0
+                                }
+                            } else if fired {
+                                p
+                            } else {
+                                1.0 - p
+                            };
                         }
                         if weight == 0.0 {
                             continue;
@@ -1325,7 +1358,9 @@ impl Plan {
             scratch.objectives[oi] += w * scratch.slots[bucket_base + self.n_buckets + si];
         }
 
-        Ok((phase_trace, fired_mask_union))
+        // Each branched stage draws its own mask; the merged one honours
+        // `unless` too, so a miss in one stage clears a crit in another.
+        Ok((phase_trace, self.clear_excluded(fired_mask_union)))
     }
 
     /// Evaluate stage `si`, which must NOT be branched (an expression,
@@ -1873,12 +1908,7 @@ impl Plan {
             chances[ei] = ev.chance.eval(&scratch.slots).clamp(0.0, 1.0);
         }
         for _ in 1..n {
-            let mut mask = 0u32;
-            for (ei, &p) in chances.iter().enumerate().take(n_ev) {
-                if rng.next_f64() < p {
-                    mask |= 1 << ei;
-                }
-            }
+            let mask = self.draw_mask(&chances[..n_ev], rng);
             let value = match seen[mask as usize] {
                 Some(v) => v,
                 None => {
@@ -1935,7 +1965,39 @@ impl Plan {
         for si in 0..self.event_stage_prefix {
             self.eval_unbranched_stage(si, scratch)?;
         }
-        Ok(self.events[ei].chance.eval(&scratch.slots).clamp(0.0, 1.0))
+        let ev = &self.events[ei];
+        let mut p = ev.chance.eval(&scratch.slots).clamp(0.0, 1.0);
+        for (oi, other) in self.events.iter().enumerate() {
+            if ev.unless & (1 << oi) != 0 {
+                p *= 1.0 - other.chance.eval(&scratch.slots).clamp(0.0, 1.0);
+            }
+        }
+        Ok(p)
+    }
+
+    /// One Monte Carlo fired mask: a uniform per event, in event order
+    /// (the draw stream every event has always had), then every event a
+    /// fired `unless` event excludes cleared. The excluding events have
+    /// no `unless` of their own (compile), so one pass settles it.
+    fn draw_mask(&self, chances: &[f64], rng: &mut Pcg32) -> u32 {
+        let mut mask = 0u32;
+        for (ei, &p) in chances.iter().enumerate().take(self.events.len()) {
+            if rng.next_f64() < p {
+                mask |= 1 << ei;
+            }
+        }
+        self.clear_excluded(mask)
+    }
+
+    /// `mask` without every event a fired `unless` event in it excludes.
+    fn clear_excluded(&self, mask: u32) -> u32 {
+        let mut cleared = mask;
+        for (ei, ev) in self.events.iter().enumerate() {
+            if ev.unless & mask != 0 {
+                cleared &= !(1 << ei);
+            }
+        }
+        cleared
     }
 
     /// Whether the plan declares ANY event. With none, a sampled
@@ -2439,6 +2501,7 @@ mod tests {
                     extra: Default::default(),
                     chance: "0".into(),
                     factor: "1".into(),
+                    unless: Vec::new(),
                 },
             );
         }
@@ -3049,6 +3112,40 @@ mod tests {
     /// masks of the toy's crit appear (so a cached value is reused and a
     /// new mask evaluated in full). Contrast: a different seed gives a
     /// different sequence (the comparison is not vacuous).
+    /// `unless` holds across branched stages: each stage draws its own
+    /// mask, and the merged mask a sampled evaluation returns must not
+    /// carry a `crit` from one stage beside a `miss` from another. Crit
+    /// and miss at 50% over two stages: 2000 draws, none with both bits.
+    #[test]
+    fn unless_holds_in_the_merged_mask_of_two_branched_stages() {
+        let def: GameDef = serde_json::from_str(
+            r#"{ "stats": ["c"],
+                 "events": { "crit": { "chance": "c", "factor": "2", "unless": ["miss"] },
+                             "miss": { "chance": "c", "factor": "0" } },
+                 "pipeline": [
+                   { "name": "a", "expr": "c * event_factors", "branched": true },
+                   { "name": "b", "expr": "a * event_factors", "branched": true } ],
+                 "objectives": ["b"] }"#,
+        )
+        .unwrap();
+        let plan = compile(&def).unwrap();
+        let build: BuildState = serde_json::from_str(r#"{ "stats": { "c": 0.5 } }"#).unwrap();
+        let phase: Phase = serde_json::from_str(r#"{ "name": "p", "weight": 1 }"#).unwrap();
+        let (crit, miss) = (1u32 << 0, 1u32 << 1);
+        let mut scratch = plan.scratch();
+        let mut rng = crate::rng::Pcg32::new(7);
+        let (mut crits, mut both) = (0, 0);
+        for _ in 0..2000 {
+            let (_, mask) = plan
+                .evaluate_phase_sampled(&build, &phase, &mut rng, &mut scratch)
+                .unwrap();
+            crits += u32::from(mask & crit != 0);
+            both += u32::from(mask & (crit | miss) == crit | miss);
+        }
+        assert!(crits > 200, "{crits}");
+        assert_eq!(both, 0);
+    }
+
     #[test]
     fn evaluate_phase_sampled_repeat_is_n_separate_draws() {
         let plan = compile(&toy_def()).unwrap();
