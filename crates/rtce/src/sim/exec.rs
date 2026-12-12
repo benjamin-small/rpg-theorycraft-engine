@@ -326,6 +326,11 @@ pub enum Mode {
 /// `chance` scale this engine actually models (percent-ish proc rates).
 const PROC_FIRE_EPSILON: f64 = 1e-9;
 
+/// How close (seconds) a [`crate::simdef::BankWindow::Dot`] bank's
+/// pending tick must be to its window's end to count as AT the end (a
+/// whole last tick, not a partial one): float noise from summed periods.
+const DOT_EPS: f64 = 1e-9;
+
 /// Floating-point tolerance for [`Sim::proc_roll_count`]'s whole-number
 /// test on a `per_hit` proc's measured `hits_per_use` (P8e): an
 /// expression like `2 + 0.1 * 10` lands within a hair of its intended
@@ -1509,6 +1514,19 @@ struct BuffRt {
     bank_next: u64,
     /// Index of the window's last tick (the window closes on it).
     bank_last: u64,
+    /// A [`crate::simdef::BankWindow::Dot`] bank only (zero and unread
+    /// otherwise): the per-tick amount `A`.
+    dot_rate: f64,
+    /// The instant of the last tick, or of the window's first deposit.
+    dot_last: f64,
+    /// The period the pending tick was scheduled with: it falls at
+    /// `dot_last + dot_period`, or at `dot_end` if that is sooner.
+    dot_period: f64,
+    /// The window's end.
+    dot_end: f64,
+    /// The instant the live `BankTick` event is scheduled for; an event
+    /// at any other instant is stale (a deposit moved the tick).
+    dot_tick_at: f64,
     /// A gather buff's sum of the damage credited since it went up
     /// ([`crate::simdef::GatherDef`]); `0.0` for every other buff. Zeroed
     /// by the payout, so a new window starts from an empty sum.
@@ -2171,6 +2189,11 @@ impl<'a> Sim<'a, '_> {
                     bank_anchor: 0.0,
                     bank_next: 0,
                     bank_last: 0,
+                    dot_rate: 0.0,
+                    dot_last: 0.0,
+                    dot_period: 0.0,
+                    dot_end: 0.0,
+                    dot_tick_at: f64::NAN,
                     gathered: 0.0,
                 })
                 .collect(),
@@ -3338,10 +3361,13 @@ impl<'a> Sim<'a, '_> {
         if amount == 0.0 {
             return Ok(());
         }
-        let period = self.sim_plan.buffs[bi]
+        let bank = self.sim_plan.buffs[bi]
             .bank
-            .expect("bank_deposit is only called for a bank buff")
-            .period;
+            .expect("bank_deposit is only called for a bank buff");
+        if let Some(pi) = bank.dot_period {
+            return self.bank_deposit_dot(bi, amount, pi);
+        }
+        let period = bank.period;
         let now = self.time;
         let duration = self.eval_buff_duration(bi)?;
         // The tick index at or after `t` on the clock anchored at
@@ -3390,6 +3416,15 @@ impl<'a> Sim<'a, '_> {
         if self.buffs[bi].instances.is_empty() || self.buffs[bi].generation != generation {
             return Ok(false);
         }
+        let dot = self.sim_plan.buffs[bi]
+            .bank
+            .expect("only a bank buff schedules a BankTick")
+            .dot_period
+            .is_some();
+        if dot && self.time != self.buffs[bi].dot_tick_at {
+            // A deposit moved this window's tick: this event is stale.
+            return Ok(false);
+        }
         let ended = self.bank_tick_settle(bi, generation)?;
         let tick_action = self.sim_plan.buffs[bi]
             .bank
@@ -3415,10 +3450,25 @@ impl<'a> Sim<'a, '_> {
             .expect("only a bank buff schedules a BankTick");
         let period = bank.period;
         let b = &mut self.buffs[bi];
-        let k = b.bank_next;
-        let n = b.bank_last - k + 1;
-        let share = if n == 1 { b.bank } else { b.bank / n as f64 };
-        b.bank -= share;
+        // (share, since, whether this tick is the window's last)
+        let (share, since, last) = if bank.dot_period.is_some() {
+            // `BankWindow::Dot`: a whole tick pays `A`; past the end the
+            // pending tick is the partial last one, `A × (end − last) / p`.
+            let t_p = b.dot_last + b.dot_period;
+            if t_p <= b.dot_end + DOT_EPS {
+                (b.dot_rate, b.dot_last, t_p >= b.dot_end - DOT_EPS)
+            } else {
+                let frac = (b.dot_end - b.dot_last) / b.dot_period;
+                (b.dot_rate * frac, b.dot_last, true)
+            }
+        } else {
+            let k = b.bank_next;
+            let n = b.bank_last - k + 1;
+            let share = if n == 1 { b.bank } else { b.bank / n as f64 };
+            b.bank -= share;
+            b.bank_next += 1;
+            (share, now - period, n == 1)
+        };
         let paid = match bank.tick_scale {
             None => share,
             Some(si) => {
@@ -3442,24 +3492,25 @@ impl<'a> Sim<'a, '_> {
         };
         let b = &mut self.buffs[bi];
         b.damage += paid;
-        b.bank_next += 1;
         self.total_damage += paid;
         self.phase_damage[self.current_phase] += paid;
         self.gather_credit(Source::Buff(bi), paid);
         if self.trace.is_some() && paid != 0.0 {
             self.emit(SimEventKind::BuffDamage {
                 buff: &self.sim_plan.buffs[bi].name,
-                since: now - period,
+                since,
                 damage: paid,
             });
         }
-        if n == 1 {
+        if last {
             // The window closes on its last tick — the expiry sweep's
             // transaction, by hand (no `BuffExpire` was scheduled).
             self.flush_before_change();
             self.flush_stacks(bi);
             let b = &mut self.buffs[bi];
             b.bank = 0.0;
+            b.dot_rate = 0.0;
+            b.dot_tick_at = f64::NAN;
             b.instances.clear();
             b.active_seconds += now - b.activated_at;
             b.generation += 1;
@@ -3467,6 +3518,24 @@ impl<'a> Sim<'a, '_> {
             self.trace_buff(bi, BuffChange::Expired, None, None);
             self.refresh_after_change()?;
             return Ok(true);
+        }
+        if let Some(pi) = bank.dot_period {
+            // A whole tick that is not the last: the next one is a period
+            // (read now) later, or the partial last one at the end.
+            let p = self.eval_dot_period(bi, pi, "at a tick")?;
+            let at = self.dot_tick_instant(bi, now, p, self.buffs[bi].dot_end, "at a tick")?;
+            let b = &mut self.buffs[bi];
+            b.dot_last = now;
+            b.dot_period = p;
+            b.dot_tick_at = at;
+            self.schedule(
+                at,
+                Event::BankTick {
+                    buff: bi,
+                    generation,
+                },
+            )?;
+            return Ok(false);
         }
         let next = self.buffs[bi].bank_anchor + self.buffs[bi].bank_next as f64 * period;
         self.schedule(
@@ -3477,6 +3546,150 @@ impl<'a> Sim<'a, '_> {
             },
         )?;
         Ok(false)
+    }
+
+    /// [`Sim::bank_deposit`] for a [`crate::simdef::BankWindow::Dot`]
+    /// bank (period program `pi`) — see there for the rule this
+    /// implements.
+    fn bank_deposit_dot(&mut self, bi: usize, amount: f64, pi: usize) -> Result<(), PlanError> {
+        let now = self.time;
+        let duration = self.eval_buff_duration(bi)?;
+        if duration <= 0.0 {
+            return Err(PlanError {
+                what: format!(
+                    "buff `{}`: a `window: \"dot\"` bank needs a duration > 0 at a deposit \
+                     (t={now}), got {duration}",
+                    self.sim_plan.buffs[bi].name
+                ),
+            });
+        }
+        let p_now = self.eval_dot_period(bi, pi, "at a deposit")?;
+        // The ticks left up to `end` after the pending tick at `t_p`
+        // (scheduled `p` after `last`), later ticks every `q`.
+        let units = |last: f64, p: f64, end: f64, q: f64| {
+            let t_p = last + p;
+            if t_p <= end + DOT_EPS {
+                1.0 + (end - t_p).max(0.0) / q
+            } else {
+                (end - last) / p
+            }
+        };
+        if self.buffs[bi].instances.is_empty() {
+            let end = now + duration;
+            let at = self.dot_tick_instant(bi, now, p_now, end, "at a deposit")?;
+            let b = &mut self.buffs[bi];
+            b.dot_last = now;
+            b.dot_period = p_now;
+            b.dot_end = end;
+            b.dot_rate = amount / units(now, p_now, end, p_now);
+            b.dot_tick_at = at;
+            self.apply_buff_for(bi, None, duration, false)?;
+            let generation = self.buffs[bi].generation;
+            self.schedule(
+                at,
+                Event::BankTick {
+                    buff: bi,
+                    generation,
+                },
+            )?;
+        } else {
+            let b = &mut self.buffs[bi];
+            let (last, p, end) = (b.dot_last, b.dot_period, b.dot_end);
+            let t_p = last + p;
+            let left = b.dot_rate * units(last, p, end, p);
+            let new_end = if t_p <= end + DOT_EPS {
+                t_p + duration
+            } else {
+                now + duration
+            };
+            b.dot_rate = (left + amount) / units(last, p, new_end, p_now);
+            b.dot_end = new_end;
+            b.instances[0].expire_at = new_end;
+            b.applications += 1;
+            let at = if t_p >= new_end - DOT_EPS {
+                new_end
+            } else {
+                t_p
+            };
+            let moved = at != b.dot_tick_at;
+            b.dot_tick_at = at;
+            if moved {
+                let generation = b.generation;
+                self.schedule(
+                    at,
+                    Event::BankTick {
+                        buff: bi,
+                        generation,
+                    },
+                )?;
+            }
+            if self.trace.is_some() {
+                self.trace_buff(
+                    bi,
+                    BuffChange::Applied,
+                    Some(new_end),
+                    self.traced_cast_id(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The instant of a [`crate::simdef::BankWindow::Dot`] bank's next
+    /// tick, scheduled at `now` one period `p` after `last` (= `now`)
+    /// in a window ending at `end`: `last + p`, or exactly `end` when that
+    /// is at or past it (within [`DOT_EPS`]), so a last whole tick that
+    /// summed periods leave a rounding error short of the end still lands
+    /// AT the end and orders against a coincident event (a phase
+    /// boundary) as an on-time tick would. An instant that does not move
+    /// the clock past `now` (a period too small for the timestamp's
+    /// precision) is a run error naming the buff, `when` and the instant:
+    /// the tick would repeat at `now` forever.
+    fn dot_tick_instant(
+        &self,
+        bi: usize,
+        last: f64,
+        p: f64,
+        end: f64,
+        when: &str,
+    ) -> Result<f64, PlanError> {
+        let now = self.time;
+        let t = last + p;
+        let at = if t >= end - DOT_EPS { end } else { t };
+        if at <= now {
+            return Err(PlanError {
+                what: format!(
+                    "buff `{}`: bank period {p} read {when} (t={now}) does not advance the \
+                     clock (the next tick would fall at {at})",
+                    self.sim_plan.buffs[bi].name
+                ),
+            });
+        }
+        Ok(at)
+    }
+
+    /// A [`crate::simdef::BankWindow::Dot`] bank's period (program `pi`)
+    /// NOW, finite and `> 0` (else a run error naming the buff, `when`
+    /// and the instant).
+    fn eval_dot_period(&mut self, bi: usize, pi: usize, when: &str) -> Result<f64, PlanError> {
+        let now = self.time;
+        let sim_plan = self.sim_plan;
+        let value = &sim_plan.bank_periods[pi];
+        self.refresh_time_varying_slots();
+        if value.reads_objectives() {
+            self.fill_objective_slots(ObjectiveWorld::Plain, "at a bank period")?;
+        }
+        let p = value.eval(&self.scratch.slots);
+        if !(p.is_finite() && p > 0.0) {
+            return Err(PlanError {
+                what: format!(
+                    "buff `{}`: bank period evaluated to {p} {when} (t={now}); it must be \
+                     finite and > 0",
+                    sim_plan.buffs[bi].name
+                ),
+            });
+        }
+        Ok(p)
     }
 
     /// Evaluate buff `bi`'s `duration` NOW, against the live slot array —

@@ -576,6 +576,15 @@ their shape. Three groups:
   travel time on each deposit's window.
 - **Ticks roll no procs.** A bank tick is raw damage: no `on_tick`
   trigger exists, so a proc fed by Ignite's ticks can't be expressed.
+- **`window: "dot"` ticks are expected, not rolled.** A tick pays a
+  fixed amount, raw; SimulationCraft rolls each Expurgation tick's crit.
+  A consumer folds the expected crit into `tick_scale` (exact for mean
+  damage, not for the spread).
+- **`window: "dot"` cells left unpinned:** a duration shorter than the
+  time to the pending tick at a redeposit (the window then ends before
+  it, and the pending tick becomes the partial last one at the new end:
+  documented, untested), and `impact_scale` on a dot bank (the deposit
+  moves to the impact; the window rule applies there, as documented).
 - **One branched stage.** A deposit replays its hit's fired mask through
   `Plan::evaluate_phase_forced`, exact only with at most one branched
   stage; `sim::compile` rejects more.

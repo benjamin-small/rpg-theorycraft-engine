@@ -3280,6 +3280,12 @@ impl PeriodicDef {
 /// A window whose `duration` is shorter than one `period` still pays at
 /// its first tick (`now + period`): the window is rounded UP to the grid.
 ///
+/// That is the default window, [`BankWindow::Grid`]. With
+/// [`BankDef::window`] `"dot"` the bank instead behaves as a hasted
+/// SimulationCraft DoT whose reapplication rolls what is left into the
+/// new one (Retribution's Expurgation): see [`BankWindow::Dot`] for its
+/// window, tick and payout rules, which replace the three bullets above.
+///
 /// # Constraints (fail closed at `sim::compile`, naming the buff)
 ///
 /// A bank buff must:
@@ -3289,7 +3295,8 @@ impl PeriodicDef {
 /// 2. have no `tick_objective` (one payout rule per buff);
 /// 3. not be applied, removed or stack-removed by any effect — deposits
 ///    are its only application;
-/// 4. name a `Plan` objective, with a finite `period > 0`;
+/// 4. name a `Plan` objective, with a finite `period > 0` — a literal,
+///    unless the window is [`BankWindow::Dot`] (see [`BankDef::period`]);
 /// 5. live in a `Plan` with at most one `branched` stage (a deposit
 ///    replays its hit's sampled events, exact only then).
 ///
@@ -3300,8 +3307,57 @@ pub struct BankDef {
     /// The `Plan` objective each damaging landing deposits (× its hits).
     /// Required; must name an objective of the `Plan`.
     pub objective: String,
-    /// Seconds between ticks. Required; a finite literal `> 0`.
-    pub period: f64,
+    /// Seconds between ticks. Required.
+    ///
+    /// # Default window ([`BankWindow::Grid`])
+    ///
+    /// A finite literal `> 0`; an expression is a compile error naming
+    /// the buff (the grid's tick instants are `anchor + k × period`, so
+    /// the period cannot move).
+    ///
+    /// # With [`BankWindow::Dot`]
+    ///
+    /// A literal or an expression with a proc `chance`'s symbols and
+    /// legality (`"3 / (1 + stacks.haste)"`), compiled at `sim::compile`
+    /// (a parse or name error is a compile error naming the buff). It is
+    /// evaluated against the live world:
+    ///
+    /// 1. at every deposit (after the landing's damage is credited, the
+    ///    same instant as the deposit's `duration`): a fresh window's
+    ///    first tick is one period from then, and a later deposit
+    ///    divides the rolled amount over ticks of this period;
+    /// 2. at every full tick, after it pays: the next tick is one
+    ///    period (read then) later.
+    ///
+    /// A tick already scheduled is never moved by a later change of the
+    /// value (SimulationCraft's DoT clock: haste gained mid-tick speeds
+    /// up the tick after it). The value must be finite and `> 0`, else a
+    /// run error naming the buff and the instant. A literal is checked
+    /// at compile, as for the grid.
+    ///
+    /// Before this field took an expression it was an `f64`; a literal
+    /// deserializes exactly as before.
+    pub period: NumOrExpr,
+    /// How a deposit moves the window and how the ticks pay: see
+    /// [`BankWindow`].
+    ///
+    /// # Default
+    ///
+    /// [`BankWindow::Grid`] (`"grid"`): the rules in the type docs — the
+    /// behavior before this field existed, byte-identical.
+    ///
+    /// # Interactions
+    ///
+    /// - `period`: an expression needs `"dot"` (above).
+    /// - [`BankDef::tick_scale`]: scales what each tick credits, the
+    ///   partial last tick of a `"dot"` window included (after its share
+    ///   is taken).
+    /// - [`BankDef::impact_scale`]: moves the deposit's instant; the
+    ///   window rule then applies from that instant, for either window.
+    /// - [`BankDef::tick_action`]: cast after every tick, the partial
+    ///   last tick of a `"dot"` window included.
+    #[serde(default, skip_serializing_if = "BankWindow::is_grid")]
+    pub window: BankWindow,
     /// Moves a TRAVELLING cast's deposit into this bank from its landing
     /// to its IMPACT, rescaled by how this expression changed in
     /// between: SimulationCraft's Ignite, whose deposit is the hit's
@@ -3424,10 +3480,91 @@ impl BankDef {
     pub(crate) const KNOWN_KEYS: &'static [&'static str] = &[
         "objective",
         "period",
+        "window",
         "impact_scale",
         "tick_scale",
         "tick_action",
     ];
+}
+
+/// How a [`BankDef`] deposit moves its window and how its ticks pay
+/// ([`BankDef::window`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BankWindow {
+    /// WoW's Ignite (the default): one tick clock from the first deposit
+    /// at a fixed literal `period`, a deposit pushing the window to the
+    /// first tick at or after `now + duration`, each tick paying
+    /// `bank / ticks left` — the rules in [`BankDef`]'s type docs.
+    #[default]
+    Grid,
+    /// SimulationCraft's rolling hasted DoT, measured black box on
+    /// Retribution's Expurgation (spell 383346): every reapplication
+    /// rolls the damage its old ticks had left into the new one, whose
+    /// ticks share it with the new application's own.
+    ///
+    /// The bank is a DoT with a per-tick amount `A`, the instant of its
+    /// last tick (or application) `last`, the period `p` its pending
+    /// tick was scheduled with (that tick falls at `t_p = last + p`) and
+    /// a window end `end`. "The ticks left" up to an end `e` under a
+    /// period `q` after the pending tick count
+    ///
+    /// ```text
+    /// units(e, q) = 1 + (e − t_p) / q      if t_p ≤ e (the pending tick is whole)
+    ///             = (e − last) / p         otherwise (it is the partial last one)
+    /// ```
+    ///
+    /// With `P` the [`BankDef::period`] and `D` the
+    /// [`BuffDef::duration`], both read at the deposit, and `V` the
+    /// deposit:
+    ///
+    /// - **First deposit** (the buff down): `last = now`, `p = P`,
+    ///   `end = now + D`, and `A = V / units(end, P)` (which is
+    ///   `V × P / D`: `V` is `D` seconds' worth of ticks).
+    /// - **Later deposit** (the buff up): what the old ticks had left is
+    ///   `R = A × units(end, p)` (the old schedule, the pending period
+    ///   throughout). The window becomes `t_p + D` when the pending tick
+    ///   is whole, else `now + D` (SimulationCraft: 6.86 + 9 = 15.86
+    ///   after a refresh at 5.72 with a whole tick pending at 6.86, but
+    ///   8.24 + 9 = 17.24 when the pending tick was the partial last
+    ///   one). Then `A = (R + V) / units(new end, P)`. The pending tick
+    ///   keeps its instant (a partial last tick pending at the old end
+    ///   moves to `t_p`, or to the new end if that is sooner).
+    /// - **Each tick** at `t_p ≤ end` pays `A`; a tick AT the end (within
+    ///   1e-9 s) is the last. Otherwise the next tick is scheduled at
+    ///   `t + P` (`P` read now), or at `end` if that is sooner, where the
+    ///   partial last tick pays `A × (end − last) / p` and ends the buff
+    ///   (traced as `Expired`). A tick instant at or past the end, or
+    ///   within 1e-9 s short of it (summed periods: ten of 1.2 from 0
+    ///   reach 11.999999999999998), is scheduled AT the end exactly, so
+    ///   the last tick orders against an event at the end (a phase
+    ///   boundary) as an on-time tick does. `A` is fixed between deposits, so a
+    ///   period that changes after a deposit changes how much the window
+    ///   pays in all (faster ticks fit more of them before the end), as a
+    ///   SimulationCraft DoT's do.
+    /// - **The horizon**: as for the grid, a tick after the simulation's
+    ///   end never happens.
+    ///
+    /// The payout is credited as the grid's is (raw, to this buff's
+    /// damage and the totals, × [`BankDef::tick_scale`] if set); the
+    /// `BuffDamage` trace's `since` is the previous tick's instant (or
+    /// the application's).
+    ///
+    /// `D` must be finite and `> 0` at every deposit (a run error naming
+    /// the buff otherwise: a window of no length has no ticks to share).
+    /// A period read at a deposit or a tick that does not move the next
+    /// tick past now (positive, but too small for the timestamp's
+    /// precision: `2 + 5.55e-17 == 2`) is a run error naming the buff and
+    /// the instant, since the tick would repeat at that instant forever.
+    Dot,
+}
+
+impl BankWindow {
+    /// Whether this is the default, [`BankWindow::Grid`] (serde's skip
+    /// test, so a default window serializes as before the field existed).
+    pub fn is_grid(&self) -> bool {
+        *self == BankWindow::Grid
+    }
 }
 
 /// A buff that gathers damage ([`BuffDef::gather`]): while it is up,
