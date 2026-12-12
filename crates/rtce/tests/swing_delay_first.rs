@@ -205,3 +205,20 @@ fn delay_first_defaults_off_and_serializes_only_when_set() {
     assert!(d.delay_first);
     assert_eq!(serde_json::to_value(&d).unwrap()["delay_first"], true);
 }
+
+/// Starting a delayed clock is not a decision point: with `start` 0.5,
+/// `dump` (gated on `time >= 0.5`, false at the pull, no wake) waits for
+/// the first swing at 2.5. Contrast, without `delay_first`: the swing
+/// at 0.5 is a decision, so `dump` goes then.
+#[test]
+fn starting_a_delayed_clock_decides_nothing() {
+    let rot = r#"{ "rules": [ { "action": "dump", "when": "time >= 0.5" } ] }"#;
+    let (_, casts) = run(
+        &swinging("2", r#", "start": 0.5, "delay_first": true"#),
+        rot,
+        3.0,
+    );
+    assert_eq!(times(&casts, "dump"), [2.5]);
+    let (_, casts) = run(&swinging("2", r#", "start": 0.5"#), rot, 3.0);
+    assert_eq!(times(&casts, "dump"), [0.5]);
+}

@@ -7944,8 +7944,8 @@ impl<'a> Sim<'a, '_> {
 
     /// Swing `si` lands, if still at `generation`: free-cast its action,
     /// then schedule the next swing one period (evaluated after the cast)
-    /// from now. Returns whether anything happened (a stale swing decides
-    /// nothing).
+    /// from now. Returns whether anything happened (a stale swing, or a
+    /// delayed clock's arming, decides nothing).
     fn swing(&mut self, si: usize, generation: u64) -> Result<bool, PlanError> {
         if self.swings[si].generation != generation {
             return Ok(false);
@@ -7981,7 +7981,8 @@ impl<'a> Sim<'a, '_> {
                 generation,
             },
         )?;
-        Ok(true)
+        // Arming a delayed clock lands nothing, so it is no decision point.
+        Ok(armed)
     }
 
     /// Whether a `skip` channel ([`SwingHold::Skip`]) is in flight now,

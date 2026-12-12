@@ -3808,7 +3808,8 @@ pub struct SwingDef {
     /// # Interactions
     ///
     /// - The start casts nothing, so it rolls no [`SwingDef::replace`]
-    ///   and no proc.
+    ///   and no proc, and it is no rotation decision point (the first
+    ///   decision it brings is at the first swing).
     /// - Not with [`SwingDef::buff`] (a compile error naming the swing):
     ///   a gated clock restarts at every buff-up, which this does not
     ///   model.
