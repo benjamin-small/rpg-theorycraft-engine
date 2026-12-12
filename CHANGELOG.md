@@ -42,7 +42,10 @@ until then, per semver's "anything goes" pre-1.0 clause).
   other wait polls every `poll` seconds on a grid from its start (no
   draw). A cooldown coming ready keeps its exact wake, as does a cost
   short only of an unlisted resource (a cooldown modelled as a
-  resource), and an event bringing one sooner moves that wake. While waiting, no other event starts a rotation cast.
+  resource), and an event bringing one sooner moves that wake. A
+  re-arm reads the waiting rule's `when` before its cost, a gain that
+  leaves a cooldown-like blocker last turns the wait exact, and a wake
+  armed for an earlier wait (or while busy) starts nothing. While waiting, no other event starts a rotation cast.
   Absent (the default), nothing changes: no event, no draw. Pinned by
   `tests/idle_wait.rs` (cost payable at 5.0 → cast 5.1, 10.1 vs 5.0,
   10.0 without; a swing's +30 energy at 2.0 → 2.1, not 2.0; polls from

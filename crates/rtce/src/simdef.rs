@@ -613,9 +613,13 @@ impl ChannelLagDef {
 ///    a gain of such a resource) moves that wake, to its own instant if
 ///    the rule is ready then.
 /// 4. **Nothing else** starts a rotation cast while the actor waits:
-///    only those checks (and the rotation's own wakes: cooldowns, the
-///    GCD's end, a channel's lag) run the decision. Any other event is
-///    resolved (damage, procs, gains, buffs) without one.
+///    only the wait's own checks and cooldown wakes run the decision —
+///    never a wake armed for an earlier wait, or while the actor was
+///    busy. Any other event is resolved (damage, procs, gains, buffs)
+///    without one; one that changes the waited-for rule's state moves
+///    its check as above (the rule's `when` read first: if it no longer
+///    holds, nothing moves), and one that leaves a cooldown or unlisted
+///    resource the last blocker turns the wait exact.
 ///
 /// A check that starts nothing starts a fresh wait from its instant (a
 /// fresh lag), except that a polling wait that stays a polling wait

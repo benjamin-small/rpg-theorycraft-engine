@@ -287,6 +287,65 @@ fn a_cooldown_brought_ready_mid_wait_is_acted_on_at_once() {
     }
 }
 
+/// A cost wait whose rule's `when` stops holding mid-wait does not
+/// evaluate the cost again: `open` (once, GCD 1) applies `b` for 2 s;
+/// `g` (`stacks.b > 0`) waits for `50 / stacks.b` energy, payable at
+/// 5.0. `b` expires at 2.0, where re-arming the wait would divide by
+/// zero; the run instead goes on, and `g` is never cast.
+#[test]
+fn a_cost_wait_rechecks_its_rules_when_before_its_cost() {
+    let actions = r#", "open": { "cast_time": "0", "damage": {},
+                       "effects": [ { "apply_buff": "b" } ] },
+        "g": { "cast_time": "0", "cost": { "energy": "50 / stacks.b" }, "damage": {} }"#;
+    let buffs = r#", "buffs": { "b": { "duration": 2 } }"#;
+    let rot = r#"{ "rules": [ { "action": "open", "when": "casts.open < 1" },
+                              { "action": "g", "when": "stacks.b > 0" } ] }"#;
+    for mode in [EV, MC] {
+        let s = starts(&def(IDLE, actions, buffs), rot, mode, 0, 6.0);
+        assert_eq!(times(&s, "open"), [0.0], "{mode:?}");
+        assert!(times(&s, "g").is_empty(), "{mode:?}");
+    }
+}
+
+/// A cooldown wake superseded by an earlier one starts nothing later:
+/// `chg` (once, off the GCD) waits on `charge`, ready at 2.0; a swing at
+/// 1.3 fills it, and `chg` is cast then. `e` (19.5 energy, payable at
+/// 1.95) then waits the lag: 2.05 — the wake once armed for `chg` at
+/// 2.0 is spent and must not cast `e` early.
+#[test]
+fn a_superseded_cooldown_wake_starts_nothing() {
+    let actions = r#", "chg": { "cast_time": "0", "gcd": 0, "cost": { "charge": 1 }, "damage": {} },
+        "e": { "cast_time": "0", "cost": { "energy": 19.5 }, "damage": {} },
+        "melee": { "cast_time": "0", "gcd": 0, "gain": { "charge": 0.5 } }"#;
+    let swing = r#", "swings": { "mh": { "action": "melee", "period": 100, "start": 1.3 } }"#;
+    let listed = r#", "idle_wait": { "poll": 0.1, "lag_mean": 0.1, "resources": ["energy"] }"#;
+    let rot = r#"{ "rules": [ { "action": "chg", "when": "casts.chg < 1" },
+                              { "action": "e", "when": "casts.e < 1" } ] }"#;
+    for mode in [EV, MC] {
+        let s = starts(&def(listed, actions, swing), rot, mode, 0, 3.0);
+        assert_eq!(times(&s, "chg"), [1.3], "{mode:?}");
+        close(&times(&s, "e"), &[2.05]);
+    }
+}
+
+/// A gain that leaves an unlisted resource the last blocker turns the
+/// lagged wait exact: `both` (30 energy, payable at 3.0; one `charge`,
+/// at 2.0) waits on energy, but a swing at 1.95 grants 15 (19.5 + 15 ≥
+/// 30): only `charge` holds it now, so it is cast at 2.0 exactly — not
+/// at the swing plus the lag, 2.05.
+#[test]
+fn a_gain_that_leaves_a_cooldown_binding_makes_the_wait_exact() {
+    let actions = r#", "both": { "cast_time": "0", "cost": { "charge": 1, "energy": 30 }, "damage": {} },
+        "melee": { "cast_time": "0", "gcd": 0, "gain": { "energy": 15 } }"#;
+    let swing = r#", "swings": { "mh": { "action": "melee", "period": 100, "start": 1.95 } }"#;
+    let listed = r#", "idle_wait": { "poll": 0.1, "lag_mean": 0.1, "resources": ["energy"] }"#;
+    let rot = r#"{ "rules": [ { "action": "both", "when": "casts.both < 1" } ] }"#;
+    for mode in [EV, MC] {
+        let s = starts(&def(listed, actions, swing), rot, mode, 0, 3.5);
+        assert_eq!(times(&s, "both"), [2.0], "{mode:?}");
+    }
+}
+
 /// Absent, nothing changes: every fixture above casts exactly where it
 /// did before the block existed (the contrasts), and a block left out
 /// serializes to nothing.
