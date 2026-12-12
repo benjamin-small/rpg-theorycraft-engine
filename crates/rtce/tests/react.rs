@@ -865,6 +865,29 @@ fn each_a_seen_gain_perceives_everything() {
     }
 }
 
+/// A `seen` application at the cap gains nothing but still ends a
+/// pending reaction: with `max_stacks` 1, arm at 0 (pending 0.5), zap
+/// (0.2s) lands at 0.2 with `seen: "1"`: strike (`react.b >= 1`) at 0.2,
+/// under either `gains`. Contrast `seen: "0"`: a refresh is no gain, 0.5.
+#[test]
+fn a_seen_application_at_the_cap_ends_a_pending_reaction() {
+    let slow_zap = r#""cast_time": "0.2", "cooldown": 100"#;
+    let rules = r#"{ "rules": [ { "action": "strike", "when": "react.b >= 1" },
+                                { "action": "arm" },
+                                { "action": "zap", "when": "casts.zap < 1" } ] }"#;
+    for mode in [EV, MC3] {
+        for gains in [FIXED, EACH] {
+            for (seen, at) in [("1", 0.2), ("0", 0.5)] {
+                let d = seen_def(gains, slow_zap, "on_cast", Some(seen), "");
+                let capped = d.replace(r#""max_stacks": 3"#, r#""max_stacks": 1"#);
+                assert_ne!(d, capped);
+                let s = run(&capped, rules, 10.0, mode);
+                assert_eq!(times(&s, "strike"), [at], "{seen} {gains} {mode:?}");
+            }
+        }
+    }
+}
+
 /// `gains` takes only `restart` or `each`.
 #[test]
 fn an_unknown_gains_mode_fails_closed() {

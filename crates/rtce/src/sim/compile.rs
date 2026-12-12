@@ -875,6 +875,9 @@ pub struct CompiledProc {
     /// a hit whose sampled mask has any of them presents no roll. `0`
     /// when absent (every qualifying hit rolls).
     pub unless: u32,
+    /// [`crate::simdef::ProcDef::roll_gap_max`]: infinite when absent
+    /// (the proc clocks read plain elapsed time).
+    pub roll_gap_max: f64,
 }
 
 /// One compiled [`crate::simdef::Rule`]: the action index it casts and its
@@ -3193,6 +3196,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 what: format!("proc `{name}` icd must be finite and >= 0, got {}", p.icd),
             });
         }
+        if let Some(g) = p.roll_gap_max {
+            if !g.is_finite() || g <= 0.0 {
+                return Err(PlanError {
+                    what: format!("proc `{name}` roll_gap_max must be finite and > 0, got {g}"),
+                });
+            }
+        }
         // Desugar: either sugar field is a one-entry effects list (mixing
         // sugar with an explicit list was rejected above, so this is the
         // whole story; the "must do something" check above guarantees the
@@ -3281,6 +3291,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             trigger: p.trigger,
             chance,
             icd: p.icd,
+            roll_gap_max: p.roll_gap_max.unwrap_or(f64::INFINITY),
             effects,
             actions: p
                 .actions
@@ -4257,6 +4268,7 @@ mod tests {
                 extra: Default::default(),
                 rolls: None,
                 seen: None,
+                roll_gap_max: None,
                 unless: Vec::new(),
                 trigger: Trigger::OnCrit,
                 chance: "lucky_hit_chance / 100 * 0.3".into(),

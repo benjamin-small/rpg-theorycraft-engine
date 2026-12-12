@@ -527,7 +527,8 @@ impl SimDefaults {
 ///   caps the perceived count at the live one, and a reaction pending
 ///   across the loss can never reveal stacks that are gone.
 /// - **A refresh** that leaves the count unchanged is not a gain: it
-///   neither starts nor restarts a reaction.
+///   neither starts nor restarts a reaction (a [`ProcDef::seen`] one
+///   ends a pending one, below).
 ///
 /// # The wake
 ///
@@ -546,7 +547,8 @@ impl SimDefaults {
 /// perceived at once: no delay is drawn (Monte Carlo consumes nothing
 /// from the buff's reaction stream, so its later delays are the ones it
 /// would have drawn without this gain), no wake is scheduled, and a
-/// reaction already pending ENDS — the player now sees the live count.
+/// reaction already pending ENDS — the player now sees the live count,
+/// even when the application gained nothing (a buff at its cap).
 /// Same rule in both modes. Every other gain keeps the delay, notably a
 /// buff an ACTION's own [`ActionDef::effects`] apply (a proc's
 /// `cast_action` free cast included).
@@ -4947,6 +4949,34 @@ pub struct ProcDef {
     /// per-hit mask — a positioned error naming the proc and action.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unless: Vec<String>,
+    /// The most, in seconds, one gap between this proc's rolls adds to
+    /// its clocks, the words `since_roll.<proc>` and `since_fire.<proc>`
+    /// (the `sim` module's "Sim-state symbols"). With it,
+    /// `since_roll` is the gap capped here and `since_fire` the SUM of
+    /// the capped gaps since the last fire (or the fight's start), the
+    /// running one included: real procs per minute, whose bad-luck clock
+    /// gains at most 3.5 s a roll however far apart the rolls are.
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`): both words read plain elapsed time, as before.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Wherever either word is read; a gap is closed at each roll the
+    /// clocks see (past [`ProcDef::actions`] and [`ProcDef::icd`]), after
+    /// that roll's own `chance` is read. Both modes. No RNG draw.
+    ///
+    /// # Interactions
+    ///
+    /// Changes nothing but the two words of THIS proc, for every
+    /// expression that reads them.
+    ///
+    /// # Fail-closed
+    ///
+    /// At `sim::compile`: a value that is not finite and `> 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_gap_max: Option<f64>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this proc.
@@ -4969,6 +4999,7 @@ impl ProcDef {
         "effects",
         "seen",
         "unless",
+        "roll_gap_max",
     ];
 }
 

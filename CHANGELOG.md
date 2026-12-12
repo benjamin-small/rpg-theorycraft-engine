@@ -34,6 +34,15 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Fixed
+- A `ProcDef::seen` application that gains no stack (the buff at its
+  cap) ends a pending reaction, as one that gains a stack does; it was
+  ignored, so the player kept missing the stack still pending.
+  SimulationCraft (black box, Frost Death Knight, 1,000 fights): with
+  two Killing Machines, the second from an auto attack less than 0.3 s
+  ago, an Empower Rune Weapon that gives another is followed by the
+  rule on `react = 2` 131 times of 131. Pinned by `tests/react.rs`
+  (cap 1, gain at 0, a seen application at 0.2: react at 0.2, 0.5
+  without `seen`; both `gains`, both modes).
 - A buff-gated swing (`SwingDef::buff`) whose buff the pull's own
   decision applies starts its clock at the pull. The gate was checked
   after every event and every later decision but not after the first
@@ -72,6 +81,17 @@ until then, per semver's "anything goes" pre-1.0 clause).
   names, amounts not finite and > 0, a resource outside `resources` and a
   `ticks` buff that does not tick are compile errors. Pinned by
   `tests/idle_wait.rs` (2.1 against 5.1 without).
+- `ProcDef::roll_gap_max` (default absent): the most one gap between a
+  proc's rolls adds to its clocks, so `since_roll.<proc>` is at most
+  that and `since_fire.<proc>` sums the capped gaps since the last
+  fire. SimulationCraft's real procs per minute: its bad-luck clock
+  gains at most 3.5 s a roll (black box, rolls at 18.676 and 23.782 s:
+  the time since the last proc goes 3.795 to 7.295). Pinned by
+  `tests/proc_clocks.rs` (rolls at 1, 2, 5, 6 with 1.5: `since_fire`
+  reads 1, 2, 3.5, 4.5; `since_roll` 1.5 at 5; both modes).
+  Mutation-checked (the running cap, the closed sum and its reset each
+  fail a pin). Results of configs that don't set it are unchanged.
+  `SimDef` struct literals gain the field.
 - `SwingDef::delay_first` (opt-in; absent = byte-identical): the swing
   clock starts at `start` without casting, evaluates the period then and
   lands its first swing one period later; that pending swing rescales

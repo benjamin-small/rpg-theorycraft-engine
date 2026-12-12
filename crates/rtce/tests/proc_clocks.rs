@@ -26,16 +26,28 @@ fn game() -> GameDef {
 /// name order) rolls `echo`. Returns
 /// each proc's firing times, in `mode`.
 fn fires(chance: &str, echo: &str, mode: sim::Mode) -> Result<Vec<(String, f64)>, String> {
+    fires_with(chance, "", echo, "bolt", mode)
+}
+
+/// [`fires`] with more of `tick`'s fields (`, "key": value`) and the
+/// action `zecho` rolls on.
+fn fires_with(
+    chance: &str,
+    tick: &str,
+    echo: &str,
+    echo_on: &str,
+    mode: sim::Mode,
+) -> Result<Vec<(String, f64)>, String> {
     let def = format!(
         r#"{{ "actions": {{
             "bolt": {{ "cast_time": "1", "damage": {{ "stats": {{}} }} }},
             "wait": {{ "cast_time": "1" }} }},
           "buffs": {{ "mark": {{ "duration": 0.5 }} }},
           "procs": {{
-            "zecho": {{ "trigger": "on_cast", "chance": "{echo}", "actions": ["bolt"],
+            "zecho": {{ "trigger": "on_cast", "chance": "{echo}", "actions": ["{echo_on}"],
                        "apply_buff": "mark" }},
             "tick": {{ "trigger": "on_cast", "chance": "{chance}", "actions": ["bolt"],
-                       "apply_buff": "mark" }} }},
+                       "apply_buff": "mark"{tick} }} }},
           "damage_objective": "hit" }}"#
     );
     let plan = plan::compile(&game()).unwrap();
@@ -124,4 +136,67 @@ fn expected_mode_stamps_the_roll_clock() {
 fn an_unknown_proc_clock_fails_to_compile() {
     let e = fires("since_fire.nope >= 2", "0", mc()).unwrap_err();
     assert!(e.contains("since_fire.nope"), "{e}");
+}
+
+/// `roll_gap_max: 1.5`: the gaps before the rolls (1, 2, 5, 6) count 1,
+/// 1, 1.5 (of 3) and 1. `since_fire.tick` reads 1, 2, 3.5 and 4.5, so
+/// `>= 3.6` fires at 6; uncapped it reads 5 at 5 and fires there, then 1.
+/// `since_roll.tick` reads 1.5 at 5: `>= 1.5` fires there, `>= 2` never
+/// (uncapped, at 5). Both modes.
+#[test]
+fn roll_gap_max_caps_what_a_gap_adds_to_the_clocks() {
+    let cap = r#", "roll_gap_max": 1.5"#;
+    for mode in [mc(), sim::Mode::Expected] {
+        let at = |chance: &str, tick: &str| {
+            times(
+                &fires_with(chance, tick, "0", "bolt", mode).unwrap(),
+                "tick",
+            )
+        };
+        assert_eq!(at("since_fire.tick >= 3.6", cap), [6.0]);
+        assert_eq!(at("since_fire.tick >= 3.6", ""), [5.0]);
+        assert_eq!(at("since_roll.tick >= 1.5", cap), [5.0]);
+        assert_eq!(at("since_roll.tick >= 2", cap), Vec::<f64>::new());
+        assert_eq!(at("since_roll.tick >= 2", ""), [5.0]);
+    }
+}
+
+/// The running gap is capped wherever the words are read: zecho on the
+/// waits (3 and 4) reads `since_fire.tick` 2 + 1 = 3 and 2 + 1.5 = 3.5
+/// (uncapped 3 and 4). A fire restarts the sum: tick fires at 2 on
+/// `since_fire.tick >= 2`, then reads 1.5 at 5 and fires at 6 on 2.5
+/// (uncapped 3 at 5: fires there).
+#[test]
+fn roll_gap_max_caps_the_running_gap_and_a_fire_restarts_it() {
+    let cap = r#", "roll_gap_max": 1.5"#;
+    let at = |tick: &str| fires_with("0", tick, "since_fire.tick >= 3.6", "wait", mc()).unwrap();
+    assert_eq!(times(&at(cap), "zecho"), Vec::<f64>::new());
+    assert_eq!(times(&at(""), "zecho"), [4.0]);
+    let at = |e: &str| fires_with("0", cap, e, "wait", mc()).unwrap();
+    assert_eq!(times(&at("since_fire.tick == 3.5"), "zecho"), [4.0]);
+    assert_eq!(times(&at("since_fire.tick == 3"), "zecho"), [3.0]);
+    let at = |tick: &str| fires_with("since_fire.tick >= 2", tick, "0", "bolt", mc()).unwrap();
+    assert_eq!(times(&at(cap), "tick"), [2.0, 6.0]);
+    assert_eq!(times(&at(""), "tick"), [2.0, 5.0]);
+    // The closed gap stays capped: 1 + 1 + 1.5 + 1 = 4.5 at 6 (uncapped
+    // 6). A fire drops it: tick fires at 5 on 3.5, and 6 reads 1 again.
+    let at = |chance: &str, e: &str| fires_with(chance, cap, e, "bolt", mc()).unwrap();
+    assert_eq!(times(&at("0", "since_fire.tick == 4.5"), "zecho"), [6.0]);
+    let f = at("since_fire.tick >= 3.5", "since_fire.tick == 1");
+    assert_eq!(times(&f, "tick"), [5.0]);
+    assert_eq!(times(&f, "zecho"), [1.0, 6.0]);
+}
+
+/// A gap cap that is not a finite positive number fails closed, naming
+/// the proc and the field.
+#[test]
+fn a_bad_roll_gap_max_fails_to_compile() {
+    for bad in ["0", "-1"] {
+        let tick = format!(r#", "roll_gap_max": {bad}"#);
+        let e = fires_with("0", &tick, "0", "bolt", mc()).unwrap_err();
+        assert!(
+            e.contains("`tick`") && e.contains("roll_gap_max must be finite"),
+            "{e}"
+        );
+    }
 }
