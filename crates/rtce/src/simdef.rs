@@ -3534,7 +3534,11 @@ pub enum BankWindow {
     ///   1e-9 s) is the last. Otherwise the next tick is scheduled at
     ///   `t + P` (`P` read now), or at `end` if that is sooner, where the
     ///   partial last tick pays `A × (end − last) / p` and ends the buff
-    ///   (traced as `Expired`). `A` is fixed between deposits, so a
+    ///   (traced as `Expired`). A tick instant at or past the end, or
+    ///   within 1e-9 s short of it (summed periods: ten of 1.2 from 0
+    ///   reach 11.999999999999998), is scheduled AT the end exactly, so
+    ///   the last tick orders against an event at the end (a phase
+    ///   boundary) as an on-time tick does. `A` is fixed between deposits, so a
     ///   period that changes after a deposit changes how much the window
     ///   pays in all (faster ticks fit more of them before the end), as a
     ///   SimulationCraft DoT's do.
@@ -3548,6 +3552,10 @@ pub enum BankWindow {
     ///
     /// `D` must be finite and `> 0` at every deposit (a run error naming
     /// the buff otherwise: a window of no length has no ticks to share).
+    /// A period read at a deposit or a tick that does not move the next
+    /// tick past now (positive, but too small for the timestamp's
+    /// precision: `2 + 5.55e-17 == 2`) is a run error naming the buff and
+    /// the instant, since the tick would repeat at that instant forever.
     Dot,
 }
 

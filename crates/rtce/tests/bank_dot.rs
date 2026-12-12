@@ -434,3 +434,75 @@ fn window_defaults_to_grid_and_serializes_only_when_set() {
         serde_json::from_str(r#"{ "objective": "dep", "period": 2, "window": "grid" }"#).unwrap();
     assert_eq!(g, b);
 }
+
+/// A period read after a tick that is positive but too small to move the
+/// clock (`0.1 + 0.2 - 0.3`, 5.55e-17, at t=2: `2 + p == 2`) fails closed, naming the buff
+/// and the instant, instead of ticking at 2 forever. Contrast: the same
+/// expression without `zap` runs (ticks 2, 4, 6, 8 and the partial at 9).
+#[test]
+fn a_period_that_does_not_advance_the_clock_fails_closed() {
+    let tiny = r#"{ "objective": "dep", "period": "2 * (1 - stacks.fast) + stacks.fast * (0.1 + 0.2 - 0.3)", "window": "dot" }"#;
+    let e = run_err(&def("9", tiny), &rotation(None, Some(1.0)));
+    assert!(
+        e.contains("ignite") && e.contains("advance") && e.contains("t=2"),
+        "got: {e}"
+    );
+    let (r, t) = ticks(&def("9", tiny), &rotation(None, None));
+    assert_eq!(t.len(), 5, "{t:?}");
+    assert!(close(r.buffs["ignite"].damage, 9.0));
+}
+
+/// The last whole tick lands EXACTLY at the window's end, not a rounding
+/// error before it: deposit 9 at 0, duration 12, period 1.2 (`A` = 0.9).
+/// Summed periods put the tenth tick at 11.999999999999998; it must fall
+/// at 12, after the phase boundary there, so it reads phase 2's `share`
+/// (1.8: `tick_scale` `objective.dep / 9` = 2) and is credited to phase
+/// 2: 1.8 there, 10 + 9 × 0.9 = 18.1 in phase 1. Contrast: the boundary
+/// at 12.5 leaves all ten ticks (and 0.9 each) in phase 1.
+#[test]
+fn the_last_whole_tick_lands_exactly_at_the_end() {
+    let bank = r#"{ "objective": "dep", "period": 1.2, "window": "dot",
+                    "tick_scale": "objective.dep / 9" }"#;
+    let run = |first: f64| {
+        let (plan, sp) = try_compile(&def("12", bank), &rotation(None, None)).unwrap();
+        let sc: Scenario = serde_json::from_str(&format!(
+            r#"{{ "phases": [ {{ "name": "a", "weight": {first} }},
+                              {{ "name": "b", "weight": 8, "stats": {{ "share": 1.8 }} }} ] }}"#
+        ))
+        .unwrap();
+        let mut last = (0.0, 0.0);
+        let r = sim::run_with_events(
+            &plan,
+            &sp,
+            &build(),
+            &sc,
+            Mode::MonteCarlo {
+                iterations: 1,
+                seed: 1,
+            },
+            0,
+            |e| {
+                if let SimEventKind::BuffDamage { damage, .. } = e.kind {
+                    last = (e.time, damage);
+                }
+            },
+        )
+        .unwrap();
+        (r, last)
+    };
+    let (r, last) = run(12.0);
+    assert_eq!(last.0, 12.0, "last tick at {}", last.0);
+    assert!(close(last.1, 1.8), "last tick paid {}", last.1);
+    assert!(
+        close(r.phases[0].total_damage, 18.1),
+        "phase a {}",
+        r.phases[0].total_damage
+    );
+    assert!(
+        close(r.phases[1].total_damage, 1.8),
+        "phase b {}",
+        r.phases[1].total_damage
+    );
+    let (r, last) = run(12.5);
+    assert!(close(last.1, 0.9) && close(r.phases[0].total_damage, 19.0));
+}

@@ -3523,10 +3523,10 @@ impl<'a> Sim<'a, '_> {
             // A whole tick that is not the last: the next one is a period
             // (read now) later, or the partial last one at the end.
             let p = self.eval_dot_period(bi, pi, "at a tick")?;
+            let at = self.dot_tick_instant(bi, now, p, self.buffs[bi].dot_end, "at a tick")?;
             let b = &mut self.buffs[bi];
             b.dot_last = now;
             b.dot_period = p;
-            let at = (now + p).min(b.dot_end);
             b.dot_tick_at = at;
             self.schedule(
                 at,
@@ -3576,12 +3576,12 @@ impl<'a> Sim<'a, '_> {
         };
         if self.buffs[bi].instances.is_empty() {
             let end = now + duration;
+            let at = self.dot_tick_instant(bi, now, p_now, end, "at a deposit")?;
             let b = &mut self.buffs[bi];
             b.dot_last = now;
             b.dot_period = p_now;
             b.dot_end = end;
             b.dot_rate = amount / units(now, p_now, end, p_now);
-            let at = (now + p_now).min(end);
             b.dot_tick_at = at;
             self.apply_buff_for(bi, None, duration, false)?;
             let generation = self.buffs[bi].generation;
@@ -3606,7 +3606,11 @@ impl<'a> Sim<'a, '_> {
             b.dot_end = new_end;
             b.instances[0].expire_at = new_end;
             b.applications += 1;
-            let at = t_p.min(new_end);
+            let at = if t_p >= new_end - DOT_EPS {
+                new_end
+            } else {
+                t_p
+            };
             let moved = at != b.dot_tick_at;
             b.dot_tick_at = at;
             if moved {
@@ -3629,6 +3633,39 @@ impl<'a> Sim<'a, '_> {
             }
         }
         Ok(())
+    }
+
+    /// The instant of a [`crate::simdef::BankWindow::Dot`] bank's next
+    /// tick, scheduled at `now` one period `p` after `last` (= `now`)
+    /// in a window ending at `end`: `last + p`, or exactly `end` when that
+    /// is at or past it (within [`DOT_EPS`]), so a last whole tick that
+    /// summed periods leave a rounding error short of the end still lands
+    /// AT the end and orders against a coincident event (a phase
+    /// boundary) as an on-time tick would. An instant that does not move
+    /// the clock past `now` (a period too small for the timestamp's
+    /// precision) is a run error naming the buff, `when` and the instant:
+    /// the tick would repeat at `now` forever.
+    fn dot_tick_instant(
+        &self,
+        bi: usize,
+        last: f64,
+        p: f64,
+        end: f64,
+        when: &str,
+    ) -> Result<f64, PlanError> {
+        let now = self.time;
+        let t = last + p;
+        let at = if t >= end - DOT_EPS { end } else { t };
+        if at <= now {
+            return Err(PlanError {
+                what: format!(
+                    "buff `{}`: bank period {p} read {when} (t={now}) does not advance the \
+                     clock (the next tick would fall at {at})",
+                    self.sim_plan.buffs[bi].name
+                ),
+            });
+        }
+        Ok(at)
     }
 
     /// A [`crate::simdef::BankWindow::Dot`] bank's period (program `pi`)

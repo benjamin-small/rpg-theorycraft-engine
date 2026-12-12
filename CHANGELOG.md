@@ -45,13 +45,19 @@ until then, per semver's "anything goes" pre-1.0 clause).
   `A = (R + V) / ticks left` (the new end, the period read now), the
   window ending `D` after the pending tick, or `D` after now when that
   tick was the partial last one. A duration of 0, or a period `<= 0` at
-  a deposit or a tick, is a run error naming the buff. Absent, banks are
+  a deposit or a tick, is a run error naming the buff, as is a period
+  too small to move the clock past the tick that read it (it would tick
+  at that instant forever). A tick that summed periods leave within
+  1e-9 s of the end is scheduled at the end exactly, so it orders after
+  a phase boundary there. Absent, banks are
   byte-identical. Pinned by `tests/bank_dot.rs` (deposits of 9, period
   2, duration 9: ticks 2, 4, 6, 8 of 2 and 1 at 9, against the grid's
   five 1.8; a redeposit at 5 → window 15, 28/11 a tick; at 8.5 → window
   17.5, 40/19 a tick, no tick at 9; a period halved at 3 → seven ticks
   of 2, 14 from a 9 deposit; halved before a redeposit at 5 → 1.4 over
-  6..15; `tick_scale` and `tick_action` on the partial tick).
+  6..15; `tick_scale` and `tick_action` on the partial tick; a period of
+  `0.1 + 0.2 - 0.3` read at t=2 fails closed; ten ticks of 1.2 put the
+  last at 12, not 11.999999999999998, in the next phase).
   `BankDef`, `CompiledBank` and `SimPlan` gain public fields
   (`window`; `window`, `dot_period`; `bank_periods`).
 - `SimDefaults::idle_wait` (`"idle_wait": { "poll": 0.1, "lag_mean":
