@@ -3652,7 +3652,8 @@ impl GatherDef {
 /// # Evaluation instant
 ///
 /// - `start`: a bare literal, read at `sim::compile` (finite and `>= 0`,
-///   else a compile error). The first swing lands at `start`.
+///   else a compile error). The first swing lands at `start` (with
+///   [`SwingDef::delay_first`], one period later).
 /// - `period`: an expression over stats, conditions and sim state, like
 ///   [`ActionDef::cooldown`]. Evaluated right after each swing's free cast
 ///   (so a buff that swing applied counts) to schedule the next, and
@@ -3786,6 +3787,35 @@ pub struct SwingDef {
     ///   swing, and its period still rescales.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignore_hold: bool,
+    /// Whether the clock's start waits one period before the first
+    /// swing: SimulationCraft's auto attack in every fight after its
+    /// first (a black-box finding: Retribution's first Crusading Strike
+    /// lands at 1.705 s, one hasted swing after the pull, not at 0).
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`false`): the first swing lands AT `start`, exactly as
+    /// before this field existed.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Read at `sim::compile`. With `true`, at `start` nothing is cast:
+    /// the period is evaluated then and the first swing is pending one
+    /// period later. That pending swing is an ordinary one: it RESCALES
+    /// with the period (a haste gain before it lands brings it in), and
+    /// every swing after it follows the usual rules.
+    ///
+    /// # Interactions
+    ///
+    /// - The start casts nothing, so it rolls no [`SwingDef::replace`]
+    ///   and no proc.
+    /// - Not with [`SwingDef::buff`] (a compile error naming the swing):
+    ///   a gated clock restarts at every buff-up, which this does not
+    ///   model.
+    /// - The holds still apply: a `push` cast moves the pending start or
+    ///   first swing like any other pending swing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delay_first: bool,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this swing.
@@ -3802,6 +3832,7 @@ impl SwingDef {
         "buff",
         "replace",
         "ignore_hold",
+        "delay_first",
     ];
 }
 

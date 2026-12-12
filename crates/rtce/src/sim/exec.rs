@@ -1798,6 +1798,10 @@ struct SwingRt {
     /// buff-gated one ([`crate::simdef::SwingDef::buff`]) while its buff
     /// is up.
     active: bool,
+    /// Whether the pending landing casts: `false` only for a
+    /// [`crate::simdef::SwingDef::delay_first`] clock's start, which
+    /// casts nothing and only schedules the first swing.
+    armed: bool,
 }
 
 /// Who free-cast an action: a proc's effect or a swing timer (named as
@@ -2215,6 +2219,7 @@ impl<'a> Sim<'a, '_> {
                     period: None,
                     generation: 0,
                     active: w.buff.is_none(),
+                    armed: !w.delay_first,
                 })
                 .collect(),
             swing_replace_rng: sim_plan
@@ -7956,8 +7961,11 @@ impl<'a> Sim<'a, '_> {
                 return Ok(false);
             }
         }
+        // A delayed clock's start casts nothing: it only schedules the
+        // first swing, one period on.
+        let armed = std::mem::replace(&mut self.swings[si].armed, true);
         // A skipped swing rolls nothing, its replacement included.
-        if self.sim_plan.swings[si].ignore_hold || !self.channel_skips_swings() {
+        if armed && (self.sim_plan.swings[si].ignore_hold || !self.channel_skips_swings()) {
             let action = self.swing_action(si)?;
             self.free_cast(action, FreeBy::Swing(si))?;
         }
