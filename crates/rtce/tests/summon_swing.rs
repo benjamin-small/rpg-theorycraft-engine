@@ -153,6 +153,40 @@ fn start_counts_from_the_buff_going_up() {
     assert_eq!(times(&casts, "melee"), [1.5, 3.5, 5.5]);
 }
 
+/// A buff applied by the pull's own decision opens the gate at the pull:
+/// an instant `summon` at 0 (up to 5) swings at 0, 2 and 4, and with
+/// `start` 0.5 at 0.5, 2.5 and 4.5. (The gate was only checked at the
+/// first event after the pull, here the buff's fall at 5: no swing.)
+#[test]
+fn a_gate_opened_by_the_pulls_decision_starts_the_clock_there() {
+    let def = summoning("0", "100.0", "5.0", r#", "buff": "beast""#);
+    let (_, casts) = run(&def, SUMMON, 7.0);
+    assert_eq!(times(&casts, "melee"), [0.0, 2.0, 4.0]);
+    let def = summoning("0", "100.0", "5.0", r#", "buff": "beast", "start": 0.5"#);
+    let (_, casts) = run(&def, SUMMON, 7.0);
+    assert_eq!(times(&casts, "melee"), [0.5, 2.5, 4.5]);
+}
+
+/// A `push` cast the same decision starts right after the buff pushes the
+/// gate's first swing: an instant `summon` at 0 (up to 5), then `slam`
+/// (1 s, every 100 s) at 0: the swing due at 0 lands at 1, then 3.
+/// Contrast, `slam` holding nothing: 0, 2, 4.
+#[test]
+fn a_push_cast_in_the_buffs_own_decision_pushes_the_first_swing() {
+    let rot = r#"{ "rules": [ { "action": "summon" }, { "action": "slam" } ] }"#;
+    let def = |hold: &str| {
+        summoning("0", "100.0", "5.0", r#", "buff": "beast""#).replace(
+            r#""haste_up":"#,
+            &format!(r#""slam": {{ "cast_time": "1", "cooldown": 100.0 {hold} }}, "haste_up":"#),
+        )
+    };
+    let (_, casts) = run(&def(r#", "swing_hold": "push""#), rot, 7.0);
+    assert_eq!(times(&casts, "slam"), [0.0]);
+    assert_eq!(times(&casts, "melee"), [1.0, 3.0]);
+    let (_, casts) = run(&def(""), rot, 7.0);
+    assert_eq!(times(&casts, "melee"), [0.0, 2.0, 4.0]);
+}
+
 /// The buff falling cancels the pending swing: up 1 → 4.5, swings at 1
 /// and 3 (the one due at 5 never lands). A swing due at the very instant
 /// the buff falls doesn't land either: up 1 → 5, still 1 and 3, where a

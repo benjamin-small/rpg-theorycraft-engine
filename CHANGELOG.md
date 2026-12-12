@@ -33,6 +33,17 @@ until then, per semver's "anything goes" pre-1.0 clause).
   at crit 0, delayed 1000; three deep 1600; the cycles). Configs that
   compiled before are unchanged.
 
+### Fixed
+- A buff-gated swing (`SwingDef::buff`) whose buff the pull's own
+  decision applies starts its clock at the pull. The gate was checked
+  after every event and every later decision but not after the first
+  one, so the clock started at the next event instead (Havoc's opening
+  swing 0.1 s late, then lost to Eye Beam). Pinned by
+  `tests/summon_swing.rs` (an instant summon at 0 swings at 0, 2, 4).
+- A `swing_hold: push` cast started in the same decision that opened a
+  swing's gate pushes that swing too; it was skipped as idle. Pinned by
+  `tests/summon_swing.rs` (1, 3, not 0, 2, 4).
+
 ### Added
 - `SwingDef::delay_first` (opt-in; absent = byte-identical): the swing
   clock starts at `start` without casting, evaluates the period then and
