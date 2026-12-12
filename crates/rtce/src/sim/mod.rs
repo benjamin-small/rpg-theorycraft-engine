@@ -48,7 +48,9 @@
 //! - `since_fire.<proc>` — seconds since `<proc>` last fired (since the
 //!   start before the first), stamped at the fire, before its effects.
 //!   With `since_roll`, what a real-procs-per-minute chance with
-//!   bad-luck protection reads.
+//!   bad-luck protection reads. With the proc's
+//!   [`crate::simdef::ProcDef::roll_gap_max`], `since_roll` is at most
+//!   that and `since_fire` sums the gaps between its rolls so capped.
 //! - `var.<name>` — a [`crate::simdef::Rotation::variables`] entry's
 //!   current value: its starting value until a [`crate::simdef::Rule::set`]
 //!   rule writes it at a rotation decision.
