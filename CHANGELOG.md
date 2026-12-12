@@ -40,6 +40,9 @@ until then, per semver's "anything goes" pre-1.0 clause).
   one, so the clock started at the next event instead (Havoc's opening
   swing 0.1 s late, then lost to Eye Beam). Pinned by
   `tests/summon_swing.rs` (an instant summon at 0 swings at 0, 2, 4).
+- A `swing_hold: push` cast started in the same decision that opened a
+  swing's gate pushes that swing too; it was skipped as idle. Pinned by
+  `tests/summon_swing.rs` (1, 3, not 0, 2, 4).
 
 ### Added
 - `SwingDef::delay_first` (opt-in; absent = byte-identical): the swing

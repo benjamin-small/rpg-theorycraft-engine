@@ -3703,7 +3703,9 @@ pub struct SwingDef {
     /// # Evaluation instant
     ///
     /// The buff is checked after every queue event and every rotation
-    /// decision (where a period change rescales):
+    /// decision, the pull's included (where a period change rescales),
+    /// and as a [`SwingHold::Push`] cast starts, so a buff applied
+    /// earlier in that cast's own decision has its first swing pushed:
     ///
     /// - When it is found UP and the swing idle, the clock starts: the
     ///   first swing lands `start` seconds later (`start: 0` lands at

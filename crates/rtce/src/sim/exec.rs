@@ -7996,8 +7996,10 @@ impl<'a> Sim<'a, '_> {
     }
 
     /// A `push` cast ([`SwingHold::Push`]) began now: every pending swing
-    /// lands `by` seconds later, its period unchanged.
+    /// lands `by` seconds later, its period unchanged. A swing whose gate
+    /// opened earlier in this same decision is pending too.
     fn push_swings(&mut self, by: f64) -> Result<(), PlanError> {
+        self.sync_gated_swings()?;
         for si in 0..self.swings.len() {
             let rt = &mut self.swings[si];
             if !rt.active || self.sim_plan.swings[si].ignore_hold {
