@@ -34,6 +34,16 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `SwingDef::delay_first` (opt-in; absent = byte-identical): the swing
+  clock starts at `start` without casting, evaluates the period then and
+  lands its first swing one period later; that pending swing rescales
+  with the period like any other. The start rolls no replacement or
+  proc and is no rotation decision point. With `buff` it is a compile error naming the swing. SimC black
+  box: its auto attack in every iteration after the first (Retribution's
+  first Crusading Strike at 1.705 s, rescaled by a haste gain at 0).
+  Pinned by `tests/swing_delay_first.rs` (period 2: 2, 4, 6 not 0, 2,
+  4, 6; Frenzy at 1 brings the first in to 1.5; a `time >= 0.5` rule waits
+  for the first swing at 2.5; gated fails closed).
 - `BankDef::window` (`"window": "dot"`, default `"grid"`): a bank that
   pays out as a hasted SimulationCraft DoT whose reapplication rolls
   what is left into the new one — Retribution's Expurgation, measured

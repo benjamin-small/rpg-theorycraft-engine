@@ -773,6 +773,9 @@ pub struct CompiledSwing {
     /// Whether this swing ignores every cast's swing hold
     /// ([`crate::simdef::SwingDef::ignore_hold`]).
     pub ignore_hold: bool,
+    /// The first swing waits one period after `start`
+    /// ([`crate::simdef::SwingDef::delay_first`]).
+    pub delay_first: bool,
 }
 
 /// A compiled [`crate::simdef::SwingReplace`].
@@ -3235,6 +3238,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 Some(i)
             }
         };
+        if w.delay_first && buff.is_some() {
+            return Err(fail(
+                "`delay_first` with `buff`: a gated clock restarts at every buff-up, \
+                 which `delay_first` does not model"
+                    .to_string(),
+            ));
+        }
         let replace = match &w.replace {
             None => None,
             Some(r) => {
@@ -3267,6 +3277,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             buff,
             replace,
             ignore_hold: w.ignore_hold,
+            delay_first: w.delay_first,
         });
     }
 
