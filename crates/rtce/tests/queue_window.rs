@@ -130,6 +130,51 @@ fn a_cost_regenerating_within_the_window_queues_too() {
     assert_eq!(times(&plain, "bolt"), [0.0, 1.0, 2.0, 3.0]);
 }
 
+/// `queue_window_payable_only`: only a cooldown queues. The schedule of
+/// [`a_cost_regenerating_within_the_window_queues_too`] is then the one
+/// without a window: at 2.0 the charge is short, so bolt 2→3 and zap 3.0.
+/// [`COOLDOWN`] queues as before, zap 2.25. With both, `zap` on a 2.25s
+/// cooldown costing 1 of a charge that holds 2 (0.4/s) is payable at 2.0
+/// (2 - 1 + 0.8, capped: queued, 2.25); holding 1, it is at 0.8 there, so
+/// it is skipped though the cooldown is 0.25s away, and is cast at 3.0.
+#[test]
+fn a_payable_only_window_leaves_costs_out() {
+    let window = r#""queue_window": 0.5, "queue_window_payable_only": true"#;
+    let def = |max: u32, cooldown: &str| {
+        with_defaults(
+            &format!(
+                r#"{{ "actions": {{
+            "zap": {{ "cast_time": "0", "cost": {{ "charge": 1 }}, "damage": {{}}{cooldown} }},
+            "bolt": {{ "cast_time": "1", "damage": {{}} }} }},
+          "resources": {{ "charge": {{ "max": "{max}", "regen_per_sec": "0.4" }} }},
+          "damage_objective": "hit" }}"#
+            ),
+            window,
+        )
+    };
+    let cd = r#", "cooldown": 2.25"#;
+    for (def, zap, bolt) in [
+        (def(1, ""), [0.0, 3.0], [0.0, 1.0, 2.0, 3.0]),
+        (
+            with_defaults(COOLDOWN, window),
+            [0.0, 2.25],
+            [0.0, 1.0, 2.25, 3.25],
+        ),
+        (def(2, cd), [0.0, 2.25], [0.0, 1.0, 2.25, 3.25]),
+        (def(1, cd), [0.0, 3.0], [0.0, 1.0, 2.0, 3.0]),
+    ] {
+        let (_, starts) = run(&def, ZAP_RULES, 4.0);
+        assert_eq!(times(&starts, "zap"), zap, "{def}");
+        assert_eq!(times(&starts, "bolt"), bolt, "{def}");
+    }
+    let alone = with_defaults(COOLDOWN, r#""queue_window_payable_only": true"#);
+    let e = try_compile(&alone, ZAP_RULES).err().unwrap();
+    assert!(
+        e.contains("`defaults.queue_window`, which is not set"),
+        "{e}"
+    );
+}
+
 /// `jab` (instant, on a 1.5s GCD) over `zap` (instant, off the GCD,
 /// 0.5s cooldown), `queue_window: 1`, 1.5s. t0 jab arms the lock to 1.5;
 /// zap at 0. The lock alone never queues, so at 0.5 zap is cast again
