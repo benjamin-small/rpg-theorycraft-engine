@@ -869,6 +869,22 @@ pub struct CompiledRule {
     pub set: Option<(usize, SimProgram)>,
 }
 
+/// [`crate::simdef::SimDefaults::idle_wait`], validated: the poll
+/// interval and the lag's `(mean, stddev)`, seconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledIdleWait {
+    /// [`crate::simdef::IdleWaitDef::poll`] (finite, `> 0`).
+    pub poll: f64,
+    /// [`crate::simdef::IdleWaitDef::lag_mean`] (finite, `>= 0`).
+    pub lag_mean: f64,
+    /// [`crate::simdef::IdleWaitDef::lag_stddev`] (finite, `>= 0`).
+    pub lag_stddev: f64,
+    /// [`crate::simdef::IdleWaitDef::resources`], per resource in
+    /// [`SimPlan::resources`] order: whether a cost-gated wait lags on it
+    /// (every resource when the list is absent).
+    pub lagged: Vec<bool>,
+}
+
 /// A `SimDef` + `Rotation` compiled once against a [`Plan`]: every
 /// expression parsed and slot-resolved over the extended sim symbol space,
 /// every cross-reference validated fail-closed (see `sim` module docs),
@@ -930,6 +946,9 @@ pub struct SimPlan {
     /// [`crate::simdef::SimDefaults::channel_lag`] as `(mean, stddev)`,
     /// validated; `None` when absent.
     pub channel_lag: Option<(f64, f64)>,
+    /// [`crate::simdef::SimDefaults::idle_wait`], validated; `None` when
+    /// absent.
+    pub idle_wait: Option<CompiledIdleWait>,
     /// Whether any rule is [`CompiledRule::while_casting`].
     pub any_while_casting: bool,
     /// [`crate::simdef::SimDefaults::reaction`], validated, with the
@@ -1423,6 +1442,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             &c.extra,
         )?;
     }
+    if let Some(w) = &simdef.defaults.idle_wait {
+        crate::config_keys::reject_unknown(
+            "`defaults.idle_wait`",
+            crate::simdef::IdleWaitDef::KNOWN_KEYS,
+            &w.extra,
+        )?;
+    }
     if let Some(r) = &simdef.defaults.reaction {
         crate::config_keys::reject_unknown(
             "`defaults.reaction`",
@@ -1680,6 +1706,33 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                        that is no lag at all — leave the block out"
                     .into(),
             });
+        }
+    }
+    // `defaults.idle_wait`: a poll > 0, a lag mean and stddev >= 0.
+    if let Some(w) = &simdef.defaults.idle_wait {
+        if !(w.poll.is_finite() && w.poll > 0.0) {
+            return Err(PlanError {
+                what: format!(
+                    "`defaults.idle_wait.poll` must be a finite number > 0, got {}",
+                    w.poll
+                ),
+            });
+        }
+        for (field, v) in [("lag_mean", w.lag_mean), ("lag_stddev", w.lag_stddev)] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(PlanError {
+                    what: format!(
+                        "`defaults.idle_wait.{field}` must be a finite number >= 0, got {v}"
+                    ),
+                });
+            }
+        }
+        for r in w.resources.iter().flatten() {
+            if !simdef.resources.contains_key(r) {
+                return Err(PlanError {
+                    what: format!("`defaults.idle_wait.resources`: unknown resource `{r}`"),
+                });
+            }
         }
     }
     // `while_casting`: the action must be instant and off the GCD, and the
@@ -3411,6 +3464,20 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             .channel_lag
             .as_ref()
             .map(|c| (c.mean, c.stddev)),
+        idle_wait: simdef
+            .defaults
+            .idle_wait
+            .as_ref()
+            .map(|w| CompiledIdleWait {
+                poll: w.poll,
+                lag_mean: w.lag_mean,
+                lag_stddev: w.lag_stddev,
+                lagged: simdef
+                    .resources
+                    .keys()
+                    .map(|r| w.resources.as_ref().is_none_or(|l| l.contains(r)))
+                    .collect(),
+            }),
         any_while_casting: rotation.rules.iter().any(|r| r.while_casting),
         objective_base: syms.objective_base,
         since_base: syms.since_base,
