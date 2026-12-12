@@ -263,7 +263,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use super::compile::{CompiledEffect, CompiledReaction, CompiledValue, SimPlan, SimProgram};
+use super::compile::{
+    CompiledEffect, CompiledIdleWait, CompiledReaction, CompiledValue, SimPlan, SimProgram,
+};
 use super::events::{BuffChange, ResourceChange, SimCrit, SimEvent, SimEventKind};
 use super::expected::{q_of, CritModel, NoFire, RollLog};
 use super::report::{
@@ -886,6 +888,17 @@ enum Event {
     /// fresh decision while the actor is busy, `poll` seconds after the
     /// decision that scheduled it.
     Poll,
+    /// [`crate::simdef::SimDefaults::idle_wait`]: an idle actor's check
+    /// (a cost-gated wait's lagged one, or a poll), a fresh decision IF
+    /// the wait is still at `generation` (a cast beginning, a fresh wait
+    /// or a re-armed check bumps it). A stale one decides nothing.
+    IdleCheck { generation: u64 },
+    /// [`crate::simdef::SimDefaults::idle_wait`]: an idle wait's exact
+    /// cooldown wake, a fresh decision IF the actor is still in the wait
+    /// `wait` ([`Sim::idle_wait_id`]) it was armed for. One a later
+    /// decision or a cast superseded decides nothing; unlike
+    /// [`Event::Wake`] it is never shared with another wait.
+    IdleWake { wait: u64 },
     /// A [`crate::simdef::EffectDef::DelayedCast`] lands: proc `proc`'s
     /// free cast of `action` ([`Sim::free_cast`]) runs now.
     DelayedCast { action: usize, proc: usize },
@@ -966,6 +979,9 @@ fn class_rank(event: &Event, order: EventOrder) -> u8 {
             | Event::PhaseBoundary { .. }
             | Event::Wake
             | Event::Poll
+            // An idle check is a wake: the rest class.
+            | Event::IdleCheck { .. }
+            | Event::IdleWake { .. }
             // A delayed free cast lands like a proc's effect, not a
             // rotation cast's completion: the rest class. So does a
             // travelling cast's impact.
@@ -1202,10 +1218,56 @@ const REACT_STREAM_SALT: u64 = 0x7265_6163_745F_746D; // "react_tm"
 
 /// Salt naming the channel-lag side stream ([`Pcg32::split`]).
 const LAG_STREAM_SALT: u64 = 0x6368_616E_5F6C_6167; // "chan_lag"
+/// Salt naming the idle-wait lag side stream ([`Pcg32::split`]).
+const IDLE_STREAM_SALT: u64 = 0x6964_6C65_5F6C_6167; // "idle_lag"
 /// Salt for a swing's replacement rolls
 /// ([`crate::simdef::SwingDef::replace`]): swing `si`'s stream is
 /// `split(REPLACE_STREAM_SALT ^ si)`.
 const REPLACE_STREAM_SALT: u64 = 0x7377_6E67_5F72_706C; // "swng_rpl"
+
+/// One lag, `max(0, Normal(mean, stddev))` — a
+/// [`crate::simdef::SimDefaults::channel_lag`] or a cost-gated
+/// [`crate::simdef::SimDefaults::idle_wait`]'s: Box–Muller (as for
+/// reactions) from `rng` in Monte Carlo when `stddev > 0`, drawing
+/// nothing otherwise (EV: `rng` is `None`, the lag is `mean`).
+fn draw_lag(rng: Option<&mut Pcg32>, mean: f64, stddev: f64) -> f64 {
+    match rng {
+        Some(rng) if stddev > 0.0 => {
+            let u1 = 1.0 - rng.next_f64();
+            let u2 = rng.next_f64();
+            let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+            (mean + stddev * z).max(0.0)
+        }
+        _ => mean,
+    }
+}
+
+/// [`crate::simdef::SimDefaults::idle_wait`]: the wait an idle actor
+/// is in. Its one pending check is the [`Event::IdleCheck`] at
+/// `check_at` under [`Sim::idle_generation`].
+#[derive(Debug, Clone, Copy)]
+struct IdleWait {
+    check_at: f64,
+    kind: IdleKind,
+}
+
+/// What an [`IdleWait`] waits for.
+#[derive(Debug, Clone, Copy)]
+enum IdleKind {
+    /// A cost: the rule (index into [`SimPlan::rules`]) whose action's
+    /// cost it waits for and the lag drawn for the wait.
+    Cost { ridx: usize, lag: f64 },
+    /// Nothing in particular: polls at `origin + k·poll` (plus
+    /// [`IDLE_POLL_SETTLE`]), `k` the pending one's — computed from the
+    /// origin, never summed poll by poll, so the grid does not drift.
+    Poll { origin: f64, k: u32 },
+}
+
+/// How far after its nominal instant an idle poll lands: an event at
+/// the same instant up to floating-point rounding (a buff expiring at
+/// `11.0` against a poll at `10.0 + 10 × 0.1`) resolves before it, as a
+/// player polling on a grid sees what has happened by then.
+const IDLE_POLL_SETTLE: f64 = 1e-9;
 
 /// One reaction delay ([`crate::simdef::ReactionDef`]): `max(0,
 /// Normal(mean, stddev)) + Exponential(tail)` drawn from `rng` (Monte
@@ -1832,6 +1894,29 @@ struct Sim<'a, 'sink> {
     /// the iteration's generator before anything draws. `None` in EV and
     /// without the block.
     lag_rng: Option<Pcg32>,
+    /// [`crate::simdef::SimDefaults::idle_wait`]: the wait the idle
+    /// actor is in, `None` while it is busy or acting (and always
+    /// without the block).
+    idle: Option<IdleWait>,
+    /// Bumped whenever the pending [`Event::IdleCheck`] stops being the
+    /// wait's (a cast begins, a fresh wait starts, a check is re-armed).
+    idle_generation: u64,
+    /// Names the idle actor's current wait for its [`Event::IdleWake`]s:
+    /// bumped by every decision that leaves the actor idle and by the
+    /// cast that ends a wait, so a wake armed for an earlier state
+    /// decides nothing.
+    idle_wait_id: u64,
+    /// Monte Carlo with `idle_wait`: its own lag stream, split off the
+    /// iteration's generator before anything draws. `None` in EV and
+    /// without the block.
+    idle_rng: Option<Pcg32>,
+    /// The idle wait's cooldown-gated rules — `when` holding, held by a
+    /// cooldown (or an unlisted resource) — with the instant each is
+    /// ready, as of the decision that started the wait: an event that
+    /// brings one sooner (a cooldown reduction, a gain of a resource
+    /// standing in for one) moves its exact wake. Refilled by every
+    /// decision scan under `idle_wait`.
+    idle_cd_rules: Vec<(usize, f64)>,
     /// The [`WorldSnapshot`] captured at cast START for the single
     /// in-flight cast, when its resolved measure is
     /// [`Measure::CastStart`] — set by [`Sim::begin_cast`] when it
@@ -2002,6 +2087,15 @@ impl<'a> Sim<'a, '_> {
                 .channel_lag
                 .and(rng.as_ref())
                 .map(|r| r.split(LAG_STREAM_SALT)),
+            idle: None,
+            idle_generation: 0,
+            idle_wait_id: 0,
+            idle_cd_rules: Vec::new(),
+            idle_rng: sim_plan
+                .idle_wait
+                .as_ref()
+                .and(rng.as_ref())
+                .map(|r| r.split(IDLE_STREAM_SALT)),
             gcd_ready_at: 0.0,
             segments_total: 0,
             segments_done: 0,
@@ -4433,6 +4527,18 @@ impl<'a> Sim<'a, '_> {
     ///
     /// PRECONDITION: as [`Sim::eval_quantity`].
     fn afford(&self, action: usize, now: f64, instant: &str) -> Result<Afford, PlanError> {
+        self.afford_where(action, now, instant, |_| true)
+    }
+
+    /// [`Sim::afford`] over only the cost entries whose resource `keep`
+    /// holds (every entry is still evaluated and validated).
+    fn afford_where(
+        &self,
+        action: usize,
+        now: f64,
+        instant: &str,
+        keep: impl Fn(usize) -> bool,
+    ) -> Result<Afford, PlanError> {
         let mut latest = now;
         let mut never = false;
         for (ri, amt) in &self.sim_plan.actions[action].cost {
@@ -4443,7 +4549,7 @@ impl<'a> Sim<'a, '_> {
             let amt = self.eval_quantity(amt, || {
                 self.resource_field_label(action, ri, "cost", instant, now)
             })?;
-            if never {
+            if never || !keep(ri) {
                 continue;
             }
             self.check_whole_cost(action, ri, amt, instant, now)?;
@@ -4797,17 +4903,7 @@ impl<'a> Sim<'a, '_> {
         let Some((mean, stddev)) = self.sim_plan.channel_lag else {
             return Ok(());
         };
-        let lag = match self.lag_rng.as_mut() {
-            None => mean,
-            Some(rng) if stddev > 0.0 => {
-                // Box–Muller, as for reactions.
-                let u1 = 1.0 - rng.next_f64();
-                let u2 = rng.next_f64();
-                let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-                (mean + stddev * z).max(0.0)
-            }
-            Some(_) => mean,
-        };
+        let lag = draw_lag(self.lag_rng.as_mut(), mean, stddev);
         if lag > 0.0 {
             self.lag_until = self.time + lag;
             self.schedule_wake(self.lag_until)?;
@@ -4970,6 +5066,12 @@ impl<'a> Sim<'a, '_> {
             let sim_plan = self.sim_plan;
             let mut chosen: Option<usize> = None;
             let mut wake: Option<(f64, usize)> = None;
+            // `defaults.idle_wait`: the earliest candidate whose cost,
+            // not its cooldown, decides its ready time, and the earliest
+            // of the rest.
+            let mut cost_wake: Option<(f64, usize)> = None;
+            let mut cd_wake: Option<f64> = None;
+            self.idle_cd_rules.clear();
 
             for (ridx, rule) in sim_plan.rules.iter().enumerate() {
                 if in_cast_scan && !rule.while_casting {
@@ -5000,6 +5102,18 @@ impl<'a> Sim<'a, '_> {
                     if wake.is_none_or(|(t, _)| candidate < t) {
                         wake = Some((candidate, ridx));
                     }
+                    if rt > cd_ready && self.lags_on_cost(rule.action, rt, now)? {
+                        if cost_wake.is_none_or(|(t, _)| candidate < t) {
+                            cost_wake = Some((candidate, ridx));
+                        }
+                    } else {
+                        if cd_wake.is_none_or(|t| candidate < t) {
+                            cd_wake = Some(candidate);
+                        }
+                        if sim_plan.idle_wait.is_some() && candidate > now {
+                            self.idle_cd_rules.push((ridx, candidate));
+                        }
+                    }
                     // `defaults.queue_window`: the rule's own blockers
                     // (cooldown, cost), NOT the GCD lock, ready soon —
                     // wait for it rather than cast below it.
@@ -5017,6 +5131,7 @@ impl<'a> Sim<'a, '_> {
                 if in_cast_scan {
                     self.begin_in_cast(ridx)?;
                 } else {
+                    self.end_idle_wait();
                     self.cast_rule = Some(ridx);
                     self.begin_cast(action)?;
                     if self.mid_cast {
@@ -5056,7 +5171,13 @@ impl<'a> Sim<'a, '_> {
                         }
                     }
                 }
-                self.schedule_wake(t)?;
+                // Under `idle_wait` the wakes are chosen below.
+                if sim_plan.idle_wait.is_none() || in_cast_scan {
+                    self.schedule_wake(t)?;
+                }
+            }
+            if let (Some(iw), false) = (&sim_plan.idle_wait, in_cast_scan) {
+                return self.idle_after_decision(iw, cost_wake, cd_wake);
             }
             // SimulationCraft's actor re-reads its list when its GCD
             // ends, whether or not a rule is waiting on a cooldown or
@@ -5071,6 +5192,248 @@ impl<'a> Sim<'a, '_> {
             }
             return Ok(());
         }
+    }
+
+    /// [`crate::simdef::SimDefaults::idle_wait`]: the wakes after a
+    /// rotation decision (outside a cast) that started nothing, given
+    /// its earliest cost-decided candidate and earliest other one.
+    ///
+    /// - BUSY (the GCD lock or a channel's lag holds until `busy`):
+    ///   the exact wakes up to `busy` (an off-GCD rule's), and a wake at
+    ///   `busy` itself; whatever is ready later is the decision there's.
+    /// - FREE: a fresh wait. A cooldown-decided candidate keeps its exact
+    ///   wake; a cost-decided one arms the check `lag` after its cost is
+    ///   payable (one draw); with none, the first poll.
+    fn idle_after_decision(
+        &mut self,
+        iw: &CompiledIdleWait,
+        cost_wake: Option<(f64, usize)>,
+        cd_wake: Option<f64>,
+    ) -> Result<(), PlanError> {
+        let now = self.time;
+        let busy = self.gcd_ready_at.max(self.lag_until);
+        if busy > now {
+            for t in [cost_wake.map(|(t, _)| t), cd_wake].into_iter().flatten() {
+                if t < busy {
+                    self.schedule_wake(t)?;
+                }
+            }
+            return self.schedule_wake(busy);
+        }
+        // A fresh state: wakes armed for the previous one are spent.
+        self.idle_wait_id += 1;
+        if let Some(t) = cd_wake {
+            self.schedule_idle_wake(t)?;
+        }
+        let wait = match (cost_wake, self.idle) {
+            (Some((t, ridx)), _) => {
+                let lag = draw_lag(self.idle_rng.as_mut(), iw.lag_mean, iw.lag_stddev);
+                IdleWait {
+                    check_at: t + lag,
+                    kind: IdleKind::Cost { ridx, lag },
+                }
+            }
+            // A polling wait keeps its grid: a decision between its
+            // polls (a cooldown's wake) leaves the pending one, and its
+            // own poll arms the next.
+            (
+                None,
+                Some(IdleWait {
+                    check_at,
+                    kind: IdleKind::Poll { origin, k },
+                }),
+            ) => {
+                if check_at > now {
+                    return Ok(());
+                }
+                IdleWait {
+                    check_at: origin + f64::from(k + 1) * iw.poll + IDLE_POLL_SETTLE,
+                    kind: IdleKind::Poll { origin, k: k + 1 },
+                }
+            }
+            (None, _) => IdleWait {
+                check_at: now + iw.poll + IDLE_POLL_SETTLE,
+                kind: IdleKind::Poll { origin: now, k: 1 },
+            },
+        };
+        self.arm_idle_check(wait)
+    }
+
+    /// Whether `action`, its cost payable at `rt` (after its cooldown),
+    /// is cost-gated for [`crate::simdef::SimDefaults::idle_wait`]: some
+    /// lagged resource ([`crate::simdef::IdleWaitDef::resources`]) is
+    /// payable only at `rt`, after every other resource. `false` without
+    /// the block (the classification is then unused). Called right after
+    /// the rule's own gates, so the cost's objective world is current.
+    fn lags_on_cost(&self, action: usize, rt: f64, now: f64) -> Result<bool, PlanError> {
+        let Some(iw) = &self.sim_plan.idle_wait else {
+            return Ok(false);
+        };
+        if iw.lagged.iter().all(|&l| l) {
+            return Ok(true);
+        }
+        let others =
+            self.afford_where(action, now, "at a rotation decision", |ri| !iw.lagged[ri])?;
+        Ok(match others {
+            Afford::Now => true,
+            Afford::At(t) => t < rt,
+            Afford::Never => false,
+        })
+    }
+
+    /// Make `wait` the idle actor's wait, its check the one pending.
+    fn arm_idle_check(&mut self, wait: IdleWait) -> Result<(), PlanError> {
+        self.idle_generation += 1;
+        self.idle = Some(wait);
+        self.schedule(
+            wait.check_at,
+            Event::IdleCheck {
+                generation: self.idle_generation,
+            },
+        )
+    }
+
+    /// The idle actor acts: its wait, the pending check and its
+    /// cooldown wakes are over.
+    fn end_idle_wait(&mut self) {
+        if self.idle.take().is_some() {
+            self.idle_generation += 1;
+            self.idle_wait_id += 1;
+        }
+    }
+
+    /// An [`Event::IdleWake`] for the current wait at `time`.
+    fn schedule_idle_wake(&mut self, time: f64) -> Result<(), PlanError> {
+        self.schedule(
+            time,
+            Event::IdleWake {
+                wait: self.idle_wait_id,
+            },
+        )
+    }
+
+    /// An event other than a check landed in a cost-gated idle wait: it
+    /// starts nothing, but the wait follows the rule's new state, read
+    /// as a decision would (its `when` first — one that no longer holds
+    /// leaves the pending check to re-decide — then its cooldown and
+    /// cost):
+    ///
+    /// - a lagged resource still binds: the check moves to `lag` after
+    ///   it is payable (now, if the event covered it) when that is
+    ///   sooner than the armed check;
+    /// - a cooldown or an unlisted resource binds now: an exact wake
+    ///   when it is ready, if sooner than the armed check.
+    ///
+    /// Never later: a check that finds the cost short again just starts
+    /// a fresh wait.
+    fn rearm_idle_wait(&mut self) -> Result<(), PlanError> {
+        self.rearm_idle_cooldowns()?;
+        let Some(IdleWait {
+            check_at,
+            kind: IdleKind::Cost { ridx, lag },
+        }) = self.idle
+        else {
+            return Ok(());
+        };
+        let now = self.time;
+        self.refresh_time_varying_slots();
+        let Some((cd_ready, afford)) = self.rule_gates(ridx, now, "at an idle wait", false)? else {
+            return Ok(());
+        };
+        if afford == Afford::Never {
+            return Ok(());
+        }
+        let action = self.sim_plan.rules[ridx].action;
+        let Some((lag_t, unl_t)) = self.lagged_split(action, now)? else {
+            return Ok(());
+        };
+        let exact = cd_ready.max(unl_t).max(now);
+        // Ties go as at the decision that classified the wait: to the
+        // lagged resource against another resource, to the cooldown
+        // against a lagged resource payable only later than now.
+        let lag_binds = lag_t >= unl_t && (lag_t > cd_ready || lag_t == now);
+        if lag_binds {
+            if lag_t + lag < check_at {
+                self.arm_idle_check(IdleWait {
+                    check_at: lag_t + lag,
+                    kind: IdleKind::Cost { ridx, lag },
+                })?;
+            }
+        } else if exact < check_at {
+            self.schedule_idle_wake(exact)?;
+        }
+        Ok(())
+    }
+
+    /// When `action`'s cost is payable counting only the lagged
+    /// resources ([`crate::simdef::IdleWaitDef::resources`]), and only
+    /// the others; `None` if either part is never payable. PRECONDITION:
+    /// the cost's objective world is current (right after the rule's
+    /// gates).
+    fn lagged_split(&self, action: usize, now: f64) -> Result<Option<(f64, f64)>, PlanError> {
+        let lagged = &self.sim_plan.idle_wait.as_ref().expect("idle").lagged;
+        let at_time = |a: Afford| match a {
+            Afford::Now => Some(now),
+            Afford::At(t) => Some(t),
+            Afford::Never => None,
+        };
+        let l = self.afford_where(action, now, "at an idle wait", |ri| lagged[ri])?;
+        let u = self.afford_where(action, now, "at an idle wait", |ri| !lagged[ri])?;
+        Ok(at_time(l).zip(at_time(u)))
+    }
+
+    /// An event in an idle wait brought a cooldown-gated rule's ready
+    /// instant sooner (a cooldown reduction, a gain of an unlisted
+    /// resource): its exact wake moves there — now, if it is ready now —
+    /// as a cooldown coming ready is acted on at once. A rule whose
+    /// `when` no longer holds, or whose cost now waits on a lagged
+    /// resource, is left to the wait's own checks.
+    fn rearm_idle_cooldowns(&mut self) -> Result<(), PlanError> {
+        if self.idle_cd_rules.is_empty() {
+            return Ok(());
+        }
+        let now = self.time;
+        self.refresh_time_varying_slots();
+        let mut rules = std::mem::take(&mut self.idle_cd_rules);
+        let mut result = Ok(());
+        for (ridx, at) in &mut rules {
+            let gates = match self.rule_gates(*ridx, now, "at an idle wait", false) {
+                Ok(Some(g)) => g,
+                Ok(None) => continue,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let (cd_ready, afford) = gates;
+            if afford == Afford::Never {
+                continue;
+            }
+            let action = self.sim_plan.rules[*ridx].action;
+            let (lag_t, unl_t) = match self.lagged_split(action, now) {
+                Ok(Some(split)) => split,
+                Ok(None) => continue,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let ready = cd_ready.max(unl_t).max(now);
+            // Its cost on a lagged resource is the binding wait now: the
+            // wait's own checks handle it.
+            if lag_t > ready {
+                continue;
+            }
+            if ready < *at {
+                *at = ready;
+                if let Err(e) = self.schedule_idle_wake(ready) {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        self.idle_cd_rules = rules;
+        result
     }
 
     /// A [`crate::simdef::Rule::set`] rule reached by a decision scan:
@@ -7829,6 +8192,8 @@ impl<'a> Sim<'a, '_> {
         // `defaults.settle`: a decision an event asked for, deferred to
         // the last event of its instant.
         let mut deferred = false;
+        // `defaults.idle_wait`: the deferred decision was a check's.
+        let mut deferred_check = false;
         while let Some(top) = self.heap.peek() {
             if top.time.0 > self.duration {
                 break;
@@ -7854,6 +8219,9 @@ impl<'a> Sim<'a, '_> {
             // Every event re-runs the decision, except a stale reaction
             // wake (a restart superseded it: nothing changed here).
             let mut decide = true;
+            // `defaults.idle_wait`: a rotation wake or the wait's own
+            // check may start a cast in an idle wait; nothing else.
+            let mut check = false;
             match item.event {
                 // A stale landing (its cast was interrupted) lands
                 // nothing; the decision still runs, as after any event.
@@ -7885,6 +8253,18 @@ impl<'a> Sim<'a, '_> {
                 }
                 Event::Wake => {
                     self.wakes_pending.remove(&self.time.to_bits());
+                    // Under `idle_wait` a plain wake is a busy actor's
+                    // (the GCD's end, a channel's lag, an off-GCD rule's
+                    // cooldown): in an idle wait it starts nothing.
+                    // (Outside one, `check` is never read.)
+                }
+                Event::IdleCheck { generation } => {
+                    decide = generation == self.idle_generation;
+                    check = decide;
+                }
+                Event::IdleWake { wait } => {
+                    decide = self.idle.is_some() && wait == self.idle_wait_id;
+                    check = decide;
                 }
                 Event::ReactWake { buff, generation } => {
                     let each = self
@@ -7929,7 +8309,9 @@ impl<'a> Sim<'a, '_> {
             }
             self.rescale_swings()?;
             let decide = decide || deferred;
+            let check = check || deferred_check;
             deferred = false;
+            deferred_check = false;
             if decide && self.sim_plan.settle {
                 let now = self.time;
                 if self
@@ -7938,12 +8320,15 @@ impl<'a> Sim<'a, '_> {
                     .is_some_and(|next| next.time.0 == now && next.time.0 <= self.duration)
                 {
                     deferred = true;
+                    deferred_check = check;
                     continue;
                 }
             }
             // No cast BEGINS at or after the horizon — only already
             // committed ones complete.
-            if !at_horizon && decide {
+            if !at_horizon && decide && self.idle.is_some() && !check {
+                self.rearm_idle_wait()?;
+            } else if !at_horizon && decide {
                 self.attempt_decision()?;
                 self.schedule_poll()?;
                 self.rescale_swings()?;
@@ -8020,6 +8405,8 @@ impl<'a> Sim<'a, '_> {
             }
             Event::Wake => "a rotation wake".to_string(),
             Event::Poll => "a decision poll".to_string(),
+            Event::IdleCheck { .. } => "an idle wait's check".to_string(),
+            Event::IdleWake { .. } => "an idle wait's cooldown wake".to_string(),
             Event::DelayedCast { action, proc } => format!(
                 "delayed free cast of `{}` from proc `{}`",
                 self.sim_plan.actions[action].name, self.sim_plan.procs[proc].name

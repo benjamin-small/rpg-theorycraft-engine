@@ -370,6 +370,50 @@ pub struct SimDefaults {
     /// - The GCD runs on through the lag (it started at the cast start).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_lag: Option<ChannelLagDef>,
+    /// How a FREE actor waits after a rotation decision that started
+    /// nothing: SimulationCraft's idle behaviour (black box, Subtlety
+    /// Rogue), where the list is not re-read at every later event.
+    /// Written `"idle_wait": { "poll": 0.1, "lag_mean": 0.095,
+    /// "lag_stddev": 0.01 }`; see [`IdleWaitDef`] for the rules.
+    ///
+    /// # Default
+    ///
+    /// Absent: every event re-runs the decision and a cost wake fires at
+    /// the exact instant the cost is payable, the pre-`idle_wait`
+    /// behavior, byte-identical (no event, no draw).
+    ///
+    /// # Evaluation instant
+    ///
+    /// Validated at compile time. At run time a wait starts at the end
+    /// of a rotation decision (outside a cast) that started nothing
+    /// while the actor is free: not mid-cast, the GCD lock released and
+    /// any [`SimDefaults::channel_lag`] over. The wait ends at the first
+    /// decision that begins a cast. One lag is drawn per cost-gated wait
+    /// as it starts, from a stream no other draw shares
+    /// ([`crate::sim::Mode::MonteCarlo`]); exactly `lag_mean` in
+    /// [`crate::sim::Mode::Expected`]. Polls draw nothing.
+    ///
+    /// # Interactions
+    ///
+    /// - **The GCD lock / a channel's lag** are not idle: a decision
+    ///   inside them keeps its exact wakes up to the lock's end (an
+    ///   off-GCD rule's, the GCD wake itself), and a wake that would
+    ///   land after the end is left to the decision at the end.
+    /// - **Cooldowns** (an action's, a [`Rule::line_cd`]): a wait whose
+    ///   rule is held by a cooldown, its cost payable by then, keeps the
+    ///   exact cooldown wake — no lag, off the poll grid.
+    /// - **[`SimDefaults::poll`]** polls only a BUSY actor; this block's
+    ///   `poll` only an idle one. A busy poll landing in an idle wait is
+    ///   one more event: it starts nothing.
+    /// - **[`SimDefaults::queue_window`]** still stops the scan at a
+    ///   queued rule; its wait is cost- or cooldown-gated as above.
+    /// - **Reactions** ([`SimDefaults::reaction`]): a reaction ending
+    ///   in a wait starts nothing; the wait's next check sees it.
+    /// - **[`SimDefaults::settle`]**: a check deferred to the last event
+    ///   of its instant stays a check.
+    /// - **Horizon**: a check at or after `duration` starts nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_wait: Option<IdleWaitDef>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this block.
@@ -392,6 +436,7 @@ impl SimDefaults {
         "settle",
         "interrupt_before_landing",
         "channel_lag",
+        "idle_wait",
     ];
 
     /// `true` when serializing this block would write nothing a reader
@@ -532,6 +577,84 @@ pub struct ChannelLagDef {
 impl ChannelLagDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
     pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["mean", "stddev"];
+}
+
+/// [`SimDefaults::idle_wait`]: how a free actor whose rotation decision
+/// started nothing waits for its next one. Written `"idle_wait": {
+/// "poll": 0.1, "lag_mean": 0.095, "lag_stddev": 0.01 }`.
+///
+/// # The wait
+///
+/// At the decision that starts the wait, every rule whose `when` holds
+/// and whose cost is payable some time (now, or by regeneration) is a
+/// candidate, ready at `max(cooldown ready, cost payable)`:
+///
+/// 1. **Cost-gated** — some candidate's cost is payable only after its
+///    cooldown (and GCD, lag and `line_cd`) is ready, and the resource
+///    short last is one of [`IdleWaitDef::resources`]: the actor re-checks
+///    `lag` seconds after the EARLIEST such candidate's cost is payable,
+///    `lag = max(0, Normal(lag_mean, lag_stddev))`, drawn once for the
+///    wait. Until then a resource gain (a swing's, a periodic tick's)
+///    starts nothing; it re-arms the check to `lag` after the instant
+///    the candidate's cost is now payable — the gain's own instant if
+///    it covered the cost — when that is earlier than the armed check.
+///    No polling.
+/// 2. **Otherwise** (every rule held by its `when`, or never payable —
+///    a resource with no regeneration that only an event can grant):
+///    the actor re-checks every `poll` seconds on a grid from the wait's
+///    start (`start + k·poll`, never summed poll by poll), each poll
+///    landing 1 ns after its nominal instant so an event at the same
+///    instant up to floating-point rounding resolves before it.
+/// 3. **Cooldown-gated** candidates (cost payable by the time the
+///    cooldown is ready — a resource not in
+///    [`IdleWaitDef::resources`] counting as a cooldown) keep their
+///    exact wake at the cooldown's ready instant, alongside either of
+///    the above; an event that brings one sooner (a cooldown reduction,
+///    a gain of such a resource) moves that wake, to its own instant if
+///    the rule is ready then.
+/// 4. **Nothing else** starts a rotation cast while the actor waits:
+///    only the wait's own checks and cooldown wakes run the decision —
+///    never a wake armed for an earlier wait, or while the actor was
+///    busy. Any other event is resolved (damage, procs, gains, buffs)
+///    without one; one that changes the waited-for rule's state moves
+///    its check as above (the rule's `when` read first: if it no longer
+///    holds, nothing moves), and one that leaves a cooldown or unlisted
+///    resource the last blocker turns the wait exact.
+///
+/// A check that starts nothing starts a fresh wait from its instant (a
+/// fresh lag), except that a polling wait that stays a polling wait
+/// keeps its grid: its own poll arms the next grid point, and a
+/// cooldown's wake between two polls leaves the pending one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdleWaitDef {
+    /// The poll interval of a wait that is not cost-gated, in seconds.
+    /// Required; finite and `> 0`.
+    pub poll: f64,
+    /// The mean of a cost-gated wait's lag, in seconds. Required; finite
+    /// and `>= 0`.
+    pub lag_mean: f64,
+    /// The lag's standard deviation, in seconds. Default `0` (exactly
+    /// `lag_mean`); finite and `>= 0`.
+    #[serde(default)]
+    pub lag_stddev: f64,
+    /// The resources whose regeneration a cost-gated wait waits for.
+    /// Absent (the default): every resource. Present: a cost short only
+    /// of a resource NOT listed is waited for like a cooldown — an exact
+    /// wake when it is payable, no lag — which is how a config that
+    /// models a cooldown or charges as a regenerating resource keeps
+    /// them exact. Each name must be a declared resource (fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<String>>,
+    /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
+    /// "Unknown keys").
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl IdleWaitDef {
+    /// The declared field names, for `sim::compile`'s unknown-key walk.
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
+        &["poll", "lag_mean", "lag_stddev", "resources"];
 }
 
 /// [`ReactionDef::gains`]: how `react.<buff>` perceives a stack gained

@@ -30,6 +30,29 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `SimDefaults::idle_wait` (`"idle_wait": { "poll": 0.1, "lag_mean":
+  0.095, "lag_stddev": 0.01, "resources": ["energy"] }`): how a FREE
+  actor (no cast, GCD and channel lag over) whose decision started
+  nothing waits — SimulationCraft's idle behaviour, measured black box
+  on Subtlety Rogue. A rule held only by its cost, payable later by
+  regeneration of a listed resource, is re-checked `max(0,
+  Normal(lag_mean, lag_stddev))` after the cost is payable (one draw
+  per wait, from its own stream; EV uses the mean); a gain meanwhile
+  starts nothing but moves the check to that lag after the gain. Any
+  other wait polls every `poll` seconds on a grid from its start (no
+  draw). A cooldown coming ready keeps its exact wake, as does a cost
+  short only of an unlisted resource (a cooldown modelled as a
+  resource), and an event bringing one sooner moves that wake. A
+  re-arm reads the waiting rule's `when` before its cost, a gain that
+  leaves a cooldown-like blocker last turns the wait exact, and a wake
+  armed for an earlier wait (or while busy) starts nothing. While waiting, no other event starts a rotation cast.
+  Absent (the default), nothing changes: no event, no draw. Pinned by
+  `tests/idle_wait.rs` (cost payable at 5.0 → cast 5.1, 10.1 vs 5.0,
+  10.0 without; a swing's +30 energy at 2.0 → 2.1, not 2.0; polls from
+  a 1.05 wait start → 1.35, not a swing's 1.27; cooldown at 0, 3, 6, 9
+  exactly; an unlisted resource's charge at 2.0 exactly vs 2.1, and at
+  a swing's 1.3 when the swing tops it up; a poll at `0.7 + 0.1` sees
+  an expiry at 0.8; MC lag mean 0.095 / sd 0.01 over 1000 iterations).
 - `PeriodicDef::last_tick_full`: with `partial`, the expiry's tick is
   a whole tick, not a share — a SimulationCraft channel whose ticks slow
   mid-way keeps its length and still ticks at its end at full damage.
