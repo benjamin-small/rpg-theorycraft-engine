@@ -578,8 +578,17 @@ pub struct CompiledPeriodic {
 pub struct CompiledBank {
     /// Index into the `Plan`'s objective slice of the deposit objective.
     pub objective: usize,
-    /// Seconds between ticks; finite and `> 0`.
+    /// Seconds between ticks for a [`crate::simdef::BankWindow::Grid`]
+    /// bank (finite and `> 0`); unread for a
+    /// [`crate::simdef::BankWindow::Dot`] bank, which reads
+    /// [`CompiledBank::dot_period`] instead (`0.0` there).
     pub period: f64,
+    /// The bank's [`crate::simdef::BankDef::window`].
+    pub window: crate::simdef::BankWindow,
+    /// Index into [`SimPlan::bank_periods`] of a
+    /// [`crate::simdef::BankWindow::Dot`] bank's compiled period
+    /// (literal or expression); `None` for a grid bank.
+    pub dot_period: Option<usize>,
     /// Index into [`SimPlan::impact_scales`] of the compiled
     /// [`crate::simdef::BankDef::impact_scale`], if set.
     pub impact_scale: Option<usize>,
@@ -1010,6 +1019,10 @@ pub struct SimPlan {
     /// Every bank's compiled [`crate::simdef::BankDef::tick_scale`], in
     /// buff order. Indexed by [`CompiledBank::tick_scale`].
     pub tick_scales: Vec<SimProgram>,
+    /// Every [`crate::simdef::BankWindow::Dot`] bank's compiled
+    /// [`crate::simdef::BankDef::period`], in buff order. Indexed by
+    /// [`CompiledBank::dot_period`].
+    pub bank_periods: Vec<CompiledValue>,
     /// Condition name → index into [`SimPlan::buffs`] of the
     /// [`EvUptime::Expected`] buff that drives it. [`compile`] guarantees
     /// at most one driver per such condition.
@@ -2766,6 +2779,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
     let mut buffs = Vec::new();
     let mut impact_scales = Vec::new();
     let mut tick_scales = Vec::new();
+    let mut bank_periods = Vec::new();
     for (name, b) in &simdef.buffs {
         let tick_objective = b.tick_objective.as_ref().map(|t| CompiledTick {
             objective: objective_names
@@ -2968,6 +2982,15 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 Some(tick_scales.len() - 1)
             }
         };
+        let dot_period = match b.bank.as_ref() {
+            Some(k) if k.window == crate::simdef::BankWindow::Dot => {
+                bank_periods.push(compile_value(&k.period, &syms, || {
+                    format!("buff `{name}` bank period")
+                })?);
+                Some(bank_periods.len() - 1)
+            }
+            _ => None,
+        };
         let tick_action = match b.bank.as_ref().and_then(|k| k.tick_action.as_ref()) {
             None => None,
             Some(a) => {
@@ -3001,7 +3024,12 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     .iter()
                     .position(|o| *o == k.objective)
                     .expect("bank objective validated above"),
-                period: k.period,
+                period: match k.period {
+                    NumOrExpr::Num(p) if k.window == crate::simdef::BankWindow::Grid => p,
+                    _ => 0.0,
+                },
+                window: k.window,
+                dot_period,
                 impact_scale,
                 tick_scale,
                 tick_action,
@@ -3497,6 +3525,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         swings,
         impact_scales,
         tick_scales,
+        bank_periods,
         rules,
         damage_objective,
         event_order: simdef.defaults.event_order,
@@ -3532,11 +3561,17 @@ fn validate_bank(
             bank.objective
         ));
     }
-    if !(bank.period.is_finite() && bank.period > 0.0) {
-        return fail(format!(
-            "bank period must be finite and > 0, got {}",
-            bank.period
-        ));
+    match &bank.period {
+        NumOrExpr::Num(p) if !(p.is_finite() && *p > 0.0) => {
+            return fail(format!("bank period must be finite and > 0, got {p}"));
+        }
+        NumOrExpr::Expr(src) if bank.window == crate::simdef::BankWindow::Grid => {
+            return fail(format!(
+                "bank period `{src}` is an expression, which needs `window: \"dot\"` \
+                 (a grid bank's ticks fall at fixed multiples of a literal period)"
+            ));
+        }
+        _ => {}
     }
     if buff.max_stacks != 1 {
         return fail(format!(

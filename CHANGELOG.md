@@ -8,6 +8,10 @@ until then, per semver's "anything goes" pre-1.0 clause).
 ## [Unreleased]
 
 ### Changed
+- `BankDef::period` is a `NumOrExpr` (Rust callers write `1.0.into()`);
+  a literal deserializes, validates and runs exactly as before. An
+  expression is legal only with `window: "dot"` (below); on a grid bank
+  it is a compile error naming the buff, `period` and `window`.
 - `extend_buff`'s `by` takes an expression as well as a number
   (`"by": "0.1 * time"`): evaluated every time the effect runs, where it
   sits in its list (whether or not the buff is up), with a proc
@@ -30,6 +34,26 @@ until then, per semver's "anything goes" pre-1.0 clause).
   compiled before are unchanged.
 
 ### Added
+- `BankDef::window` (`"window": "dot"`, default `"grid"`): a bank that
+  pays out as a hasted SimulationCraft DoT whose reapplication rolls
+  what is left into the new one — Retribution's Expurgation, measured
+  black box. Each tick pays a fixed amount `A`; the last is partial,
+  `A × (end − last) / p`. The period (literal or expression) is read
+  at each deposit and after each whole tick, and a pending tick never
+  moves. A first deposit `V` opens `[now, now + D]` with `A = V × P /
+  D`; a later one rolls `R = A × ticks left` (the old schedule) into
+  `A = (R + V) / ticks left` (the new end, the period read now), the
+  window ending `D` after the pending tick, or `D` after now when that
+  tick was the partial last one. A duration of 0, or a period `<= 0` at
+  a deposit or a tick, is a run error naming the buff. Absent, banks are
+  byte-identical. Pinned by `tests/bank_dot.rs` (deposits of 9, period
+  2, duration 9: ticks 2, 4, 6, 8 of 2 and 1 at 9, against the grid's
+  five 1.8; a redeposit at 5 → window 15, 28/11 a tick; at 8.5 → window
+  17.5, 40/19 a tick, no tick at 9; a period halved at 3 → seven ticks
+  of 2, 14 from a 9 deposit; halved before a redeposit at 5 → 1.4 over
+  6..15; `tick_scale` and `tick_action` on the partial tick).
+  `BankDef`, `CompiledBank` and `SimPlan` gain public fields
+  (`window`; `window`, `dot_period`; `bank_periods`).
 - `SimDefaults::idle_wait` (`"idle_wait": { "poll": 0.1, "lag_mean":
   0.095, "lag_stddev": 0.01, "resources": ["energy"] }`): how a FREE
   actor (no cast, GCD and channel lag over) whose decision started
