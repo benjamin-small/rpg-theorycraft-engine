@@ -112,6 +112,47 @@ impl CompiledValue {
     }
 }
 
+/// [`crate::simdef::IdleNudges`]' names and amounts, fail closed.
+fn check_idle_nudges(w: &crate::simdef::IdleWaitDef, simdef: &SimDef) -> Result<(), PlanError> {
+    let Some(n) = &w.nudges else {
+        return Ok(());
+    };
+    let err = |what: String| {
+        Err(PlanError {
+            what: format!("`defaults.idle_wait.nudges.{what}"),
+        })
+    };
+    for (r, amounts) in &n.thresholds {
+        if !simdef.resources.contains_key(r) {
+            return err(format!("thresholds`: unknown resource `{r}`"));
+        }
+        if w.resources.as_ref().is_some_and(|l| !l.contains(r)) {
+            return err(format!(
+                "thresholds`: `{r}` is not in `defaults.idle_wait.resources`, so no wait \
+                 watches it regenerate"
+            ));
+        }
+        if let Some(v) = amounts.iter().find(|v| !(v.is_finite() && **v > 0.0)) {
+            return err(format!(
+                "thresholds`: `{r}` amounts must be finite and > 0, got {v}"
+            ));
+        }
+    }
+    for (field, names) in [("ticks", &n.ticks), ("buffs", &n.buffs)] {
+        for b in names {
+            let Some(def) = simdef.buffs.get(b) else {
+                return err(format!("{field}`: unknown buff `{b}`"));
+            };
+            if field == "ticks" && def.periodic.is_none() && def.bank.is_none() {
+                return err(format!(
+                    "ticks`: buff `{b}` has neither a `periodic` nor a `bank`: it never ticks"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compile one [`NumOrExpr`]; `what` labels the field in the positioned
 /// error an unparseable/unresolvable expression produces (invoked only on
 /// the error path).
@@ -352,6 +393,8 @@ pub struct CompiledResource {
     pub regen_per_sec: Program,
     /// Compiled `initial` expression; `None` starts the pool full.
     pub initial: Option<Program>,
+    /// Compiled `initial_random` expression.
+    pub initial_random: Option<Program>,
     /// [`crate::simdef::UnitsDef::concurrent`] for a pool of discrete
     /// recharging units; `None` for a continuous pool.
     pub units: Option<u32>,
@@ -392,6 +435,9 @@ pub struct CompiledAction {
     /// Resource gain on cast complete: `(resource index, amount)`, the
     /// amount evaluated at cast complete.
     pub gain: Vec<(usize, CompiledValue)>,
+    /// [`crate::simdef::ActionDef::gain_random`]: `(resource index, the
+    /// draw's upper end)`, evaluated at cast complete.
+    pub gain_random: Vec<(usize, CompiledValue)>,
     /// Compiled per-cast stat override map (from `ActionDamage::stats`),
     /// if this action deals damage; every value is evaluated at cast
     /// complete. `hits_per_use` (default `1.0` if absent) is read directly
@@ -895,6 +941,14 @@ pub struct CompiledIdleWait {
     /// [`SimPlan::resources`] order: whether a cost-gated wait lags on it
     /// (every resource when the list is absent).
     pub lagged: Vec<bool>,
+    /// [`crate::simdef::IdleNudges::thresholds`]: `(resource index, its
+    /// amounts)`.
+    pub nudge_thresholds: Vec<(usize, Vec<f64>)>,
+    /// [`crate::simdef::IdleNudges::ticks`], per buff in
+    /// [`SimPlan::buffs`] order.
+    pub nudge_ticks: Vec<bool>,
+    /// [`crate::simdef::IdleNudges::buffs`], likewise.
+    pub nudge_buffs: Vec<bool>,
 }
 
 /// A `SimDef` + `Rotation` compiled once against a [`Plan`]: every
@@ -948,6 +1002,8 @@ pub struct SimPlan {
     /// [`crate::simdef::SimDefaults::queue_window`], validated (finite,
     /// `> 0`).
     pub queue_window: Option<f64>,
+    /// [`crate::simdef::SimDefaults::queue_window_payable_only`].
+    pub queue_window_payable_only: bool,
     /// [`crate::simdef::SimDefaults::settle`].
     pub settle: bool,
     /// Whether any proc has an `unless` ([`CompiledProc::unless`]): EV
@@ -1686,6 +1742,13 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             });
         }
     }
+    if simdef.defaults.queue_window_payable_only && simdef.defaults.queue_window.is_none() {
+        return Err(PlanError {
+            what: "`defaults.queue_window_payable_only` narrows `defaults.queue_window`, which \
+                   is not set"
+                .into(),
+        });
+    }
     // `defaults.reaction`: three finite numbers >= 0, not all zero.
     if let Some(r) = &simdef.defaults.reaction {
         for (field, v) in [("mean", r.mean), ("stddev", r.stddev), ("tail", r.tail)] {
@@ -1750,6 +1813,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 });
             }
         }
+        check_idle_nudges(w, simdef)?;
     }
     // `while_casting`: the action must be instant and off the GCD, and the
     // rule may not interrupt (see `Rule::while_casting`).
@@ -2053,6 +2117,17 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     what: format!("action `{name}`: unknown resource `{r}` in cost/gain"),
                 });
             }
+        }
+        for r in action.gain_random.keys() {
+            let what = match simdef.resources.get(r) {
+                None => format!("action `{name}`: unknown resource `{r}` in gain_random"),
+                Some(d) if d.units.is_some() => format!(
+                    "action `{name}` gain_random `{r}`: a pool of discrete units gains \
+                     whole units only, not a random amount"
+                ),
+                Some(_) => continue,
+            };
+            return Err(PlanError { what });
         }
         if !action.apply_buff.is_empty() && !action.effects.is_empty() {
             return Err(PlanError {
@@ -2576,6 +2651,26 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             ),
             None => None,
         };
+        let initial_random = match &r.initial_random {
+            Some(_) if r.initial.is_none() || r.units.is_some() => {
+                return Err(PlanError {
+                    what: format!(
+                        "resource `{name}` initial_random needs `initial` (the amount it \
+                         adds to) and a continuous pool (no `units`)"
+                    ),
+                })
+            }
+            Some(src) => Some(
+                compile_sim(
+                    src,
+                    &syms,
+                    || format!("resource `{name}` initial_random"),
+                    ObjectiveReads::RefoldTime,
+                )?
+                .program,
+            ),
+            None => None,
+        };
         let units = match &r.units {
             Some(u) if u.concurrent == 0 => {
                 return Err(PlanError {
@@ -2592,6 +2687,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             max,
             regen_per_sec,
             initial,
+            initial_random,
             units,
         });
     }
@@ -2719,6 +2815,11 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             let v = compile_value(v, &syms, || format!("action `{name}` gain `{r}`"))?;
             gain.push((resource_index(r), v));
         }
+        let mut gain_random = Vec::new();
+        for (r, v) in &a.gain_random {
+            let v = compile_value(v, &syms, || format!("action `{name}` gain_random `{r}`"))?;
+            gain_random.push((resource_index(r), v));
+        }
         let damage = match &a.damage {
             Some(d) => Some(compile_value_map(
                 &d.stats,
@@ -2766,6 +2867,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             gcd,
             cost,
             gain,
+            gain_random,
             damage,
             effects,
             measure: action_measure,
@@ -3496,6 +3598,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         gcd_remaining_slot: syms.gcd_remaining_slot,
         poll: simdef.defaults.poll,
         queue_window: simdef.defaults.queue_window,
+        queue_window_payable_only: simdef.defaults.queue_window_payable_only,
         settle: simdef.defaults.settle,
         interrupt_before_landing: simdef.defaults.interrupt_before_landing,
         channel_lag: simdef
@@ -3515,6 +3618,22 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     .resources
                     .keys()
                     .map(|r| w.resources.as_ref().is_none_or(|l| l.contains(r)))
+                    .collect(),
+                nudge_thresholds: w
+                    .nudges
+                    .iter()
+                    .flat_map(|n| &n.thresholds)
+                    .map(|(r, v)| (resource_index(r), v.clone()))
+                    .collect(),
+                nudge_ticks: simdef
+                    .buffs
+                    .keys()
+                    .map(|b| w.nudges.as_ref().is_some_and(|n| n.ticks.contains(b)))
+                    .collect(),
+                nudge_buffs: simdef
+                    .buffs
+                    .keys()
+                    .map(|b| w.nudges.as_ref().is_some_and(|n| n.buffs.contains(b)))
                     .collect(),
             }),
         any_while_casting: rotation.rules.iter().any(|r| r.while_casting),
@@ -4004,6 +4123,7 @@ mod tests {
             "mana".to_string(),
             ResourceDef {
                 initial: None,
+                initial_random: None,
                 units: None,
                 extra: Default::default(),
                 max: "max_mana".into(),
@@ -4020,6 +4140,7 @@ mod tests {
         actions.insert(
             "fireball".to_string(),
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -4045,6 +4166,7 @@ mod tests {
         actions.insert(
             "frost_nova".to_string(),
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -5055,6 +5177,7 @@ mod tests {
         simdef.actions.insert(
             "basic_bolt".to_string(),
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,

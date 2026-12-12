@@ -1223,6 +1223,10 @@ const REACT_STREAM_SALT: u64 = 0x7265_6163_745F_746D; // "react_tm"
 
 /// Salt naming the channel-lag side stream ([`Pcg32::split`]).
 const LAG_STREAM_SALT: u64 = 0x6368_616E_5F6C_6167; // "chan_lag"
+/// Salt naming the random-gain side stream ([`Pcg32::split`]):
+/// [`crate::simdef::ActionDef::gain_random`] and
+/// [`crate::simdef::ResourceDef::initial_random`].
+const GAIN_STREAM_SALT: u64 = 0x7261_6E64_6761_696E; // "randgain"
 /// Salt naming the idle-wait lag side stream ([`Pcg32::split`]).
 const IDLE_STREAM_SALT: u64 = 0x6964_6C65_5F6C_6167; // "idle_lag"
 /// Salt for a swing's replacement rolls
@@ -1253,6 +1257,9 @@ fn draw_lag(rng: Option<&mut Pcg32>, mean: f64, stddev: f64) -> f64 {
 #[derive(Debug, Clone, Copy)]
 struct IdleWait {
     check_at: f64,
+    /// When what the check answers happens: the waited-for cost comes
+    /// payable, or a nudge landed. From then on no nudge arms another.
+    cause: f64,
     kind: IdleKind,
 }
 
@@ -1928,10 +1935,16 @@ struct Sim<'a, 'sink> {
     /// cast that ends a wait, so a wake armed for an earlier state
     /// decides nothing.
     idle_wait_id: u64,
+    /// The event being resolved nudges an idle wait
+    /// ([`crate::simdef::IdleNudges`]).
+    nudged: bool,
     /// Monte Carlo with `idle_wait`: its own lag stream, split off the
     /// iteration's generator before anything draws. `None` in EV and
     /// without the block.
     idle_rng: Option<Pcg32>,
+    /// Monte Carlo: the random gains' own stream, split off the
+    /// iteration's generator before anything draws. `None` in EV.
+    gain_rng: Option<Pcg32>,
     /// The idle wait's cooldown-gated rules — `when` holding, held by a
     /// cooldown (or an unlisted resource) — with the instant each is
     /// ready, as of the decision that started the wait: an event that
@@ -2112,7 +2125,9 @@ impl<'a> Sim<'a, '_> {
             idle: None,
             idle_generation: 0,
             idle_wait_id: 0,
+            nudged: false,
             idle_cd_rules: Vec::new(),
+            gain_rng: rng.as_ref().map(|r| r.split(GAIN_STREAM_SALT)),
             idle_rng: sim_plan
                 .idle_wait
                 .as_ref()
@@ -2299,7 +2314,23 @@ impl<'a> Sim<'a, '_> {
                             ),
                         });
                     }
-                    x
+                    match &sim_plan.resources[ri].initial_random {
+                        Some(p) => {
+                            let r = p.eval(&sim.scratch.slots);
+                            if !(r.is_finite() && r >= 0.0 && x + r <= max) {
+                                return Err(PlanError {
+                                    what: format!(
+                                        "resource `{}` initial_random evaluated to {r} (must \
+                                         be finite and >= 0, and initial {x} + it at most \
+                                         max {max})",
+                                        sim_plan.resources[ri].name
+                                    ),
+                                });
+                            }
+                            x + r * sim.gain_draw()
+                        }
+                        None => x,
+                    }
                 }
                 None => max,
             };
@@ -3313,8 +3344,12 @@ impl<'a> Sim<'a, '_> {
         let (_, next) = self
             .earliest_expiry(bi)
             .expect("an application always leaves at least one instance");
+        let ignored = policy == ReapplyPolicy::Strongest && !strongest_wins;
+        if !ignored {
+            self.nudge_on_buff(bi);
+        }
         if self.trace.is_some() {
-            let change = if policy == ReapplyPolicy::Strongest && !strongest_wins {
+            let change = if ignored {
                 BuffChange::ApplicationIgnored
             } else {
                 BuffChange::Applied
@@ -3363,6 +3398,7 @@ impl<'a> Sim<'a, '_> {
                 ),
             });
         }
+        self.nudge_on_buff(bi);
         if amount == 0.0 {
             return Ok(());
         }
@@ -3430,6 +3466,7 @@ impl<'a> Sim<'a, '_> {
             // A deposit moved this window's tick: this event is stale.
             return Ok(false);
         }
+        self.nudge_on_tick(bi);
         let ended = self.bank_tick_settle(bi, generation)?;
         let tick_action = self.sim_plan.buffs[bi]
             .bank
@@ -3444,6 +3481,22 @@ impl<'a> Sim<'a, '_> {
             self.cast_expire_action(bi)?;
         }
         Ok(tick_action.is_some() || expire)
+    }
+
+    /// Buff `bi` is applied, or ends: a nudge if listed
+    /// ([`crate::simdef::IdleNudges::buffs`]).
+    fn nudge_on_buff(&mut self, bi: usize) {
+        if let Some(iw) = &self.sim_plan.idle_wait {
+            self.nudged |= iw.nudge_buffs[bi];
+        }
+    }
+
+    /// Buff `bi` ticks: a nudge if listed
+    /// ([`crate::simdef::IdleNudges::ticks`]).
+    fn nudge_on_tick(&mut self, bi: usize) {
+        if let Some(iw) = &self.sim_plan.idle_wait {
+            self.nudged |= iw.nudge_ticks[bi];
+        }
     }
 
     /// [`Sim::bank_tick`]'s payout and window bookkeeping; whether this
@@ -3520,6 +3573,7 @@ impl<'a> Sim<'a, '_> {
             b.active_seconds += now - b.activated_at;
             b.generation += 1;
             self.active_buff_set.retain(|&x| x != bi);
+            self.nudge_on_buff(bi);
             self.trace_buff(bi, BuffChange::Expired, None, None);
             self.refresh_after_change()?;
             return Ok(true);
@@ -3980,6 +4034,7 @@ impl<'a> Sim<'a, '_> {
         self.buffs[bi].generation += 1;
         self.buffs[bi].periodic_generation += 1;
         self.active_buff_set.retain(|&x| x != bi);
+        self.nudge_on_buff(bi);
         self.gather_payout(bi);
         self.trace_buff(bi, BuffChange::Removed, None, self.traced_cast_id());
         self.refresh_after_change()?;
@@ -4358,6 +4413,7 @@ impl<'a> Sim<'a, '_> {
                 self.buffs[bi].active_seconds += now - self.buffs[bi].activated_at;
                 self.buffs[bi].periodic_generation += 1;
                 self.active_buff_set.retain(|&x| x != bi);
+                self.nudge_on_buff(bi);
                 self.gather_payout(bi);
             }
         }
@@ -4852,8 +4908,10 @@ impl<'a> Sim<'a, '_> {
     /// same reason as [`Sim::eval_costs`].
     ///
     /// PRECONDITION: as [`Sim::eval_quantity`].
-    fn eval_gains(&self, action: usize, now: f64) -> Result<Vec<(usize, f64)>, PlanError> {
-        self.sim_plan.actions[action]
+    fn eval_gains(&mut self, action: usize, now: f64) -> Result<Vec<(usize, f64)>, PlanError> {
+        let sim_plan = self.sim_plan;
+        let act = &sim_plan.actions[action];
+        let mut gains: Vec<(usize, f64)> = act
             .gain
             .iter()
             .map(|(ri, amt)| {
@@ -4862,7 +4920,23 @@ impl<'a> Sim<'a, '_> {
                 })?;
                 Ok((*ri, amt))
             })
-            .collect()
+            .collect::<Result<_, PlanError>>()?;
+        for (ri, top) in &act.gain_random {
+            let top = self.eval_quantity(top, || {
+                self.resource_field_label(action, *ri, "gain_random", "at cast complete", now)
+            })?;
+            let amt = top * self.gain_draw();
+            match gains.iter_mut().find(|(r, _)| r == ri) {
+                Some((_, g)) => *g += amt,
+                None => gains.push((*ri, amt)),
+            }
+        }
+        Ok(gains)
+    }
+
+    /// One random gain's draw in `[0, 1)`; its mean, `0.5`, in EV.
+    fn gain_draw(&mut self) -> f64 {
+        self.gain_rng.as_mut().map_or(0.5, Pcg32::next_f64)
     }
 
     fn mark_starved(&mut self, ri: usize, now: f64) {
@@ -4895,12 +4969,14 @@ impl<'a> Sim<'a, '_> {
     /// Credit `action`'s gains AT CAST COMPLETE — the amounts are
     /// evaluated here, at that instant (see the module docs' table).
     fn apply_gain(&mut self, action: usize, now: f64) -> Result<(), PlanError> {
-        if self.sim_plan.actions[action].gain.is_empty() {
+        let act = &self.sim_plan.actions[action];
+        if act.gain.is_empty() && act.gain_random.is_empty() {
             return Ok(());
         }
         self.refresh_time_varying_slots();
         let sim_plan = self.sim_plan;
-        let gain = sim_plan.actions[action].gain.iter().map(|(_, v)| v);
+        let act = &sim_plan.actions[action];
+        let gain = act.gain.iter().chain(&act.gain_random).map(|(_, v)| v);
         self.fill_for_action_values(action, gain, "at cast complete")?;
         let gains = self.eval_gains(action, now)?;
         for (ri, amt) in gains {
@@ -5337,7 +5413,8 @@ impl<'a> Sim<'a, '_> {
                     // wait for it rather than cast below it.
                     if let (Some(q), false) = (sim_plan.queue_window, in_cast_scan) {
                         let own = rt.max(self.actions[rule.action].cooldown_ready_at);
-                        if own > now && own <= now + q {
+                        let may = !sim_plan.queue_window_payable_only || afford == Afford::Now;
+                        if may && own > now && own <= now + q {
                             break; // `wake` already holds the earliest.
                         }
                     }
@@ -5446,8 +5523,10 @@ impl<'a> Sim<'a, '_> {
         let wait = match (cost_wake, self.idle) {
             (Some((t, ridx)), _) => {
                 let lag = draw_lag(self.idle_rng.as_mut(), iw.lag_mean, iw.lag_stddev);
+                let cause = self.next_threshold(iw, now).map_or(t, |th| th.min(t));
                 IdleWait {
-                    check_at: t + lag,
+                    check_at: cause + lag,
+                    cause,
                     kind: IdleKind::Cost { ridx, lag },
                 }
             }
@@ -5459,6 +5538,7 @@ impl<'a> Sim<'a, '_> {
                 Some(IdleWait {
                     check_at,
                     kind: IdleKind::Poll { origin, k },
+                    ..
                 }),
             ) => {
                 if check_at > now {
@@ -5466,11 +5546,13 @@ impl<'a> Sim<'a, '_> {
                 }
                 IdleWait {
                     check_at: origin + f64::from(k + 1) * iw.poll + IDLE_POLL_SETTLE,
+                    cause: now,
                     kind: IdleKind::Poll { origin, k: k + 1 },
                 }
             }
             (None, _) => IdleWait {
                 check_at: now + iw.poll + IDLE_POLL_SETTLE,
+                cause: now,
                 kind: IdleKind::Poll { origin: now, k: 1 },
             },
         };
@@ -5496,6 +5578,42 @@ impl<'a> Sim<'a, '_> {
             Afford::Now => true,
             Afford::At(t) => t < rt,
             Afford::Never => false,
+        })
+    }
+
+    /// When regeneration first brings a listed resource to one of its
+    /// [`crate::simdef::IdleNudges::thresholds`] above its amount now.
+    fn next_threshold(&self, iw: &CompiledIdleWait, now: f64) -> Option<f64> {
+        iw.nudge_thresholds
+            .iter()
+            .filter(|(ri, _)| self.resource_regen[*ri] > 0.0)
+            .flat_map(|(ri, amounts)| {
+                let have = self.resource_amount_now(*ri, now);
+                amounts
+                    .iter()
+                    .map(move |a| now + (a - have) / self.resource_regen[*ri])
+            })
+            // One already passed is no crossing. (One past the cap never
+            // comes, but the payable cost waited for is sooner.)
+            .filter(|t| *t > now)
+            .min_by(f64::total_cmp)
+    }
+
+    /// A nudge ([`crate::simdef::IdleNudges`]) landed: a cost-gated wait
+    /// with no check on its way looks again a fresh lag from now.
+    fn nudge_idle_wait(&mut self) -> Result<(), PlanError> {
+        let now = self.time;
+        let (Some(iw), Some(wait)) = (&self.sim_plan.idle_wait, self.idle) else {
+            return Ok(());
+        };
+        if !matches!(wait.kind, IdleKind::Cost { .. }) || wait.cause <= now {
+            return Ok(());
+        }
+        let lag = draw_lag(self.idle_rng.as_mut(), iw.lag_mean, iw.lag_stddev);
+        self.arm_idle_check(IdleWait {
+            check_at: now + lag,
+            cause: now,
+            kind: wait.kind,
         })
     }
 
@@ -5549,6 +5667,7 @@ impl<'a> Sim<'a, '_> {
         let Some(IdleWait {
             check_at,
             kind: IdleKind::Cost { ridx, lag },
+            ..
         }) = self.idle
         else {
             return Ok(());
@@ -5574,6 +5693,7 @@ impl<'a> Sim<'a, '_> {
             if lag_t + lag < check_at {
                 self.arm_idle_check(IdleWait {
                     check_at: lag_t + lag,
+                    cause: lag_t,
                     kind: IdleKind::Cost { ridx, lag },
                 })?;
             }
@@ -7832,6 +7952,9 @@ impl<'a> Sim<'a, '_> {
 
     fn free_cast_scaled(&mut self, action: usize, by: FreeBy, scale: f64) -> Result<(), PlanError> {
         let now = self.time;
+        if let FreeBy::Periodic(bi) = by {
+            self.nudge_on_tick(bi);
+        }
         let parent_cast_id = self.traced_cast_id();
         self.trace_cast_start(action, None, None, Some(by));
         self.apply_gain(action, now)?;
@@ -8550,6 +8673,11 @@ impl<'a> Sim<'a, '_> {
                     continue;
                 }
             }
+            // `defaults.idle_wait.nudges`: an idle wait looks again a lag
+            // after one; a busy actor, or one deciding now, needs none.
+            if std::mem::take(&mut self.nudged) && !at_horizon && !check {
+                self.nudge_idle_wait()?;
+            }
             // No cast BEGINS at or after the horizon — only already
             // committed ones complete.
             if !at_horizon && decide && self.idle.is_some() && !check {
@@ -8900,6 +9028,7 @@ mod tests {
         actions.insert(
             "filler".to_string(),
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -9027,6 +9156,7 @@ mod tests {
         actions.insert(
             "filler".to_string(),
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -9145,6 +9275,7 @@ mod tests {
         resources.insert(
             "mana".to_string(),
             ResourceDef {
+                initial_random: None,
                 initial: None,
                 units: None,
                 extra: Default::default(),
@@ -9158,6 +9289,7 @@ mod tests {
         actions.insert(
             "spender".to_string(),
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -9227,6 +9359,7 @@ mod tests {
         actions.insert(
             "nova".to_string(),
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -9298,6 +9431,7 @@ mod tests {
         resources.insert(
             "mana".to_string(),
             ResourceDef {
+                initial_random: None,
                 initial: None,
                 units: None,
                 extra: Default::default(),
@@ -9313,6 +9447,7 @@ mod tests {
         actions.insert(
             "spender".to_string(),
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -9338,6 +9473,7 @@ mod tests {
         actions.insert(
             "generator".to_string(),
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -9426,6 +9562,7 @@ mod tests {
         actions.insert(
             "beam".to_string(),
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -9555,6 +9692,7 @@ mod tests {
         actions.insert(
             "charge_gen".to_string(),
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -9577,6 +9715,7 @@ mod tests {
         actions.insert(
             "filler".to_string(),
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -9729,6 +9868,7 @@ mod tests {
             actions.insert(
                 "spam".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -9838,6 +9978,7 @@ mod tests {
             resources.insert(
                 "mana".to_string(),
                 ResourceDef {
+                    initial_random: None,
                     initial: None,
                     units: None,
                     extra: Default::default(),
@@ -9851,6 +9992,7 @@ mod tests {
             actions.insert(
                 "spender".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -9958,6 +10100,7 @@ mod tests {
             actions.insert(
                 "empower".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -9980,6 +10123,7 @@ mod tests {
             actions.insert(
                 "filler".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -10152,6 +10296,7 @@ mod tests {
             actions.insert(
                 "a".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -10245,6 +10390,7 @@ mod tests {
             actions.insert(
                 "instant_nop".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -10359,6 +10505,7 @@ mod tests {
             actions.insert(
                 "empower".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -10381,6 +10528,7 @@ mod tests {
             actions.insert(
                 "filler".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -10533,6 +10681,7 @@ mod tests {
             actions.insert(
                 "spam".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -10622,6 +10771,7 @@ mod tests {
             actions.insert(
                 "filler".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -10804,6 +10954,7 @@ mod tests {
             actions.insert(
                 "filler".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -10943,6 +11094,7 @@ mod tests {
             actions.insert(
                 "filler".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -11261,6 +11413,7 @@ mod tests {
             actions.insert(
                 "spam".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -11391,6 +11544,7 @@ mod tests {
                 actions.insert(
                     "spam".to_string(),
                     ActionDef {
+                        gain_random: BTreeMap::new(),
                         gcd: None,
                         crit_rolls: None,
                         travel: None,
@@ -11506,6 +11660,7 @@ mod tests {
             actions.insert(
                 "trigger".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -11528,6 +11683,7 @@ mod tests {
             actions.insert(
                 "nuke".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -11629,6 +11785,7 @@ mod tests {
             actions.insert(
                 "spam".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -11714,6 +11871,7 @@ mod tests {
             actions.insert(
                 "spam".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -11883,6 +12041,7 @@ mod tests {
             actions.insert(
                 "filler".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -11908,6 +12067,7 @@ mod tests {
             actions.insert(
                 "ping".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -12066,6 +12226,7 @@ mod tests {
             actions.insert(
                 "strike".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -12752,6 +12913,7 @@ mod tests {
             resources.insert(
                 "mana".to_string(),
                 ResourceDef {
+                    initial_random: None,
                     initial: None,
                     units: None,
                     extra: Default::default(),
@@ -12763,6 +12925,7 @@ mod tests {
             actions.insert(
                 "filler".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -12885,6 +13048,7 @@ mod tests {
             resources.insert(
                 "mana".to_string(),
                 ResourceDef {
+                    initial_random: None,
                     initial: None,
                     units: None,
                     extra: Default::default(),
@@ -12896,6 +13060,7 @@ mod tests {
             actions.insert(
                 "spend".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -13372,6 +13537,7 @@ mod tests {
             simdef.actions.insert(
                 "nuke".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -13553,6 +13719,7 @@ mod tests {
                 simdef.actions.insert(
                     name.to_string(),
                     ActionDef {
+                        gain_random: BTreeMap::new(),
                         gcd: None,
                         crit_rolls: None,
                         travel: None,
@@ -13944,6 +14111,7 @@ mod tests {
             actions.insert(
                 "opener".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -13968,6 +14136,7 @@ mod tests {
             actions.insert(
                 "filler".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -15036,6 +15205,7 @@ mod tests {
         /// for, and the one the D4 example's `frost_nova` now uses.
         fn utility(cast_time: &str, cooldown: f64, apply_buff: Vec<String>) -> ActionDef {
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -15066,6 +15236,7 @@ mod tests {
             apply_buff: Vec<String>,
         ) -> ActionDef {
             ActionDef {
+                gain_random: BTreeMap::new(),
                 gcd: None,
                 crit_rolls: None,
                 travel: None,
@@ -16778,6 +16949,7 @@ mod tests {
             actions.insert(
                 "filler".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -16803,6 +16975,7 @@ mod tests {
             actions.insert(
                 "ping".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -19759,6 +19932,7 @@ mod tests {
             actions.insert(
                 "venom".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,
@@ -19991,6 +20165,7 @@ mod tests {
                 simdef.actions.insert(
                     "filler".to_string(),
                     ActionDef {
+                        gain_random: BTreeMap::new(),
                         gcd: None,
                         crit_rolls: None,
                         travel: None,
@@ -20152,6 +20327,7 @@ mod tests {
             actions.insert(
                 "shout".to_string(),
                 ActionDef {
+                    gain_random: BTreeMap::new(),
                     gcd: None,
                     crit_rolls: None,
                     travel: None,

@@ -45,6 +45,33 @@ until then, per semver's "anything goes" pre-1.0 clause).
   `tests/summon_swing.rs` (1, 3, not 0, 2, 4).
 
 ### Added
+- `ActionDef::gain_random` and `ResourceDef::initial_random` (opt-in;
+  absent = byte-identical): a uniform draw from `[0, x)` added to an
+  action's gain, as one credit with `gain`, and to a pool's `initial`.
+  Monte Carlo draws from a stream of its own, so no other roll moves; EV
+  credits the mean, `x / 2`. A unit pool, an unknown resource and an
+  `initial_random` without `initial` are compile errors; a start past
+  `max` is a run error. Pinned by `tests/gain_random.rs` (EV 35, 58, 81
+  against 10, 13, 16 without; 4,000 draws a quarter in each quarter; the
+  same proc instants with and without). SimulationCraft's Thriving Growth
+  (a bleed tick adds a uniform amount to an accumulator that starts
+  anywhere below its threshold).
+- `SimDefaults::queue_window_payable_only` (opt-in; default `false` =
+  byte-identical): `queue_window` holds the list only for a rule whose
+  cost is payable and whose cooldown is short, not for one short of a
+  resource. Without `queue_window`, a compile error. Pinned by
+  `tests/queue_window.rs` (a cost 0.5 s away: cast at 3.0, not 2.5; a
+  cooldown 0.25 s away still 2.25). SimulationCraft's Feral Druid casts a
+  free Shred at 32-34 energy with Rake (35) above it.
+- `IdleWaitDef::nudges` (opt-in; absent = byte-identical): what else makes
+  an actor waiting for a cost look at its list again, a fresh lag later:
+  a resource regenerating past a listed amount, a listed buff's tick
+  (`periodic` or `bank`), a listed buff applied, refreshed or ended. One
+  check at a time: a nudge with a check already on its way for something
+  that has happened moves nothing; a polling wait is not nudged. Unknown
+  names, amounts not finite and > 0, a resource outside `resources` and a
+  `ticks` buff that does not tick are compile errors. Pinned by
+  `tests/idle_wait.rs` (2.1 against 5.1 without).
 - `SwingDef::delay_first` (opt-in; absent = byte-identical): the swing
   clock starts at `start` without casting, evaluates the period then and
   lands its first swing one period later; that pending swing rescales

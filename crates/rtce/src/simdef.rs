@@ -242,6 +242,33 @@ pub struct SimDefaults {
     ///   queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_window: Option<f64>,
+    /// Whether [`SimDefaults::queue_window`] holds the list for a rule
+    /// whose COST is not payable yet. `true`: only for one whose cost is
+    /// payable now and whose cooldown alone is short; a rule short of a
+    /// resource is skipped, so a lower one is cast while it fills. This is
+    /// SimulationCraft's actor: with a 35-energy bleed wanted at 32-34
+    /// energy, a tenth of a second away, it casts the free filler below.
+    ///
+    /// # Default
+    ///
+    /// `false`: a cost regenerating within the window queues as a
+    /// cooldown does, the behavior before this field, byte-identical.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Read at compile time. The cost is tested at the rotation decision,
+    /// with the rule's other gates: a cost payable only when the cooldown
+    /// ends does not queue either.
+    ///
+    /// # Interactions
+    ///
+    /// - Without [`SimDefaults::queue_window`] there is nothing to
+    ///   narrow: a compile error.
+    /// - The skipped rule is still waited for if nothing below it is
+    ///   cast: its wake (or [`SimDefaults::idle_wait`]'s check) is armed
+    ///   as without the window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_window_payable_only: bool,
     /// The player's reaction time to a buff GAIN, which the rule symbol
     /// `react.<buff>` sees through: the buff's stack count as a player
     /// perceives it, a sampled delay after each gain, where
@@ -389,7 +416,8 @@ pub struct SimDefaults {
     /// while the actor is free: not mid-cast, the GCD lock released and
     /// any [`SimDefaults::channel_lag`] over. The wait ends at the first
     /// decision that begins a cast. One lag is drawn per cost-gated wait
-    /// as it starts, from a stream no other draw shares
+    /// as it starts (and per [`IdleWaitDef::nudges`] nudge that arms a
+    /// check), from a stream no other draw shares
     /// ([`crate::sim::Mode::MonteCarlo`]); exactly `lag_mean` in
     /// [`crate::sim::Mode::Expected`]. Polls draw nothing.
     ///
@@ -406,7 +434,9 @@ pub struct SimDefaults {
     ///   `poll` only an idle one. A busy poll landing in an idle wait is
     ///   one more event: it starts nothing.
     /// - **[`SimDefaults::queue_window`]** still stops the scan at a
-    ///   queued rule; its wait is cost- or cooldown-gated as above.
+    ///   queued rule; its wait is cost- or cooldown-gated as above. With
+    ///   [`SimDefaults::queue_window_payable_only`] a rule short of its
+    ///   cost stops nothing, so a check can cast one below it.
     /// - **Reactions** ([`SimDefaults::reaction`]): a reaction ending
     ///   in a wait starts nothing; the wait's next check sees it.
     /// - **[`SimDefaults::settle`]**: a check deferred to the last event
@@ -432,6 +462,7 @@ impl SimDefaults {
         "gcd",
         "poll",
         "queue_window",
+        "queue_window_payable_only",
         "reaction",
         "settle",
         "interrupt_before_landing",
@@ -612,8 +643,9 @@ impl ChannelLagDef {
 ///    the above; an event that brings one sooner (a cooldown reduction,
 ///    a gain of such a resource) moves that wake, to its own instant if
 ///    the rule is ready then.
-/// 4. **Nothing else** starts a rotation cast while the actor waits:
-///    only the wait's own checks and cooldown wakes run the decision —
+/// 4. **Nothing else** (but [`IdleWaitDef::nudges`], when given, which
+///    bring a cost-gated wait's check forward) starts a rotation cast
+///    while the actor waits: only the wait's own checks and cooldown wakes run the decision —
 ///    never a wake armed for an earlier wait, or while the actor was
 ///    busy. Any other event is resolved (damage, procs, gains, buffs)
 ///    without one; one that changes the waited-for rule's state moves
@@ -645,16 +677,81 @@ pub struct IdleWaitDef {
     /// them exact. Each name must be a declared resource (fail closed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Vec<String>>,
+    /// What else makes a cost-gated wait re-check: see [`IdleNudges`].
+    ///
+    /// # Default
+    ///
+    /// Absent: only the waited-for cost does, byte-identical to a config
+    /// without the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nudges: Option<IdleNudges>,
     /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
     /// "Unknown keys").
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// [`IdleWaitDef::nudges`]: what tells a cost-gated wait to look again
+/// before its cost is payable. Written `"nudges": { "thresholds": {
+/// "energy": [30, 40] }, "ticks": ["rip"], "buffs": ["clearcasting"] }`.
+/// SimulationCraft's actors are made ready a lag after any of these, not
+/// only when the spell they want is payable: a proc that makes another
+/// spell free is acted on within a lag, and a condition that has come
+/// true meanwhile is seen.
+///
+/// # The rule
+///
+/// A nudge at time `t` arms a check at `t + lag` (a fresh
+/// [`IdleWaitDef`] lag), unless a check is already on its way, that is
+/// the waited-for cost has come payable or an earlier nudge has landed
+/// since the last decision. The check is a decision like any other: it
+/// casts, or starts a fresh wait.
+///
+/// # Default
+///
+/// Each list is empty when absent; all empty is the same as no block.
+///
+/// # Evaluation instants
+///
+/// - A threshold's crossing is predicted when the wait starts, from the
+///   amount and regeneration then: the first listed amount above it.
+///   Later changes of either move nothing (a listed buff's change nudges
+///   anyway, and the waited-for cost keeps its own re-arming).
+/// - A tick or a buff change nudges at its own instant, after every
+///   effect of the event that caused it (with `settle`, of the instant).
+///
+/// # Interactions
+///
+/// - Only a cost-gated wait listens. A polling wait already re-checks
+///   every [`IdleWaitDef::poll`], a busy actor decides when it is free,
+///   and a cooldown's exact wake is unchanged.
+/// - The lags come from the wait's own stream ([`IdleWaitDef`]), so no
+///   other roll moves.
+/// - Fails closed at `sim::compile`, naming the entry: an unknown
+///   resource or buff, a threshold that is not finite and `> 0`, a
+///   resource not in [`IdleWaitDef::resources`] when that list is
+///   present, and a `ticks` buff with neither a
+///   [`BuffDef::periodic`] nor a [`BuffDef::bank`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleNudges {
+    /// Per resource, the amounts whose crossing by regeneration nudges
+    /// (the costs of the rotation's actions).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub thresholds: BTreeMap<String, Vec<f64>>,
+    /// Buffs whose every tick nudges, a partial last one included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ticks: Vec<String>,
+    /// Buffs that nudge when applied (a refresh and a stack included)
+    /// and when they end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buffs: Vec<String>,
+}
+
 impl IdleWaitDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
     pub(crate) const KNOWN_KEYS: &'static [&'static str] =
-        &["poll", "lag_mean", "lag_stddev", "resources"];
+        &["poll", "lag_mean", "lag_stddev", "resources", "nudges"];
 }
 
 /// [`ReactionDef::gains`]: how `react.<buff>` perceives a stack gained
@@ -997,7 +1094,7 @@ pub enum ProcRolls {
 /// | [`BuffDef::duration`] | at application (snapshotted onto that window) |
 /// | [`ActionDef::cooldown`] | at cast start |
 /// | [`ActionDef::cost`] values | at cast start — and at every decision that merely CHECKS affordability |
-/// | [`ActionDef::gain`] values | at cast complete (the last landing of a segmented action) |
+/// | [`ActionDef::gain`] and [`ActionDef::gain_random`] values | at cast complete (the last landing of a segmented action) |
 /// | [`SegmentDef::duration`] | at the segment's start (the previous landing, or cast start for segment 0) |
 /// | [`ActionDamage::stats`] values | at the action's MEASURED instant — cast complete by default, cast start under [`Measure::CastStart`] |
 ///
@@ -1170,6 +1267,31 @@ pub struct ResourceDef {
     /// amount as for any pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial: Option<String>,
+    /// A RANDOM amount on top of [`ResourceDef::initial`]: the pool starts
+    /// at `initial` plus a uniform draw from `[0, x)`. An accumulator
+    /// whose phase at the pull is unknown (SimulationCraft's Thriving
+    /// Growth starts anywhere below its threshold).
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`) = `initial` exactly, byte-identical to a config
+    /// without the field.
+    ///
+    /// # Evaluation instant
+    ///
+    /// With `initial`, once, at the start of the run. It must be finite
+    /// and `>= 0` with `initial + x` at most `max`, else a run error
+    /// naming the resource.
+    ///
+    /// # Interactions
+    ///
+    /// - Needs `initial`, and a continuous pool: without the one or with
+    ///   [`ResourceDef::units`] it is a compile error.
+    /// - Monte Carlo draws once an iteration, from the stream
+    ///   [`ActionDef::gain_random`] uses (no other roll moves). EV starts
+    ///   at the mean, `initial + x / 2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_random: Option<String>,
     /// Make the pool a set of DISCRETE RECHARGING UNITS — a World of
     /// Warcraft death knight's runes — instead of a continuous one. See
     /// [`UnitsDef`] for the semantics.
@@ -1202,7 +1324,7 @@ impl ResourceDef {
     /// Staleness here only degrades the did-you-mean, never
     /// correctness — see `config_keys`' module docs ("Staleness").
     pub(crate) const KNOWN_KEYS: &'static [&'static str] =
-        &["max", "regen_per_sec", "initial", "units"];
+        &["max", "regen_per_sec", "initial", "initial_random", "units"];
 }
 
 /// A pool of discrete recharging units ([`ResourceDef::units`]): `max`
@@ -1356,6 +1478,33 @@ pub struct ActionDef {
     /// [`NumOrExpr`].
     #[serde(default)]
     pub gain: BTreeMap<String, NumOrExpr>,
+    /// A RANDOM gain on top of [`ActionDef::gain`], by resource name: each
+    /// entry adds a uniform draw from `[0, x)` to the same credit.
+    /// SimulationCraft's Thriving Growth (a bleed tick adds a uniform
+    /// amount to an accumulator that grows a vine at its threshold).
+    ///
+    /// # Default
+    ///
+    /// Empty: the gain is `gain`'s alone, byte-identical to a config
+    /// without the field.
+    ///
+    /// # Evaluation instant
+    ///
+    /// `x` AT CAST COMPLETE, with `gain` (literal or expression, finite
+    /// and `>= 0`), and one fresh draw there per entry.
+    ///
+    /// # Interactions
+    ///
+    /// - A resource in both maps gets ONE credit, the sum: one resource
+    ///   event, one cap, and `overflow.<resource>` is the sum's loss. A
+    ///   resource only here is credited as a `gain` of `0` would be.
+    /// - Monte Carlo draws from a stream of the iteration's own, so adding
+    ///   the field moves no other roll. EV credits the mean, `x / 2`.
+    /// - A pool of discrete units ([`ResourceDef::units`]) takes whole
+    ///   units only: naming one is a compile error, as is an unknown
+    ///   resource.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gain_random: BTreeMap<String, NumOrExpr>,
     /// This action's damage effect, if any (omit for utility-only casts).
     #[serde(default)]
     pub damage: Option<ActionDamage>,
@@ -1785,6 +1934,7 @@ impl ActionDef {
         "gcd",
         "cost",
         "gain",
+        "gain_random",
         "damage",
         "measure",
         "apply_buff",

@@ -346,6 +346,256 @@ fn a_gain_that_leaves_a_cooldown_binding_makes_the_wait_exact() {
     }
 }
 
+/// [`IDLE`] with `nudges`.
+fn nudged(nudges: &str) -> String {
+    format!(r#", "idle_wait": {{ "poll": 0.1, "lag_mean": 0.1, "nudges": {{ {nudges} }} }}"#)
+}
+
+/// `e` (free, once) above `strike`: whatever makes the wait for
+/// `strike`'s cost look again once `when` holds casts it.
+fn e_once(when: &str) -> String {
+    format!(
+        r#"{{ "rules": [ {{ "action": "e", "when": "and(casts.e < 1, {when})" }},
+                        {{ "action": "strike" }} ] }}"#
+    )
+}
+
+const E: &str = r#", "e": { "cast_time": "0", "damage": {} }"#;
+
+/// A listed buff's change is acted on a lag later: a swing at 2.0
+/// applies `omen` for 1 s, and `e` needs it up (2.1), or, once seen,
+/// down (3.0 + 0.1). Unlisted, the wait for `strike` looks at 5.1 only:
+/// `e` finds `omen` down then, and never sees it up.
+#[test]
+fn a_listed_buffs_change_nudges() {
+    let actions = format!(
+        r#"{E}, "melee": {{ "cast_time": "0", "gcd": 0, "effects": [ {{ "apply_buff": "omen" }} ] }}"#
+    );
+    let extra = r#", "buffs": { "omen": { "duration": 1 } },
+        "swings": { "mh": { "action": "melee", "period": 100, "start": 2 } }"#;
+    let listed = nudged(r#""buffs": ["omen"]"#);
+    let up = e_once("stacks.omen > 0");
+    let down = e_once("time > 2 + stacks.omen");
+    for mode in [EV, MC] {
+        let at = |idle: &str, rot: &str| {
+            times(&starts(&def(idle, &actions, extra), rot, mode, 0, 6.0), "e")
+        };
+        close(&at(&listed, &up), &[2.1]);
+        close(&at(&listed, &down), &[3.1]);
+        close(&at(IDLE, &up), &[]);
+        close(&at(IDLE, &down), &[5.1]);
+    }
+}
+
+/// A listed buff's ticks nudge: `dot` (1.5 s, a tick a second, a partial
+/// last one) starts at 1.0 and ticks at 2.0 and 2.5. `e` from 2.05 is
+/// cast at 2.1; from 2.15 the first check is too soon, and the partial
+/// tick's is 2.6. Unlisted: 5.1.
+#[test]
+fn a_listed_dots_ticks_nudge() {
+    let actions = format!(
+        r#"{E}, "bite": {{ "cast_time": "0", "gcd": 0 }},
+        "melee": {{ "cast_time": "0", "gcd": 0, "effects": [ {{ "apply_buff": "dot" }} ] }}"#
+    );
+    let extra = r#", "buffs": { "dot": { "duration": 1.5,
+            "periodic": { "action": "bite", "period": 1, "partial": true } } },
+        "swings": { "mh": { "action": "melee", "period": 100, "start": 1 } }"#;
+    let listed = nudged(r#""ticks": ["dot"]"#);
+    for mode in [EV, MC] {
+        let at = |idle: &str, when: &str| {
+            let rot = e_once(when);
+            times(
+                &starts(&def(idle, &actions, extra), &rot, mode, 0, 6.0),
+                "e",
+            )
+        };
+        close(&at(&listed, "time >= 2.05"), &[2.1]);
+        close(&at(&listed, "time >= 2.15"), &[2.6]);
+        close(&at(IDLE, "time >= 2.05"), &[5.1]);
+    }
+}
+
+/// A bank's ticks and deposits nudge like any buff's: `bite` at 1.0 and
+/// 2.25 deposits into `bleed` (3 s window, a tick a second from 1.0: 2.0,
+/// 3.0, ...). Listed under `ticks`, `e` from 2.05 is cast at 2.1 and from
+/// 2.3 at 3.1; under `buffs`, from 2.3 at 2.35, the second deposit's; one
+/// deposit's window ends at 4.0, so from 3.5 at 4.1. A
+/// removal nudges too: `cut` takes `omen` (from 1.0) at 2.5, and `e` from
+/// 2.4 is cast at 2.6.
+#[test]
+fn a_banks_ticks_and_deposits_and_a_removal_nudge() {
+    let actions = format!(
+        r#"{E}, "bite": {{ "cast_time": "0", "gcd": 0, "damage": {{}} }},
+        "grow": {{ "cast_time": "0", "gcd": 0, "effects": [ {{ "apply_buff": "omen" }} ] }},
+        "cut": {{ "cast_time": "0", "gcd": 0, "effects": [ {{ "remove_buff": "omen" }} ] }}"#
+    );
+    let swing = |a: &str, at: f64| {
+        format!(r#""{a}{at}": {{ "action": "{a}", "period": 100, "start": {at} }}"#)
+    };
+    let extra = |swings: &[String]| {
+        format!(
+            r#", "buffs": {{ "omen": {{ "duration": 9 }}, "bleed": {{ "duration": 3,
+                "bank": {{ "objective": "hit", "period": 1 }} }} }},
+            "swings": {{ {} }}"#,
+            swings.join(", ")
+        )
+    };
+    let bank = extra(&[swing("bite", 1.0), swing("bite", 2.25)]);
+    let cut = extra(&[swing("grow", 1.0), swing("cut", 2.5)]);
+    // Expected value refuses a bank.
+    let at = |nudges: &str, when: &str, extra: &str| {
+        let d = def(&nudged(nudges), &actions, extra);
+        times(&starts(&d, &e_once(when), MC, 0, 6.0), "e")
+    };
+    let ticks = r#""ticks": ["bleed"]"#;
+    close(&at(ticks, "time >= 2.05", &bank), &[2.1]);
+    close(&at(ticks, "time >= 2.3", &bank), &[3.1]);
+    close(&at(r#""buffs": ["bleed"]"#, "time >= 2.3", &bank), &[2.35]);
+    let one = extra(&[swing("bite", 1.0)]);
+    close(&at(r#""buffs": ["bleed"]"#, "time >= 3.5", &one), &[4.1]);
+    close(&at(r#""buffs": ["omen"]"#, "time >= 2.4", &cut), &[2.6]);
+}
+
+/// A listed amount's crossing nudges: 10, 20 and 30 energy come at 1, 2
+/// and 3 s, so `e` from 2.5 is cast at 3.1. Each check starts a fresh
+/// wait, which looks for the next amount above its own energy (21 at
+/// 2.1: 30). Amounts past the last leave the wait to `strike`'s own cost:
+/// `e` from 3.5 at 5.1, as with none listed. One past that cost (60)
+/// delays nothing: 5.1 too.
+#[test]
+fn a_listed_amounts_crossing_nudges() {
+    let listed = nudged(r#""thresholds": { "energy": [30, 10, 20] }"#);
+    for mode in [EV, MC] {
+        let at = |idle: &str, when: &str| {
+            times(&starts(&def(idle, E, ""), &e_once(when), mode, 0, 6.0), "e")
+        };
+        close(&at(&listed, "time >= 2.5"), &[3.1]);
+        close(&at(&listed, "time >= 3.5"), &[5.1]);
+        close(&at(IDLE, "time >= 2.5"), &[5.1]);
+        let past = nudged(r#""thresholds": { "energy": [60] }"#);
+        close(&at(&past, "time >= 2.5"), &[5.1]);
+    }
+}
+
+/// A nudge with a check on its way moves nothing: swings every 0.05 s
+/// from 2.0 refresh `omen`, and the check stays 2.1 (moved by each, it
+/// would come only after the last). Nor does one after the waited-for
+/// cost is payable: from 4.95, the check of 5.0's energy is the one
+/// armed at 4.95, 5.05; from 5.0, 5.1.
+#[test]
+fn one_check_at_a_time() {
+    let actions = r#", "melee": { "cast_time": "0", "gcd": 0, "effects": [ { "apply_buff": "omen" } ] },
+        "e": { "cast_time": "0", "damage": {} }"#;
+    let extra = |start: f64| {
+        format!(
+            r#", "buffs": {{ "omen": {{ "duration": 9 }} }},
+            "swings": {{ "mh": {{ "action": "melee", "period": 0.05, "start": {start} }} }}"#
+        )
+    };
+    let listed = nudged(r#""buffs": ["omen"]"#);
+    for mode in [EV, MC] {
+        let d = def(&listed, actions, &extra(2.0));
+        close(
+            &times(&starts(&d, &e_once("time > 2"), mode, 0, 4.0), "e"),
+            &[2.1],
+        );
+        for (from, at) in [(4.95, 5.05), (5.0, 5.1)] {
+            let d = def(&listed, actions, &extra(from));
+            close(&times(&starts(&d, STRIKE, mode, 0, 5.5), "strike"), &[at]);
+        }
+    }
+}
+
+/// A gain that pays the waited-for cost puts its check on its way too: a
+/// swing at 2.0 grants 30 energy (50: the check is 2.1), and `omen` at
+/// 2.05 does not put it off to 2.15.
+#[test]
+fn a_nudge_does_not_put_off_a_gains_check() {
+    let actions = r#", "melee": { "cast_time": "0", "gcd": 0, "gain": { "energy": 30 } },
+        "glow": { "cast_time": "0", "gcd": 0, "effects": [ { "apply_buff": "omen" } ] }"#;
+    let extra = r#", "buffs": { "omen": { "duration": 9 } },
+        "swings": { "mh": { "action": "melee", "period": 100, "start": 2 },
+                    "oh": { "action": "glow", "period": 100, "start": 2.05 } }"#;
+    for mode in [EV, MC] {
+        let d = def(&nudged(r#""buffs": ["omen"]"#), actions, extra);
+        close(&times(&starts(&d, STRIKE, mode, 0, 3.0), "strike"), &[2.1]);
+    }
+}
+
+/// A watched run and an unwatched one are the same run: the nudges hang
+/// on the state, not on the event sink.
+#[test]
+fn nudges_do_not_depend_on_the_event_sink() {
+    let actions =
+        r#", "melee": { "cast_time": "0", "gcd": 0, "effects": [ { "apply_buff": "omen" } ] }"#;
+    let d = def(
+        &nudged(r#""buffs": ["omen"]"#),
+        actions,
+        r#", "buffs": { "omen": { "duration": 1 } },
+            "swings": { "mh": { "action": "melee", "period": 100, "start": 4.95 } }"#,
+    );
+    // 5.05 makes the fight's end at 5.07; 5.1 (no nudge) would not.
+    let watched = starts(&d, STRIKE, EV, 0, 5.07);
+    assert_eq!(times(&watched, "strike").len(), 1);
+    let (plan, sp) = try_compile(&d, STRIKE).unwrap();
+    let build: BuildState = serde_json::from_str(r#"{ "stats": { "dmg": 100.0 } }"#).unwrap();
+    let scenario: Scenario =
+        serde_json::from_str(r#"{ "phases": [ { "name": "p", "weight": 5.07 } ] }"#).unwrap();
+    let report = sim::run(&plan, &sp, &build, &scenario, EV).unwrap();
+    assert!(
+        (report.total.dps * 5.07 - 100.0).abs() < 1e-9,
+        "{}",
+        report.total.dps
+    );
+}
+
+/// Each bad entry fails closed, naming it.
+#[test]
+fn bad_nudges_fail_closed() {
+    for (nudges, want) in [
+        (
+            r#""thresholds": { "mana": [1] }"#,
+            "`defaults.idle_wait.nudges.thresholds`: unknown resource `mana`",
+        ),
+        (
+            r#""thresholds": { "energy": [0] }"#,
+            "`defaults.idle_wait.nudges.thresholds`: `energy` amounts must be finite and > 0",
+        ),
+        (
+            r#""ticks": ["rip"]"#,
+            "`defaults.idle_wait.nudges.ticks`: unknown buff `rip`",
+        ),
+        (
+            r#""buffs": ["rip"]"#,
+            "`defaults.idle_wait.nudges.buffs`: unknown buff `rip`",
+        ),
+        (
+            r#""ticks": ["omen"]"#,
+            "`defaults.idle_wait.nudges.ticks`: buff `omen` has neither",
+        ),
+        (r#""tick": []"#, "unknown field `tick`"),
+    ] {
+        let d = def(
+            &nudged(nudges),
+            "",
+            r#", "buffs": { "omen": { "duration": 1 } }"#,
+        );
+        let e = try_compile(&d, STRIKE).err().unwrap_or_default();
+        assert!(e.contains(want), "{nudges}: got `{e}`");
+    }
+    let d = def(
+        r#", "idle_wait": { "poll": 0.1, "lag_mean": 0.1, "resources": ["charge"],
+              "nudges": { "thresholds": { "energy": [10] } } }"#,
+        "",
+        "",
+    );
+    let e = try_compile(&d, STRIKE).err().unwrap_or_default();
+    assert!(
+        e.contains("`energy` is not in `defaults.idle_wait.resources`"),
+        "{e}"
+    );
+}
+
 /// Absent, nothing changes: every fixture above casts exactly where it
 /// did before the block existed (the contrasts), and a block left out
 /// serializes to nothing.
