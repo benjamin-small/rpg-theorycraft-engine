@@ -153,6 +153,20 @@ fn start_counts_from_the_buff_going_up() {
     assert_eq!(times(&casts, "melee"), [1.5, 3.5, 5.5]);
 }
 
+/// A buff applied by the pull's own decision opens the gate at the pull:
+/// an instant `summon` at 0 (up to 5) swings at 0, 2 and 4, and with
+/// `start` 0.5 at 0.5, 2.5 and 4.5. (The gate was only checked at the
+/// first event after the pull, here the buff's fall at 5: no swing.)
+#[test]
+fn a_gate_opened_by_the_pulls_decision_starts_the_clock_there() {
+    let def = summoning("0", "100.0", "5.0", r#", "buff": "beast""#);
+    let (_, casts) = run(&def, SUMMON, 7.0);
+    assert_eq!(times(&casts, "melee"), [0.0, 2.0, 4.0]);
+    let def = summoning("0", "100.0", "5.0", r#", "buff": "beast", "start": 0.5"#);
+    let (_, casts) = run(&def, SUMMON, 7.0);
+    assert_eq!(times(&casts, "melee"), [0.5, 2.5, 4.5]);
+}
+
 /// The buff falling cancels the pending swing: up 1 → 4.5, swings at 1
 /// and 3 (the one due at 5 never lands). A swing due at the very instant
 /// the buff falls doesn't land either: up 1 → 5, still 1 and 3, where a

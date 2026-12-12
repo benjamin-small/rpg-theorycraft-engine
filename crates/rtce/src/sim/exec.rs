@@ -8410,6 +8410,8 @@ impl<'a> Sim<'a, '_> {
         }
         self.attempt_decision()?;
         self.schedule_poll()?;
+        // As after every decision: a buff it applied gates a swing on now.
+        self.rescale_swings()?;
         let mut horizon_events: u32 = 0;
         // `defaults.settle`: a decision an event asked for, deferred to
         // the last event of its instant.
