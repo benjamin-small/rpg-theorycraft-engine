@@ -1,0 +1,222 @@
+//! A paid periodic clock: `PeriodicDef::paid`. Each tick pays its
+//! action's cost; a tick that cannot pay waits until regen covers it,
+//! fires then, and the next tick is one `period` after that fire. A
+//! pet on its own global cooldown that spends energy (SimulationCraft's
+//! ghoul: one claw a second while it has 40 energy, else as soon as it
+//! does). Every pin is hand-derived from the schedule in its comment,
+//! with a contrast run (unpaid) that changes only the setting under
+//! test.
+
+use rtce::build::BuildState;
+use rtce::gamedef::GameDef;
+use rtce::plan;
+use rtce::scenario::Scenario;
+use rtce::sim::{self, SimEvent, SimEventKind};
+use rtce::simdef::{Rotation, SimDef};
+
+fn game() -> GameDef {
+    serde_json::from_str(
+        r#"{ "stats": ["dmg"], "conditions": [],
+             "pipeline": [ { "name": "hit", "expr": "dmg" } ],
+             "objectives": ["hit"] }"#,
+    )
+    .unwrap()
+}
+
+fn try_compile(simdef: &str, rotation: &str) -> Result<(plan::Plan, sim::SimPlan), String> {
+    let plan = plan::compile(&game()).unwrap();
+    let simdef: SimDef = serde_json::from_str(simdef).map_err(|e| e.to_string())?;
+    let rotation: Rotation = serde_json::from_str(rotation).map_err(|e| e.to_string())?;
+    let sp = sim::compile(&plan, &simdef, &rotation).map_err(|e| e.to_string())?;
+    Ok((plan, sp))
+}
+
+/// The times `claw` starts, and the energy each `Cost` change leaves,
+/// in a `seconds` fight.
+fn run(simdef: &str, rotation: &str, seconds: f64, mode: sim::Mode) -> (Vec<f64>, Vec<f64>) {
+    let (plan, sp) = try_compile(simdef, rotation).unwrap();
+    let build: BuildState = serde_json::from_str(r#"{ "stats": { "dmg": 100.0 } }"#).unwrap();
+    let scenario: Scenario = serde_json::from_str(&format!(
+        r#"{{ "phases": [ {{ "name": "p", "weight": {seconds} }} ] }}"#
+    ))
+    .unwrap();
+    let mut claws = Vec::new();
+    let mut left = Vec::new();
+    sim::run_with_events(
+        &plan,
+        &sp,
+        &build,
+        &scenario,
+        mode,
+        0,
+        |e: SimEvent<'_>| match e.kind {
+            SimEventKind::CastStarted { action: "claw", .. } => claws.push(e.time),
+            SimEventKind::ResourceChanged {
+                resource: "energy",
+                change: sim::ResourceChange::Cost,
+                amount,
+                ..
+            } => left.push((amount * 1e6).round() / 1e6),
+            _ => {}
+        },
+    )
+    .unwrap();
+    (claws, left)
+}
+
+fn mc() -> sim::Mode {
+    sim::Mode::MonteCarlo {
+        iterations: 1,
+        seed: 7,
+    }
+}
+
+/// Energy (cap 100, `initial`, `regen`/s); `pet` (`duration`) ticks
+/// `claw` (40 energy) every 1 s, its first tick 0.5 s in, `paid` as
+/// given plus `extra` keys. `summon` (instant) applies it at 0; `dismiss`
+/// (instant, ready at `dismiss_at`) removes it.
+fn pet(paid: bool, initial: f64, regen: f64, extra: &str) -> String {
+    format!(
+        r#"{{ "resources": {{ "energy": {{ "max": "100", "regen_per_sec": "{regen}", "initial": "{initial}" }} }},
+          "actions": {{
+            "claw": {{ "cast_time": "0", "cost": {{ "energy": 40.0 }}, "damage": {{ "stats": {{}} }} }},
+            "summon": {{ "cast_time": "0", "cooldown": 100.0, "effects": [ {{ "apply_buff": "pet" }} ] }} }},
+          "buffs": {{
+            "pet": {{ "duration": 1000.0,
+                      "periodic": {{ "action": "claw", "period": "1", "first": 0.5, "paid": {paid}{extra} }} }} }},
+          "damage_objective": "hit" }}"#
+    )
+}
+
+const SUMMON: &str = r#"{ "rules": [ { "action": "summon" } ] }"#;
+
+/// 100 energy at 10/s. 0.5: 100 → 60. 1.5: 70 → 30. 2.5: 40 → 0.
+/// 3.5: 10, short 30, so it waits 3 s: 6.5: 40 → 0. 7.5: 10, waits to
+/// 10.5: 40 → 0. Contrast (unpaid): every second from 0.5, nothing
+/// spent.
+#[test]
+fn a_tick_that_cannot_pay_waits_and_the_clock_restarts_from_it() {
+    let (claws, left) = run(&pet(true, 100.0, 10.0, ""), SUMMON, 12.0, mc());
+    assert_eq!(claws, [0.5, 1.5, 2.5, 6.5, 10.5]);
+    assert_eq!(left, [60.0, 30.0, 0.0, 0.0, 0.0]);
+    let (claws, left) = run(&pet(false, 100.0, 10.0, ""), SUMMON, 12.0, mc());
+    assert_eq!(claws.len(), 12);
+    assert!(left.is_empty());
+}
+
+/// Off the grid, 100 energy at 16/s. 0.5: 100 → 60. 1.5: 76 → 36.
+/// 2.5: 52 → 12. 3.5: 28, short 12: 4.25: 40 → 0. 5.25: 16, short 24:
+/// 6.75 → 0. 7.75: 16: 9.25 → 0. 10.25: 16: 11.75 → 0. Checking again
+/// only on the 1 s grid would claw at 4.5 instead.
+#[test]
+fn a_waiting_tick_fires_the_moment_it_can_pay() {
+    let (claws, left) = run(&pet(true, 100.0, 16.0, ""), SUMMON, 12.0, mc());
+    assert_eq!(claws, [0.5, 1.5, 2.5, 4.25, 6.75, 9.25, 11.75]);
+    assert_eq!(left, [60.0, 36.0, 12.0, 0.0, 0.0, 0.0, 0.0]);
+}
+
+/// Fast regen (50/s) never waits: 0.5: 100 → 60, 1.5: 100 (capped) →
+/// 60, ... one a second, as unpaid.
+#[test]
+fn a_tick_that_can_pay_keeps_its_period() {
+    let (claws, left) = run(&pet(true, 100.0, 50.0, ""), SUMMON, 4.0, mc());
+    assert_eq!(claws, [0.5, 1.5, 2.5, 3.5]);
+    assert_eq!(left, [60.0, 60.0, 60.0, 60.0]);
+}
+
+/// No regen and 50 energy: 0.5: 50 → 10. 1.5 and 2.5 can never pay, so
+/// each is skipped and the clock tries again a period on. `fill` (a 3 s
+/// cast from 0) gives 40 at 3: 3.5: 50 → 10. No error.
+#[test]
+fn a_tick_that_can_never_pay_tries_again_a_period_on() {
+    let def = pet(true, 50.0, 0.0, "").replace(
+        r#""summon": {"#,
+        r#""fill": { "cast_time": "3", "cooldown": 100.0, "gain": { "energy": 40.0 } },
+            "summon": {"#,
+    );
+    let rot = r#"{ "rules": [ { "action": "summon" }, { "action": "fill" } ] }"#;
+    let (claws, left) = run(&def, rot, 10.0, mc());
+    assert_eq!(claws, [0.5, 3.5]);
+    assert_eq!(left, [10.0, 10.0]);
+}
+
+/// Expected mode walks the same schedule.
+#[test]
+fn expected_mode_waits_the_same() {
+    let (claws, _) = run(
+        &pet(true, 100.0, 10.0, ""),
+        SUMMON,
+        12.0,
+        sim::Mode::Expected,
+    );
+    assert_eq!(claws, [0.5, 1.5, 2.5, 6.5, 10.5]);
+}
+
+/// The pet leaves at 5 (duration 5) while its 3.5 tick waits for 6.5:
+/// the waiting tick finds its clock gone and does nothing.
+#[test]
+fn a_waiting_tick_dies_with_its_clock() {
+    let def = pet(true, 100.0, 10.0, "").replace(r#""duration": 1000.0"#, r#""duration": 5.0"#);
+    let (claws, _) = run(&def, SUMMON, 12.0, mc());
+    assert_eq!(claws, [0.5, 1.5, 2.5]);
+}
+
+/// `paid` refuses what it can't mean, naming the buff.
+#[test]
+fn paid_fails_closed_where_it_has_no_meaning() {
+    let free = pet(true, 100.0, 10.0, "").replace(r#""cost": { "energy": 40.0 }, "#, "");
+    let e = try_compile(&free, SUMMON).unwrap_err();
+    assert!(
+        e.contains("`pet`") && e.contains("paid") && e.contains("cost"),
+        "{e}"
+    );
+    let partial = pet(true, 100.0, 10.0, r#", "partial": true"#);
+    let e = try_compile(&partial, SUMMON).unwrap_err();
+    assert!(
+        e.contains("`pet`") && e.contains("paid") && e.contains("partial"),
+        "{e}"
+    );
+    let per = pet(true, 100.0, 10.0, r#", "per_instance": true"#).replace(
+        r#""duration": 1000.0"#,
+        r#""duration": 1000.0, "on_reapply": "add_independent", "max_stacks": 3"#,
+    );
+    let e = try_compile(&per, SUMMON).unwrap_err();
+    assert!(
+        e.contains("`pet`") && e.contains("paid") && e.contains("per_instance"),
+        "{e}"
+    );
+}
+
+/// A paid tick that empties a pool ends that pool's `ends_when_empty`
+/// buffs, as a cast's cost does. `fury` (on `energy`) goes up with the
+/// pet; 100 energy at 10/s: the 2.5 claw leaves 0, so `fury` is removed
+/// at 2.5. Without it, `fury` lasts to the horizon.
+#[test]
+fn a_paid_tick_that_empties_a_pool_ends_its_buffs() {
+    let def = pet(true, 100.0, 10.0, "")
+        .replace(
+            r#""effects": [ { "apply_buff": "pet" } ]"#,
+            r#""effects": [ { "apply_buff": "pet" }, { "apply_buff": "fury" } ]"#,
+        )
+        .replace(
+            r#""buffs": {"#,
+            r#""buffs": { "fury": { "duration": 1000.0, "ends_when_empty": "energy" },"#,
+        );
+    let (plan, sp) = try_compile(&def, SUMMON).unwrap();
+    let build: BuildState = serde_json::from_str(r#"{ "stats": { "dmg": 100.0 } }"#).unwrap();
+    let scenario: Scenario =
+        serde_json::from_str(r#"{ "phases": [ { "name": "p", "weight": 5.0 } ] }"#).unwrap();
+    let mut removed = Vec::new();
+    sim::run_with_events(&plan, &sp, &build, &scenario, mc(), 0, |e: SimEvent<'_>| {
+        if let SimEventKind::BuffChanged {
+            buff: "fury",
+            change: sim::BuffChange::Removed,
+            ..
+        } = e.kind
+        {
+            removed.push(e.time);
+        }
+    })
+    .unwrap();
+    assert_eq!(removed, [2.5]);
+}

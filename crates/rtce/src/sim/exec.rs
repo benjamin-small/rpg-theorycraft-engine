@@ -8380,17 +8380,61 @@ impl<'a> Sim<'a, '_> {
         if self.buffs[bi].instances.is_empty() || self.buffs[bi].periodic_generation != generation {
             return Ok(false);
         }
-        let action = self.sim_plan.buffs[bi]
+        let pd = self.sim_plan.buffs[bi]
             .periodic
             .as_ref()
-            .expect("only a periodic buff schedules a PeriodicTick")
-            .action;
+            .expect("only a periodic buff schedules a PeriodicTick");
+        let action = pd.action;
+        if pd.paid && !self.pay_periodic_tick(bi, generation, action)? {
+            return Ok(false);
+        }
         self.free_cast(action, FreeBy::Periodic(bi))?;
         if !self.buffs[bi].instances.is_empty() && self.buffs[bi].periodic_generation == generation
         {
             self.schedule_periodic_tick(bi, false)?;
         }
         Ok(true)
+    }
+
+    /// A paid periodic tick's cost ([`crate::simdef::PeriodicDef::paid`]):
+    /// spend it and return `true` when payable now; otherwise schedule
+    /// the clock's next check (when regen affords it, or one period on
+    /// when it never will) and return `false`.
+    fn pay_periodic_tick(
+        &mut self,
+        bi: usize,
+        generation: u64,
+        action: usize,
+    ) -> Result<bool, PlanError> {
+        const AT: &str = "at a paid periodic tick";
+        let sim_plan = self.sim_plan;
+        let now = self.time;
+        self.refresh_time_varying_slots();
+        let cost = sim_plan.actions[action].cost.iter().map(|(_, v)| v);
+        self.fill_for_action_values(action, cost, AT)?;
+        match self.afford(action, now, AT)? {
+            Afford::Now => {
+                let costs = self.eval_costs(action, now, AT)?;
+                self.pay_cost(&costs, now);
+                let paid: Vec<usize> = costs.iter().map(|&(ri, _)| ri).collect();
+                self.end_emptied(&paid)?;
+                Ok(true)
+            }
+            Afford::At(t) => {
+                self.schedule(
+                    t,
+                    Event::PeriodicTick {
+                        buff: bi,
+                        generation,
+                    },
+                )?;
+                Ok(false)
+            }
+            Afford::Never => {
+                self.schedule_periodic_tick(bi, false)?;
+                Ok(false)
+            }
+        }
     }
 
     /// Schedule instance `id` of per-instance periodic buff `bi`'s next

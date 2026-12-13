@@ -3358,6 +3358,47 @@ pub struct PeriodicDef {
     /// (compile errors naming the buff otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_action: Option<String>,
+    /// Each tick PAYS its action's `cost`, and a tick that cannot pay
+    /// waits for it: a pet on its own global cooldown that spends energy
+    /// (SimulationCraft's ghoul claws once a second while it has 40
+    /// energy, else the moment it does).
+    ///
+    /// # Default
+    ///
+    /// `false`: ticks are free casts, their action's `cost` unread.
+    ///
+    /// # Evaluation instants
+    ///
+    /// At a tick the cost is evaluated and checked as a rotation decision
+    /// checks it:
+    ///
+    /// - **Payable now:** it is spent (traced `Cost`, before the tick's
+    ///   cast starts), a pool it empties ends its
+    ///   [`BuffDef::ends_when_empty`] buffs as a cast's cost does, the
+    ///   action is free-cast (even if that ended this buff), and the next
+    ///   tick is one `period` from now, as for any tick. `spent.<resource>`
+    ///   stays the last rotation cast's.
+    /// - **Payable later** (linear regen reaches it at `t`): nothing is
+    ///   cast; the same tick is rescheduled at `t` on the same clock, and
+    ///   checked again then. A regen change in between does not move it
+    ///   (a player's resource wake works the same way). When it fires the
+    ///   clock restarts from that instant.
+    /// - **Never payable** (short with no regen, or over the cap):
+    ///   nothing is cast and the clock tries again one `period` on.
+    ///
+    /// # Interactions
+    ///
+    /// - A waiting tick belongs to its clock: if the window closes first,
+    ///   it does nothing.
+    /// - `first` and `period` keep their meaning: the first CHECK is
+    ///   `first` in.
+    ///
+    /// # Fail-closed
+    ///
+    /// At `sim::compile`, naming the buff: an action with no `cost`, and
+    /// `paid` with `partial` or `per_instance`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paid: bool,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this buff.
@@ -3376,6 +3417,7 @@ impl PeriodicDef {
         "ticks",
         "last_action",
         "last_tick_full",
+        "paid",
     ];
 }
 

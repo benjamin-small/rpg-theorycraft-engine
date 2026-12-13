@@ -54,6 +54,19 @@ until then, per semver's "anything goes" pre-1.0 clause).
   `tests/summon_swing.rs` (1, 3, not 0, 2, 4).
 
 ### Added
+- `PeriodicDef::paid` (default `false`): each tick pays its action's
+  `cost`; a tick that can't waits until linear regen covers it, fires
+  then, and the clock restarts from that instant. Never payable: the
+  clock tries again a `period` on. A pet on its own GCD spending energy
+  (SimulationCraft's ghoul: a claw a second while it has 40 energy,
+  else the moment it does). Pinned by `tests/periodic_paid.rs` (16/s
+  off the grid: 0.5, 1.5, 2.5, 4.25, 6.75 …; both modes; a waiting tick
+  dies with its clock; a tick that empties a pool ends its
+  `ends_when_empty` buffs). Compile errors, naming the buff: no `cost`, and
+  `paid` with `partial` or `per_instance`. Mutation-checked (not
+  spending, re-checking on the grid, a never-payable tick stopping the
+  clock, `paid` ignored each fail a pin). Configs that don't set it are
+  unchanged. `PeriodicDef` and `CompiledPeriodic` gain the field.
 - `GatherDef::expiry_discards` (opt-in; default `false` =
   byte-identical): a gathering buff that runs out drops its sum, so only
   an explicit end pays. With `each`, a compile error. Pinned by
