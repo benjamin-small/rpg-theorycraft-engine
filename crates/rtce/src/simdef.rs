@@ -1445,6 +1445,36 @@ pub struct ActionDef {
     ///   cast arms its cooldown.
     #[serde(default, skip_serializing_if = "CooldownFrom::is_start")]
     pub cooldown_from: CooldownFrom,
+    /// When [`ActionDef::cost`] is paid: at the cast's start (the
+    /// default) or at its landing. SimulationCraft consumes a cast's
+    /// charges and resources on execute, so a charge a cast-time spell
+    /// spends starts recharging only when the cast ends (Shadow's Mind
+    /// Blast).
+    ///
+    /// # Default
+    ///
+    /// [`CostFrom::Start`]: paid at cast start, as before this field.
+    ///
+    /// # Evaluation instant
+    ///
+    /// The cost is still checked (the cast begins only when it is
+    /// affordable) and its VALUE evaluated at cast start; `landing` only
+    /// moves the payment: first in the landing transaction (after a
+    /// landing-armed cooldown, before the `gain`, the damage and the
+    /// procs). `spent.<resource>` reads the cost from cast start, as
+    /// with `start`.
+    ///
+    /// # Interactions
+    ///
+    /// - An instant cast lands at its start: the same as `start`.
+    /// - A cast cut before it lands pays nothing (an `interrupt_cast`
+    ///   `refund` then has nothing to give back).
+    /// - A pool drained during the cast (another payer, a cap cut) gives
+    ///   the landing what it holds: it never goes below empty.
+    /// - A segmented action ([`ActionDef::segments`]) has no single
+    ///   landing: `landing` on one is a compile error naming the action.
+    #[serde(default, skip_serializing_if = "CostFrom::is_start")]
+    pub cost_from: CostFrom,
     /// Per-action override of [`SimDefaults::gcd`] — the global cooldown
     /// THIS action triggers when it begins. `0` makes the action OFF the
     /// GCD (it neither waits for nor arms the lock, even when the
@@ -1933,6 +1963,7 @@ impl ActionDef {
         "cast_time",
         "cooldown",
         "cooldown_from",
+        "cost_from",
         "gcd",
         "cost",
         "gain",
@@ -1967,6 +1998,26 @@ impl CooldownFrom {
     #[must_use]
     pub fn is_start(&self) -> bool {
         *self == CooldownFrom::Start
+    }
+}
+
+/// When an action pays its cost ([`ActionDef::cost_from`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostFrom {
+    /// At the cast's start (the default).
+    #[default]
+    Start,
+    /// At the cast's landing.
+    Landing,
+}
+
+impl CostFrom {
+    /// Whether this is the default, [`CostFrom::Start`] (left out when
+    /// serialized).
+    #[must_use]
+    pub fn is_start(&self) -> bool {
+        *self == CostFrom::Start
     }
 }
 

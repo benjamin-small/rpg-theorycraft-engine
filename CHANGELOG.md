@@ -54,6 +54,18 @@ until then, per semver's "anything goes" pre-1.0 clause).
   `tests/summon_swing.rs` (1, 3, not 0, 2, 4).
 
 ### Added
+- `ActionDef::cost_from` (`start`, the default, or `landing`): when a
+  cast pays its `cost`. With `landing` the cost is still checked and
+  evaluated at cast start, but paid first in the landing transaction, so
+  a charge a cast-time spell spends recharges only from its landing
+  (SimulationCraft consumes on execute: Shadow's Mind Blast). A cut cast
+  pays nothing; a pool drained during the cast gives the landing what it
+  holds, never below empty. Pinned by `tests/cost_from.rs` (one charge
+  at 1/8 per second: casts 0, 10, 20 against 0, 8, 16; a cut cast leaves
+  the charge; a pool drained mid-cast pays 40 of 60). Compile error,
+  naming the action: `landing` on a segmented action. Mutation-checked.
+  Configs that don't set it are unchanged. `ActionDef` and
+  `CompiledAction` gain the field (`CostFrom`).
 - `PeriodicDef::paid` (default `false`): each tick pays its action's
   `cost`; a tick that can't waits until linear regen covers it, fires
   then, and the clock restarts from that instant. Never payable: the
