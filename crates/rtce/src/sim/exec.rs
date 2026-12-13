@@ -1922,6 +1922,10 @@ struct Sim<'a, 'sink> {
     /// ([`Sim::schedule_wake`]), so the GCD wake and a cooldown wake
     /// can't breed duplicates. Cleared as each wake fires.
     wakes_pending: std::collections::HashSet<u64>,
+    /// Paid periodic buffs whose tick waits for regen
+    /// ([`crate::simdef::PeriodicDef::paid`]): a gain to their cost's
+    /// resource re-checks them at once.
+    paid_waiting: Vec<usize>,
     /// Monte Carlo with `channel_lag`: its own delay stream, split off
     /// the iteration's generator before anything draws. `None` in EV and
     /// without the block.
@@ -2121,6 +2125,7 @@ impl<'a> Sim<'a, '_> {
             committed: None,
             lag_until: 0.0,
             wakes_pending: std::collections::HashSet::new(),
+            paid_waiting: Vec::new(),
             lag_rng: sim_plan
                 .channel_lag
                 .and(rng.as_ref())
@@ -5015,6 +5020,7 @@ impl<'a> Sim<'a, '_> {
                 self.resources[ri].amount = total.min(max);
             }
             self.trace_resource(ri, ResourceChange::Gain, self.traced_cast_id());
+            self.wake_paid_on_gain(ri)?;
         }
         Ok(())
     }
@@ -8409,10 +8415,19 @@ impl<'a> Sim<'a, '_> {
         const AT: &str = "at a paid periodic tick";
         let sim_plan = self.sim_plan;
         let now = self.time;
+        self.paid_waiting.retain(|&b| b != bi);
         self.refresh_time_varying_slots();
+        let pd = sim_plan.buffs[bi]
+            .periodic
+            .as_ref()
+            .expect("a periodic buff");
         let cost = sim_plan.actions[action].cost.iter().map(|(_, v)| v);
-        self.fill_for_action_values(action, cost, AT)?;
-        match self.afford(action, now, AT)? {
+        self.fill_for_action_values(action, cost.chain(pd.paid_min.as_ref()), AT)?;
+        let afford = match &pd.paid_min {
+            None => self.afford(action, now, AT)?,
+            Some(min) => self.afford_paid_min(bi, action, min, now)?,
+        };
+        match afford {
             Afford::Now => {
                 let costs = self.eval_costs(action, now, AT)?;
                 self.pay_cost(&costs, now);
@@ -8421,6 +8436,7 @@ impl<'a> Sim<'a, '_> {
                 Ok(true)
             }
             Afford::At(t) => {
+                self.paid_waiting.push(bi);
                 self.schedule(
                     t,
                     Event::PeriodicTick {
@@ -8435,6 +8451,81 @@ impl<'a> Sim<'a, '_> {
                 Ok(false)
             }
         }
+    }
+
+    /// [`Sim::afford`] for a paid tick with a
+    /// [`crate::simdef::PeriodicDef::paid_min`]: its one cost resource
+    /// must hold `max(cost, paid_min)`.
+    fn afford_paid_min(
+        &self,
+        bi: usize,
+        action: usize,
+        min: &CompiledValue,
+        now: f64,
+    ) -> Result<Afford, PlanError> {
+        let (ri, cost) = &self.sim_plan.actions[action].cost[0];
+        let cost = self.eval_quantity(cost, || {
+            self.resource_field_label(action, *ri, "cost", "at a paid periodic tick", now)
+        })?;
+        let min = self.eval_quantity(min, || {
+            format!(
+                "buff `{}` periodic paid_min at a paid periodic tick (t={now})",
+                self.sim_plan.buffs[bi].name
+            )
+        })?;
+        let need = cost.max(min);
+        let cur = self.resource_amount_now(*ri, now);
+        let regen = self.resource_regen[*ri];
+        if cur >= need {
+            return Ok(Afford::Now);
+        }
+        if regen <= 0.0 || need > self.resource_max[*ri] {
+            return Ok(Afford::Never);
+        }
+        // A wait that rounds to now is no wait ([`Sim::afford_where`]):
+        // re-checking at the same instant would never end.
+        let t = now + (need - cur) / regen;
+        Ok(if t > now { Afford::At(t) } else { Afford::Now })
+    }
+
+    /// A gain to resource `ri` re-checks every paid periodic tick waiting
+    /// on it ([`crate::simdef::PeriodicDef::paid`]): its waiting tick is
+    /// staled and a fresh check scheduled now.
+    fn wake_paid_on_gain(&mut self, ri: usize) -> Result<(), PlanError> {
+        if self.paid_waiting.is_empty() {
+            return Ok(());
+        }
+        let sim_plan = self.sim_plan;
+        let now = self.time;
+        let woken: Vec<usize> = self
+            .paid_waiting
+            .iter()
+            .copied()
+            .filter(|&bi| {
+                let a = sim_plan.buffs[bi]
+                    .periodic
+                    .as_ref()
+                    .expect("a periodic buff")
+                    .action;
+                sim_plan.actions[a].cost.iter().any(|(r, _)| *r == ri)
+            })
+            .collect();
+        for bi in woken {
+            self.paid_waiting.retain(|&b| b != bi);
+            if self.buffs[bi].instances.is_empty() {
+                continue;
+            }
+            self.buffs[bi].periodic_generation += 1;
+            let generation = self.buffs[bi].periodic_generation;
+            self.schedule(
+                now,
+                Event::PeriodicTick {
+                    buff: bi,
+                    generation,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// Schedule instance `id` of per-instance periodic buff `bi`'s next

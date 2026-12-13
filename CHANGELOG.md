@@ -67,6 +67,18 @@ until then, per semver's "anything goes" pre-1.0 clause).
   spending, re-checking on the grid, a never-payable tick stopping the
   clock, `paid` ignored each fail a pin). Configs that don't set it are
   unchanged. `PeriodicDef` and `CompiledPeriodic` gain the field.
+- `PeriodicDef::paid_min` (an expression; needs `paid` and a one-resource
+  `cost`): a paid tick waits until the pool holds `max(cost, paid_min)`
+  but spends only the cost, and the threshold is read at each check (a
+  pet that pools to 70 before a 40-energy claw outside its empowered
+  form, 40 inside). A tick waiting on a resource re-checks the moment
+  any gain lands in it, not only when regen alone would cover it; a wait
+  that rounds to now pays now. Pinned by `tests/periodic_paid.rs`
+  (pooling 0.5, 1.5, 5.5, 9.5; the threshold read per check; a gain at 3
+  claws at 3; the woken tick replaces the waiting one; a threshold under
+  the cost changes nothing; 4.0001/s ends). Compile errors, naming the
+  buff: `paid_min` without `paid`, or on a cost of more than one
+  resource. Mutation-checked. Configs that don't set it are unchanged.
 - `GatherDef::expiry_discards` (opt-in; default `false` =
   byte-identical): a gathering buff that runs out drops its sum, so only
   an explicit end pays. With `each`, a compile error. Pinned by

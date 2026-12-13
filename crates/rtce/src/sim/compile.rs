@@ -619,6 +619,9 @@ pub struct CompiledPeriodic {
     /// Whether each tick pays its action's cost, waiting when short
     /// ([`crate::simdef::PeriodicDef::paid`]).
     pub paid: bool,
+    /// The least the cost's resource must hold for a paid tick to pay
+    /// ([`crate::simdef::PeriodicDef::paid_min`]); `None` is the cost.
+    pub paid_min: Option<CompiledValue>,
 }
 
 /// One compiled [`crate::simdef::BankDef`]: the deposit objective
@@ -3018,8 +3021,32 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                         ));
                     }
                 }
+                if pd.paid_min.is_some() {
+                    if !pd.paid {
+                        return Err(fail("`paid_min` needs `paid`".into()));
+                    }
+                    let cost = &simdef.actions[&pd.action].cost;
+                    let one = cost.len() == 1
+                        && cost
+                            .keys()
+                            .all(|r| simdef.resources.get(r).is_some_and(|d| d.units.is_none()));
+                    if !one {
+                        return Err(fail(format!(
+                            "`paid_min` needs action `{}` to cost exactly one resource (a \
+                             pool without units)",
+                            pd.action
+                        )));
+                    }
+                }
                 Some(CompiledPeriodic {
                     paid: pd.paid,
+                    paid_min: pd
+                        .paid_min
+                        .as_ref()
+                        .map(|m| {
+                            compile_value(m, &syms, || format!("buff `{name}` periodic paid_min"))
+                        })
+                        .transpose()?,
                     last_tick_full: pd.last_tick_full,
                     ticks: pd.ticks,
                     last_action,

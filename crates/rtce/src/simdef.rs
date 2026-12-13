@@ -3390,6 +3390,12 @@ pub struct PeriodicDef {
     ///
     /// - A waiting tick belongs to its clock: if the window closes first,
     ///   it does nothing.
+    /// - A tick waiting for regen is checked again at once whenever its
+    ///   cost's resource GAINS (an action's `gain`): a refill lets it pay
+    ///   without waiting out the regen. A never-payable tick still waits
+    ///   its period.
+    /// - [`PeriodicDef::paid_min`] makes a tick wait for more than its
+    ///   cost.
     /// - `first` and `period` keep their meaning: the first CHECK is
     ///   `first` in.
     ///
@@ -3399,6 +3405,31 @@ pub struct PeriodicDef {
     /// `paid` with `partial` or `per_instance`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paid: bool,
+    /// With [`PeriodicDef::paid`], the least the cost's resource must
+    /// hold for a tick to pay: the tick still spends only its cost. A pet
+    /// that pools (SimulationCraft's ghoul claws only at 70 energy outside
+    /// Dark Transformation, spending 40).
+    ///
+    /// # Default
+    ///
+    /// Absent: the cost itself.
+    ///
+    /// # Evaluation instant
+    ///
+    /// An expression with a proc `chance`'s symbols, read at each check
+    /// of a tick (the first, each wake, each gain re-check): the tick pays
+    /// once the resource holds `max(cost, paid_min)`, and otherwise waits
+    /// for regen to reach that, as `paid` says. A change to its value
+    /// alone (a buff) does not move a waiting tick; its next check reads
+    /// the new value. It must evaluate finite and `>= 0` (a run error
+    /// naming the buff and the instant otherwise).
+    ///
+    /// # Fail-closed
+    ///
+    /// At `sim::compile`, naming the buff: without `paid`, and on an
+    /// action whose cost is not exactly one resource (a non-unit pool).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_min: Option<NumOrExpr>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this buff.
@@ -3418,6 +3449,7 @@ impl PeriodicDef {
         "last_action",
         "last_tick_full",
         "paid",
+        "paid_min",
     ];
 }
 

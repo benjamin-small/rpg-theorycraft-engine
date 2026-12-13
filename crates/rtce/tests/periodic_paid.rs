@@ -220,3 +220,136 @@ fn a_paid_tick_that_empties_a_pool_ends_its_buffs() {
     .unwrap();
     assert_eq!(removed, [2.5]);
 }
+
+/// `paid_min: 70` (cost 40), 100 energy at 10/s. 0.5: 100 → 60. 1.5:
+/// 70 → 30. 2.5: 40, under 70: waits 3 s, 5.5: 70 → 30. 6.5: 40: 9.5 →
+/// 30. Contrast (no `paid_min`): 0.5, 1.5, 2.5, 6.5, 10.5.
+#[test]
+fn paid_min_pools_before_it_pays() {
+    let (claws, left) = run(
+        &pet(true, 100.0, 10.0, r#", "paid_min": "70""#),
+        SUMMON,
+        12.0,
+        mc(),
+    );
+    assert_eq!(claws, [0.5, 1.5, 5.5, 9.5]);
+    assert_eq!(left, [60.0, 30.0, 30.0, 30.0]);
+}
+
+/// The threshold is an expression read at each check: `paid_min` 70
+/// while `frenzy` is down, 40 under it. `fill` (a 3 s cast) applies
+/// `frenzy` (to the end) and gives nothing: the tick waiting at 2.5 for
+/// 70 (due 5.5) keeps waiting (a buff is no gain), checks at 5.5 against
+/// 40 and pays. Then 6.5: 40 → 0. 7.5: 10: 10.5.
+#[test]
+fn paid_min_is_read_at_each_check() {
+    let def = pet(true, 100.0, 10.0, r#", "paid_min": "70 - 30 * buff.frenzy""#)
+        .replace(
+            r#""summon": {"#,
+            r#""fill": { "cast_time": "3", "cooldown": 100.0, "effects": [ { "apply_buff": "frenzy" } ] },
+            "summon": {"#,
+        )
+        .replace(r#""buffs": {"#, r#""buffs": { "frenzy": { "duration": 1000.0 },"#);
+    let rot = r#"{ "rules": [ { "action": "summon" }, { "action": "fill" } ] }"#;
+    let (claws, _) = run(&def, rot, 12.0, mc());
+    assert_eq!(claws, [0.5, 1.5, 5.5, 6.5, 10.5]);
+}
+
+/// A gain to the paid resource re-checks a waiting tick at once.
+/// `paid_min` 70 at 10/s: the 2.5 tick waits for 5.5 (40 energy). `fill`
+/// (a 3 s cast) gives 60 at 3: 45 + 60, capped 100, so it claws at 3:
+/// → 60. 4: 70 → 30. 5: 40: waits to 8: → 30. Without the re-check:
+/// 5.5, 6.5, then 7.5 waits to 10.5.
+#[test]
+fn a_gain_wakes_a_waiting_tick() {
+    let def = pet(true, 100.0, 10.0, r#", "paid_min": "70""#).replace(
+        r#""summon": {"#,
+        r#""fill": { "cast_time": "3", "cooldown": 100.0, "gain": { "energy": 60.0 } },
+            "summon": {"#,
+    );
+    let rot = r#"{ "rules": [ { "action": "summon" }, { "action": "fill" } ] }"#;
+    let (claws, left) = run(&def, rot, 9.0, mc());
+    assert_eq!(claws, [0.5, 1.5, 3.0, 4.0, 8.0]);
+    assert_eq!(left, [60.0, 30.0, 60.0, 30.0, 30.0]);
+}
+
+/// `paid_min` refuses what it can't mean, naming the buff.
+#[test]
+fn paid_min_fails_closed_where_it_has_no_meaning() {
+    let unpaid = pet(false, 100.0, 10.0, r#", "paid_min": "70""#);
+    let e = try_compile(&unpaid, SUMMON).unwrap_err();
+    assert!(
+        e.contains("`pet`") && e.contains("paid_min") && e.contains("paid"),
+        "{e}"
+    );
+    let two = pet(true, 100.0, 10.0, r#", "paid_min": "70""#)
+        .replace(
+            r#""cost": { "energy": 40.0 }"#,
+            r#""cost": { "energy": 40.0, "rage": 1.0 }"#,
+        )
+        .replace(
+            r#""resources": {"#,
+            r#""resources": { "rage": { "max": "100", "regen_per_sec": "1" },"#,
+        );
+    let e = try_compile(&two, SUMMON).unwrap_err();
+    assert!(
+        e.contains("`pet`") && e.contains("paid_min") && e.contains("one resource"),
+        "{e}"
+    );
+}
+
+/// A `paid_min` under the cost changes nothing: the tick still needs its
+/// 40 (0.5, 1.5, 2.5, 6.5, 10.5, as without it).
+#[test]
+fn paid_min_under_the_cost_is_the_cost() {
+    let (claws, _) = run(
+        &pet(true, 100.0, 10.0, r#", "paid_min": "10""#),
+        SUMMON,
+        12.0,
+        mc(),
+    );
+    assert_eq!(claws, [0.5, 1.5, 2.5, 6.5, 10.5]);
+}
+
+/// The tick a gain woke early replaces the one that was waiting. Period
+/// 2, `paid_min` 70, 10/s: 0.5: 100 → 60. 2.5: 80 → 40. 4.5: 60, waits
+/// for 5.5. `fill` (a 5 s cast) gives 60 at 5: 65 + 60, capped 100: claws
+/// at 5 → 60, next 7: 80 → 40. The old 5.5 tick does nothing (else it
+/// would wait to 6 and claw there too).
+#[test]
+fn a_woken_tick_replaces_the_waiting_one() {
+    let def = pet(true, 100.0, 10.0, r#", "paid_min": "70""#)
+        .replace(r#""period": "1""#, r#""period": "2""#)
+        .replace(
+            r#""summon": {"#,
+            r#""fill": { "cast_time": "5", "cooldown": 100.0, "gain": { "energy": 60.0 } },
+            "summon": {"#,
+        );
+    let rot = r#"{ "rules": [ { "action": "summon" }, { "action": "fill" } ] }"#;
+    let (claws, left) = run(&def, rot, 8.0, mc());
+    assert_eq!(claws, [0.5, 2.5, 5.0, 7.0]);
+    assert_eq!(left, [60.0, 40.0, 60.0, 40.0]);
+}
+
+/// A wait that rounds to now is no wait: at 4.0001/s the energy due at a
+/// waiting tick's time can land a hair under `paid_min`, and the tick
+/// must pay then, not re-check at the same instant forever. Every claw
+/// after the first two leaves the pool at `paid_min - cost` (30), give
+/// or take that rounding.
+#[test]
+fn a_wait_that_rounds_to_now_pays() {
+    let def = pet(true, 100.0, 4.0001, r#", "paid_min": "70""#);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(run(&def, SUMMON, 60.0, mc()));
+    });
+    let (claws, left) = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the fight ends");
+    // 0.5 and 1.5 from the full pool, then one per 40 / 4.0001 s.
+    assert_eq!(claws.len(), 2 + ((60.0 - 1.5) * 4.0001 / 40.0) as usize);
+    assert!(
+        left[2..].iter().all(|l| (l - 30.0).abs() < 1e-6),
+        "{left:?}"
+    );
+}
