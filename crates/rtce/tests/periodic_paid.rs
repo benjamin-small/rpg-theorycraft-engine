@@ -186,3 +186,37 @@ fn paid_fails_closed_where_it_has_no_meaning() {
         "{e}"
     );
 }
+
+/// A paid tick that empties a pool ends that pool's `ends_when_empty`
+/// buffs, as a cast's cost does. `fury` (on `energy`) goes up with the
+/// pet; 100 energy at 10/s: the 2.5 claw leaves 0, so `fury` is removed
+/// at 2.5. Without it, `fury` lasts to the horizon.
+#[test]
+fn a_paid_tick_that_empties_a_pool_ends_its_buffs() {
+    let def = pet(true, 100.0, 10.0, "")
+        .replace(
+            r#""effects": [ { "apply_buff": "pet" } ]"#,
+            r#""effects": [ { "apply_buff": "pet" }, { "apply_buff": "fury" } ]"#,
+        )
+        .replace(
+            r#""buffs": {"#,
+            r#""buffs": { "fury": { "duration": 1000.0, "ends_when_empty": "energy" },"#,
+        );
+    let (plan, sp) = try_compile(&def, SUMMON).unwrap();
+    let build: BuildState = serde_json::from_str(r#"{ "stats": { "dmg": 100.0 } }"#).unwrap();
+    let scenario: Scenario =
+        serde_json::from_str(r#"{ "phases": [ { "name": "p", "weight": 5.0 } ] }"#).unwrap();
+    let mut removed = Vec::new();
+    sim::run_with_events(&plan, &sp, &build, &scenario, mc(), 0, |e: SimEvent<'_>| {
+        if let SimEventKind::BuffChanged {
+            buff: "fury",
+            change: sim::BuffChange::Removed,
+            ..
+        } = e.kind
+        {
+            removed.push(e.time);
+        }
+    })
+    .unwrap();
+    assert_eq!(removed, [2.5]);
+}

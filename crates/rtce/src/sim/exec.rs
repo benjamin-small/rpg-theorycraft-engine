@@ -8416,6 +8416,8 @@ impl<'a> Sim<'a, '_> {
             Afford::Now => {
                 let costs = self.eval_costs(action, now, AT)?;
                 self.pay_cost(&costs, now);
+                let paid: Vec<usize> = costs.iter().map(|&(ri, _)| ri).collect();
+                self.end_emptied(&paid)?;
                 Ok(true)
             }
             Afford::At(t) => {

@@ -61,7 +61,8 @@ until then, per semver's "anything goes" pre-1.0 clause).
   (SimulationCraft's ghoul: a claw a second while it has 40 energy,
   else the moment it does). Pinned by `tests/periodic_paid.rs` (16/s
   off the grid: 0.5, 1.5, 2.5, 4.25, 6.75 …; both modes; a waiting tick
-  dies with its clock). Compile errors, naming the buff: no `cost`, and
+  dies with its clock; a tick that empties a pool ends its
+  `ends_when_empty` buffs). Compile errors, naming the buff: no `cost`, and
   `paid` with `partial` or `per_instance`. Mutation-checked (not
   spending, re-checking on the grid, a never-payable tick stopping the
   clock, `paid` ignored each fail a pin). Configs that don't set it are

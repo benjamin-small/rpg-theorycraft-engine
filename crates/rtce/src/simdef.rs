@@ -3373,8 +3373,11 @@ pub struct PeriodicDef {
     /// checks it:
     ///
     /// - **Payable now:** it is spent (traced `Cost`, before the tick's
-    ///   cast starts), the action is free-cast, and the next tick is one
-    ///   `period` from now, as for any tick.
+    ///   cast starts), a pool it empties ends its
+    ///   [`BuffDef::ends_when_empty`] buffs as a cast's cost does, the
+    ///   action is free-cast (even if that ended this buff), and the next
+    ///   tick is one `period` from now, as for any tick. `spent.<resource>`
+    ///   stays the last rotation cast's.
     /// - **Payable later** (linear regen reaches it at `t`): nothing is
     ///   cast; the same tick is rescheduled at `t` on the same clock, and
     ///   checked again then. A regen change in between does not move it
