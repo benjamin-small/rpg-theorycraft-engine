@@ -1084,6 +1084,9 @@ struct ActionRt {
     /// A `cooldown_from: landing` cast's cooldown, evaluated at its
     /// start and armed at its landing ([`crate::simdef::ActionDef::cooldown_from`]).
     cooldown_pending: Option<f64>,
+    /// A `cost_from: landing` cast's cost, evaluated at its start and
+    /// paid at its landing ([`crate::simdef::ActionDef::cost_from`]).
+    cost_pending: Option<Vec<(usize, f64)>>,
     casts: u64,
     /// Casts of this action cut short by a player cancel (slice 5) —
     /// [`ActionReport::cancelled`].
@@ -2155,6 +2158,7 @@ impl<'a> Sim<'a, '_> {
                 .map(|_| ActionRt {
                     cooldown_ready_at: 0.0,
                     cooldown_pending: None,
+                    cost_pending: None,
                     casts: 0,
                     cancelled: 0,
                     damage: 0.0,
@@ -6260,6 +6264,17 @@ impl<'a> Sim<'a, '_> {
         for &(ri, amt) in &costs {
             self.resources[ri].spent = amt;
         }
+        // A landing-paid cost waits for the landing; a cut cast never
+        // lands, so pays none (and has none to refund). Each start of a
+        // landing-paid action overwrites it: a cut cast's never lands.
+        let cost_at_landing =
+            self.sim_plan.actions[action].cost_from == crate::simdef::CostFrom::Landing;
+        let costs = if cost_at_landing {
+            self.actions[action].cost_pending = Some(costs);
+            Vec::new()
+        } else {
+            costs
+        };
         self.pay_cost(&costs, now);
         if !self.in_cast {
             self.in_flight_costs.clear();
@@ -6508,6 +6523,23 @@ impl<'a> Sim<'a, '_> {
         // (`ActionDef::cooldown_from`). Only an unsegmented cast has one.
         if let Some(cd) = self.actions[action].cooldown_pending.take() {
             self.actions[action].cooldown_ready_at = now + cd;
+        }
+        // A landing-paid cost (`ActionDef::cost_from`): next, from what
+        // each pool holds now (never below empty).
+        if let Some(costs) = self.actions[action].cost_pending.take() {
+            let mut held = Vec::with_capacity(costs.len());
+            for (ri, amt) in costs {
+                let have = self.resource_amount_now(ri, now);
+                let have = if self.sim_plan.resources[ri].units.is_some() {
+                    have.floor()
+                } else {
+                    have
+                };
+                held.push((ri, amt.min(have.max(0.0))));
+            }
+            self.pay_cost(&held, now);
+            let paid: Vec<usize> = held.iter().map(|&(ri, _)| ri).collect();
+            self.end_emptied(&paid)?;
         }
         // The consumer half of the producer asserts: a pending snapshot
         // can only belong to THIS part (one in flight), and this part
@@ -9224,6 +9256,7 @@ mod tests {
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
+                cost_from: crate::simdef::CostFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -9352,6 +9385,7 @@ mod tests {
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
+                cost_from: crate::simdef::CostFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -9486,6 +9520,7 @@ mod tests {
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
+                cost_from: crate::simdef::CostFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -9556,6 +9591,7 @@ mod tests {
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
+                cost_from: crate::simdef::CostFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -9644,6 +9680,7 @@ mod tests {
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
+                cost_from: crate::simdef::CostFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -9670,6 +9707,7 @@ mod tests {
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
+                cost_from: crate::simdef::CostFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -9759,6 +9797,7 @@ mod tests {
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
+                cost_from: crate::simdef::CostFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -9889,6 +9928,7 @@ mod tests {
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
+                cost_from: crate::simdef::CostFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("0".into()),
@@ -9912,6 +9952,7 @@ mod tests {
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
+                cost_from: crate::simdef::CostFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some("1".into()),
@@ -10066,6 +10107,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10190,6 +10232,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10298,6 +10341,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -10321,6 +10365,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10495,6 +10540,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10589,6 +10635,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -10704,6 +10751,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -10727,6 +10775,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10881,6 +10930,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -10971,6 +11021,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -11154,6 +11205,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -11294,6 +11346,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -11616,6 +11669,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -11748,6 +11802,7 @@ mod tests {
                         free_cast_procs: false,
                         swing_hold: None,
                         cooldown_from: crate::simdef::CooldownFrom::Start,
+                        cost_from: crate::simdef::CostFrom::Start,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("1".into()),
@@ -11865,6 +11920,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -11888,6 +11944,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -11991,6 +12048,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -12077,6 +12135,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -12248,6 +12307,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -12274,6 +12334,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -12435,6 +12496,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -13136,6 +13198,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -13272,6 +13335,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -13750,6 +13814,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -13932,6 +13997,7 @@ mod tests {
                         free_cast_procs: false,
                         swing_hold: None,
                         cooldown_from: crate::simdef::CooldownFrom::Start,
+                        cost_from: crate::simdef::CostFrom::Start,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("0".into()),
@@ -14325,6 +14391,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -14350,6 +14417,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -15421,6 +15489,7 @@ mod tests {
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
+                cost_from: crate::simdef::CostFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some(cast_time.into()),
@@ -15452,6 +15521,7 @@ mod tests {
                 free_cast_procs: false,
                 swing_hold: None,
                 cooldown_from: crate::simdef::CooldownFrom::Start,
+                cost_from: crate::simdef::CostFrom::Start,
                 extra: Default::default(),
                 measure: None,
                 cast_time: Some(cast_time.into()),
@@ -17171,6 +17241,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -17197,6 +17268,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
@@ -20155,6 +20227,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("0".into()),
@@ -20388,6 +20461,7 @@ mod tests {
                         free_cast_procs: false,
                         swing_hold: None,
                         cooldown_from: crate::simdef::CooldownFrom::Start,
+                        cost_from: crate::simdef::CostFrom::Start,
                         extra: Default::default(),
                         measure: None,
                         cast_time: Some("1".into()),
@@ -20551,6 +20625,7 @@ mod tests {
                     free_cast_procs: false,
                     swing_hold: None,
                     cooldown_from: crate::simdef::CooldownFrom::Start,
+                    cost_from: crate::simdef::CostFrom::Start,
                     extra: Default::default(),
                     measure: None,
                     cast_time: Some("1".into()),
