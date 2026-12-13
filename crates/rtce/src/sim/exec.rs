@@ -4420,7 +4420,12 @@ impl<'a> Sim<'a, '_> {
                 self.buffs[bi].periodic_generation += 1;
                 self.active_buff_set.retain(|&x| x != bi);
                 self.nudge_on_buff(bi);
-                self.gather_payout(bi);
+                let gather = self.sim_plan.buffs[bi].gather.as_ref();
+                if gather.is_some_and(|g| g.expiry_discards) {
+                    self.buffs[bi].gathered = 0.0;
+                } else {
+                    self.gather_payout(bi);
+                }
             }
         }
         let next = self.earliest_expiry(bi).map(|(_, next)| next);

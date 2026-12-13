@@ -583,6 +583,8 @@ pub struct CompiledGather {
     pub exclude_buffs: Vec<bool>,
     /// [`crate::simdef::GatherDef::each`]: every credit is echoed at once.
     pub each: bool,
+    /// [`crate::simdef::GatherDef::expiry_discards`].
+    pub expiry_discards: bool,
 }
 
 /// One compiled [`crate::simdef::PeriodicDef`]: the tick action RESOLVED
@@ -3151,6 +3153,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                     .collect(),
                 exclude_buffs: simdef.buffs.keys().map(|x| g.exclude.contains(x)).collect(),
                 each: g.each,
+                expiry_discards: g.expiry_discards,
             }),
             periodic,
             expire_action,
@@ -3806,6 +3809,11 @@ fn validate_gather(
     if buff.ev_uptime == EvUptime::Expected {
         return fail(
             "a gather needs a discrete window, so it cannot be `ev_uptime: expected`".to_string(),
+        );
+    }
+    if g.each && g.expiry_discards {
+        return fail(
+            "`each` leaves nothing for the end, so `expiry_discards` has no sum to drop".into(),
         );
     }
     if let Some(x) = g
