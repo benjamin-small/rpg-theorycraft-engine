@@ -54,6 +54,12 @@ until then, per semver's "anything goes" pre-1.0 clause).
   `tests/summon_swing.rs` (1, 3, not 0, 2, 4).
 
 ### Added
+- `GatherDef::expiry_discards` (opt-in; default `false` =
+  byte-identical): a gathering buff that runs out drops its sum, so only
+  an explicit end pays. With `each`, a compile error. Pinned by
+  `tests/gather.rs` (0 against 60 at the expiry; 40, the second window
+  alone, at a removal). SimulationCraft's Cryogenic Chamber (black box:
+  30 s without a Remorseless Winter, nothing paid then or later, 8 of 8).
 - `ActionDef::gain_random` and `ResourceDef::initial_random` (opt-in;
   absent = byte-identical): a uniform draw from `[0, x)` added to an
   action's gain, as one credit with `gain`, and to a pool's `initial`.

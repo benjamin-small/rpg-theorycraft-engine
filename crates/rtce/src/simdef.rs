@@ -3742,8 +3742,9 @@ impl BankWindow {
 ///   damage — its damage is measured first), a tick's damage as it
 ///   accrues (every state change flushes ticks first, so a tick span is
 ///   always wholly inside or wholly outside the window).
-/// - **The payout** is made the instant the buff ends — its expiry, a
-///   `remove_buff`, or the last `remove_stack` — after the ticks are
+/// - **The payout** is made the instant the buff ends — its expiry
+///   (unless [`GatherDef::expiry_discards`]), a `remove_buff`, or the
+///   last `remove_stack` — after the ticks are
 ///   flushed up to that instant: `fraction × sum`, credited raw (no
 ///   `Plan` evaluation, no crit, no proc roll), traced as a
 ///   `BuffDamage` event. A buff still up at the fight's horizon never
@@ -3779,6 +3780,15 @@ pub struct GatherDef {
     /// and Goremaw's Bite's).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub each: bool,
+    /// Whether a window that RUNS OUT pays nothing: its sum is dropped,
+    /// and only an explicit end (`remove_buff`, the last `remove_stack`, a
+    /// pool running empty) pays. Default `false`: every end pays. Read at
+    /// the expiry instant; a refresh while up still keeps the sum. With
+    /// [`GatherDef::each`], which leaves nothing for the end, it is a
+    /// compile error. SimulationCraft's Cryogenic Chamber: the damage
+    /// waits 30 s for Remorseless Winter and is lost if none comes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expiry_discards: bool,
     /// Unknown keys, collected for the fail-closed walk (see [`SimDef`]'s
     /// "Unknown keys").
     #[serde(flatten)]
@@ -3787,7 +3797,8 @@ pub struct GatherDef {
 
 impl GatherDef {
     /// The declared field names, for `sim::compile`'s unknown-key walk.
-    pub(crate) const KNOWN_KEYS: &'static [&'static str] = &["fraction", "exclude", "each"];
+    pub(crate) const KNOWN_KEYS: &'static [&'static str] =
+        &["fraction", "exclude", "each", "expiry_discards"];
 }
 
 /// One swing timer ([`SimDef::swings`]): a melee auto-attack's repeating

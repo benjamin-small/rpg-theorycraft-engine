@@ -354,3 +354,37 @@ fn an_echo_is_never_gathered() {
     assert!((r.buffs["lump"].damage - 60.0).abs() < 1e-9);
     assert!((r.total.total_damage - 1780.0).abs() < 1e-9);
 }
+
+/// `expiry_discards`: `es` running out at 3.5 pays nothing, removed at 3
+/// it pays what it gathered; the next window starts from zero. Without
+/// the field both ends pay.
+#[test]
+fn expiry_discards_pays_only_an_explicit_end() {
+    // The strikes at 1, 2, 3 are in the sum when it runs out at 3.5: 60.
+    for (field, want) in [(r#", "expiry_discards": true"#, 0.0), ("", 60.0)] {
+        let g = format!(r#"{{ "fraction": 0.2, "exclude": ["melee"]{field} }}"#);
+        let r = run(&def(&g), ROT, 8.0);
+        assert_eq!(r.buffs["es"].damage, want, "{field}");
+        assert_eq!(r.total.total_damage, 1600.0 + want, "{field}");
+    }
+    // A second sentence at 4: the first window (strikes 1, 2, 3) lapsed at
+    // 3.5; the second gathers the strikes at 5 and 6 and `end` removes it
+    // at 7, before that cast deals its damage: 200 x 0.2 = 40, not 100.
+    let d = def(r#"{ "fraction": 0.2, "exclude": ["melee"], "expiry_discards": true }"#)
+        .replace(r#""cooldown": 100"#, r#""cooldown": 4"#)
+        .replace(
+            r#""strike": {"#,
+            r#""end": { "cast_time": "0", "effects": [ { "remove_buff": "es" } ] },
+               "strike": {"#,
+        );
+    let rot = r#"{ "rules": [ { "action": "end", "when": "time == 7" },
+                              { "action": "sentence" }, { "action": "strike" } ] }"#;
+    assert_eq!(run(&d, rot, 7.5).buffs["es"].damage, 40.0);
+}
+
+#[test]
+fn expiry_discards_with_each_fails_closed() {
+    let g = r#"{ "fraction": 0.2, "each": true, "expiry_discards": true }"#;
+    let e = try_compile(&def(g), ROT).unwrap_err();
+    assert!(e.contains("`es`") && e.contains("expiry_discards"), "{e}");
+}
