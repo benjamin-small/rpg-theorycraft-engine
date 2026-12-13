@@ -420,3 +420,112 @@ fn a_wait_dies_with_its_pet() {
     assert_eq!(claws, [0.5, 1.5, 3.4]);
     assert_eq!(left, [60.0, 30.0, 39.0]);
 }
+
+/// `surge` doubles regen (10/s → 20/s); `fill` (a `cast`-second cast)
+/// applies it.
+fn surging(paid_min: &str, cast: &str) -> String {
+    pet(true, 100.0, 10.0, paid_min)
+        .replace(r#""regen_per_sec": "10""#, r#""regen_per_sec": "10 + 10 * buff.surge""#)
+        .replace(
+            r#""summon": {"#,
+            &format!(
+                r#""fill": {{ "cast_time": "{cast}", "cooldown": 100.0, "effects": [ {{ "apply_buff": "surge" }} ] }},
+            "summon": {{"#
+            ),
+        )
+        .replace(r#""buffs": {"#, r#""buffs": { "surge": { "duration": 1000.0 },"#)
+}
+
+const SUMMON_FILL: &str = r#"{ "rules": [ { "action": "summon" }, { "action": "fill" } ] }"#;
+
+/// A wait re-checks when regen changes. 100 energy at 10/s; 0.5, 1.5,
+/// 2.5 pay; 3.5 has 10, due 6.5. `surge` at 4: 15 at 20/s, so 5.25 → 0.
+/// 6.25: 20, 7.25 → 0. Keeping the old wait would claw at 6.5.
+#[test]
+fn a_wait_rechecks_when_regen_changes() {
+    let (claws, left) = run(&surging("", "4"), SUMMON_FILL, 8.0, mc());
+    assert_eq!(claws, [0.5, 1.5, 2.5, 5.25, 7.25]);
+    assert_eq!(left, [60.0, 30.0, 0.0, 0.0, 0.0]);
+}
+
+/// So does a pooling wait. `paid_min` 70: 2.5 has 40, due 5.5. `surge`
+/// at 3: 45 at 20/s, so 4.25 → 30. 5.25: 50, 6.25 → 30. 7.25: 50,
+/// 8.25 → 30. Keeping the old wait would claw at 5.5.
+#[test]
+fn a_pooling_wait_rechecks_when_regen_changes() {
+    let (claws, left) = run(
+        &surging(r#", "paid_min": "70""#, "3"),
+        SUMMON_FILL,
+        9.0,
+        mc(),
+    );
+    assert_eq!(claws, [0.5, 1.5, 4.25, 6.25, 8.25]);
+    assert_eq!(left, [60.0, 30.0, 30.0, 30.0, 30.0]);
+}
+
+/// A cost comes off the pool as capped. `shrink` (from `fill`, a 4 s
+/// cast) cuts the cap to 50 and `paid_min` to 40. 0.5: 100 → 60. 1.5:
+/// 70 → 30. 2.5: 40, waits for 70. At 4 the pool holds 55, capped to
+/// 50: the wait wakes and pays 50 → 10. 5: 20, 7: 40 → 0. Paying from
+/// the stored 55 would leave 15, and claw again at 6.5.
+#[test]
+fn a_cost_comes_off_the_capped_pool() {
+    let def = pet(true, 100.0, 10.0, r#", "paid_min": "70 - 30 * buff.shrink""#)
+        .replace(r#""max": "100""#, r#""max": "100 - 50 * buff.shrink""#)
+        .replace(
+            r#""summon": {"#,
+            r#""fill": { "cast_time": "4", "cooldown": 100.0, "effects": [ { "apply_buff": "shrink" } ] },
+            "summon": {"#,
+        )
+        .replace(r#""buffs": {"#, r#""buffs": { "shrink": { "duration": 1000.0 },"#);
+    let (claws, left) = run(&def, SUMMON_FILL, 8.0, mc());
+    assert_eq!(claws, [0.5, 1.5, 4.0, 7.0]);
+    assert_eq!(left, [60.0, 30.0, 10.0, 0.0]);
+}
+
+/// A wait that regen stops still wakes when regen resumes. 100 energy at
+/// 10/s; 0.5, 1.5, 2.5 pay; 3.5 has 10, due 6.5. `stall` (from `fill`,
+/// a 6.25 s cast) stops regen at 6.25 for 0.125 s with 37.5: never
+/// payable, so the retry is a period on (7.25). Regen resumes at 6.375:
+/// 40 at 6.625 → 0. Not waking it would claw at 7.25.
+#[test]
+fn a_wait_regen_stops_wakes_when_it_resumes() {
+    let def = pet(true, 100.0, 10.0, "")
+        .replace(r#""regen_per_sec": "10""#, r#""regen_per_sec": "10 * (1 - buff.stall)""#)
+        .replace(
+            r#""summon": {"#,
+            r#""fill": { "cast_time": "6.25", "cooldown": 100.0, "effects": [ { "apply_buff": "stall" } ] },
+            "summon": {"#,
+        )
+        .replace(r#""buffs": {"#, r#""buffs": { "stall": { "duration": 0.125 },"#);
+    let (claws, _) = run(&def, SUMMON_FILL, 7.5, mc());
+    assert_eq!(claws, [0.5, 1.5, 2.5, 6.625]);
+}
+
+/// A tick already due keeps its place among this instant's events. Two
+/// paid clocks share the pool: `pet` claws (40) from 0.5, `pet2` bites
+/// (10) from 5.5. 0.5, 1.5, 2.5 claw (→ 0); 3.5 has 10, due 6.5. 5.5
+/// bites 30 → 20, next 6.5, queued after the claw. `fill` (a 6.5 s
+/// cast) lands at 6.5 first: +20 and `surge` (a regen change). The claw,
+/// due now, goes first: 50 → 10; then the bite: 10 → 0. Re-queuing it
+/// would let the bite go first (50 → 40) and the claw after (→ 0).
+#[test]
+fn a_due_tick_keeps_its_place() {
+    let def = surging("", "6.5")
+        .replace(
+            r#""effects": [ { "apply_buff": "surge" } ] },"#,
+            r#""gain": { "energy": 20.0 }, "effects": [ { "apply_buff": "surge" } ] },
+            "bite": { "cast_time": "0", "cost": { "energy": 10.0 }, "damage": { "stats": {} } },"#,
+        )
+        .replace(
+            r#""effects": [ { "apply_buff": "pet" } ]"#,
+            r#""effects": [ { "apply_buff": "pet" }, { "apply_buff": "pet2" } ]"#,
+        )
+        .replace(
+            r#""buffs": {"#,
+            r#""buffs": { "pet2": { "duration": 1000.0,
+                "periodic": { "action": "bite", "period": "1", "first": 5.5, "paid": true } },"#,
+        );
+    let (_, left) = run(&def, SUMMON_FILL, 6.6, mc());
+    assert_eq!(left, [60.0, 30.0, 0.0, 20.0, 10.0, 0.0]);
+}
