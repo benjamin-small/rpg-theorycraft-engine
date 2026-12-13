@@ -353,3 +353,70 @@ fn a_wait_that_rounds_to_now_pays() {
         "{left:?}"
     );
 }
+
+/// A gain wakes only a `paid_min` tick: without one, the wait stays on
+/// regen. 100 energy at 10/s; 0.5, 1.5, 2.5 pay; 3.5 has 10, waits to
+/// 6.5. `fill` (a 4 s cast) gives 60 at 4: 75, and the claw still waits
+/// for 6.5 (100 → 60); 7.5: 70 → 30. A wake would claw at 4.
+#[test]
+fn a_gain_wakes_only_a_pooling_tick() {
+    let def = pet(true, 100.0, 10.0, "").replace(
+        r#""summon": {"#,
+        r#""fill": { "cast_time": "4", "cooldown": 100.0, "gain": { "energy": 60.0 } },
+            "summon": {"#,
+    );
+    let rot = r#"{ "rules": [ { "action": "summon" }, { "action": "fill" } ] }"#;
+    let (claws, left) = run(&def, rot, 8.0, mc());
+    assert_eq!(claws, [0.5, 1.5, 2.5, 6.5, 7.5]);
+    assert_eq!(left, [60.0, 30.0, 0.0, 60.0, 30.0]);
+}
+
+/// A gain of nothing wakes nothing, even when the same action lowers the
+/// threshold: as `paid_min_is_read_at_each_check`, with `fill` also
+/// gaining 0 energy. The tick waiting at 2.5 for 70 still checks at 5.5
+/// (against 40); a wake would claw at 3.
+#[test]
+fn a_gain_of_nothing_wakes_nothing() {
+    let def = pet(
+        true,
+        100.0,
+        10.0,
+        r#", "paid_min": "70 - 30 * buff.frenzy""#,
+    )
+    .replace(
+        r#""summon": {"#,
+        r#""fill": { "cast_time": "3", "cooldown": 100.0, "gain": { "energy": "0 * 1" },
+                         "effects": [ { "apply_buff": "frenzy" } ] },
+            "summon": {"#,
+    )
+    .replace(
+        r#""buffs": {"#,
+        r#""buffs": { "frenzy": { "duration": 1000.0 },"#,
+    );
+    let rot = r#"{ "rules": [ { "action": "summon" }, { "action": "fill" } ] }"#;
+    let (claws, _) = run(&def, rot, 12.0, mc());
+    assert_eq!(claws, [0.5, 1.5, 5.5, 6.5, 10.5]);
+}
+
+/// A wait dies with its pet: a gain after a re-summon leaves the new
+/// pet's first tick alone. `paid_min` 70; the pet lasts 2.8 s. 0.5: 100
+/// → 60. 1.5: 70 → 30. 2.5: 40, waits; the pet ends at 2.8. `resummon`
+/// (a 2.9 s cast) brings it back at 2.9: first tick 3.4. `fill` (0.2 s)
+/// gives 30 at 3.1: 76. 3.4: 79 → 39. 4.4: 49, waits for 6.5, but the
+/// pet ends at 5.7. Waking the dead wait would claw at 3.1.
+#[test]
+fn a_wait_dies_with_its_pet() {
+    let def = pet(true, 100.0, 10.0, r#", "paid_min": "70""#)
+        .replace(r#""pet": { "duration": 1000.0"#, r#""pet": { "duration": 2.8"#)
+        .replace(
+            r#""summon": {"#,
+            r#""resummon": { "cast_time": "2.9", "cooldown": 100.0, "effects": [ { "apply_buff": "pet" } ] },
+            "fill": { "cast_time": "0.2", "cooldown": 100.0, "gain": { "energy": 30.0 } },
+            "summon": {"#,
+        );
+    let rot = r#"{ "rules": [ { "action": "summon" }, { "action": "resummon" }, { "action": "fill" } ] }"#;
+    let (claws, left) = run(&def, rot, 7.0, mc());
+    let claws: Vec<f64> = claws.iter().map(|t| (t * 1e9).round() / 1e9).collect();
+    assert_eq!(claws, [0.5, 1.5, 3.4]);
+    assert_eq!(left, [60.0, 30.0, 39.0]);
+}

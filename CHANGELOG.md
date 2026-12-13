@@ -71,12 +71,15 @@ until then, per semver's "anything goes" pre-1.0 clause).
   `cost`): a paid tick waits until the pool holds `max(cost, paid_min)`
   but spends only the cost, and the threshold is read at each check (a
   pet that pools to 70 before a 40-energy claw outside its empowered
-  form, 40 inside). A tick waiting on a resource re-checks the moment
-  any gain lands in it, not only when regen alone would cover it; a wait
-  that rounds to now pays now. Pinned by `tests/periodic_paid.rs`
+  form, 40 inside). A pooling tick waiting on a resource re-checks the
+  moment a non-zero gain lands in it, not only when regen alone would
+  cover it (a plain `paid` tick still waits on regen); a wait dies with
+  its clock, so a re-summoned pet's first tick is its own; a wait that
+  rounds to now pays now. Pinned by `tests/periodic_paid.rs`
   (pooling 0.5, 1.5, 5.5, 9.5; the threshold read per check; a gain at 3
   claws at 3; the woken tick replaces the waiting one; a threshold under
-  the cost changes nothing; 4.0001/s ends). Compile errors, naming the
+  the cost changes nothing; 4.0001/s ends; a gain wakes neither a plain
+  `paid` tick, nor on 0, nor a dead wait). Compile errors, naming the
   buff: `paid_min` without `paid`, or on a cost of more than one
   resource. Mutation-checked. Configs that don't set it are unchanged.
 - `GatherDef::expiry_discards` (opt-in; default `false` =

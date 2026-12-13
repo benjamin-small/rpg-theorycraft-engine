@@ -1925,7 +1925,7 @@ struct Sim<'a, 'sink> {
     /// Paid periodic buffs whose tick waits for regen
     /// ([`crate::simdef::PeriodicDef::paid`]): a gain to their cost's
     /// resource re-checks them at once.
-    paid_waiting: Vec<usize>,
+    paid_waiting: Vec<(usize, u64)>,
     /// Monte Carlo with `channel_lag`: its own delay stream, split off
     /// the iteration's generator before anything draws. `None` in EV and
     /// without the block.
@@ -5020,7 +5020,10 @@ impl<'a> Sim<'a, '_> {
                 self.resources[ri].amount = total.min(max);
             }
             self.trace_resource(ri, ResourceChange::Gain, self.traced_cast_id());
-            self.wake_paid_on_gain(ri)?;
+            // A gain of nothing is no refill: it wakes nothing.
+            if amt > 0.0 {
+                self.wake_paid_on_gain(ri)?;
+            }
         }
         Ok(())
     }
@@ -8415,7 +8418,7 @@ impl<'a> Sim<'a, '_> {
         const AT: &str = "at a paid periodic tick";
         let sim_plan = self.sim_plan;
         let now = self.time;
-        self.paid_waiting.retain(|&b| b != bi);
+        self.paid_waiting.retain(|&(b, _)| b != bi);
         self.refresh_time_varying_slots();
         let pd = sim_plan.buffs[bi]
             .periodic
@@ -8436,7 +8439,11 @@ impl<'a> Sim<'a, '_> {
                 Ok(true)
             }
             Afford::At(t) => {
-                self.paid_waiting.push(bi);
+                // Only a pooling tick wakes on a gain: a plain paid tick's
+                // wait stays on regen, as before `paid_min`.
+                if pd.paid_min.is_some() {
+                    self.paid_waiting.push((bi, generation));
+                }
                 self.schedule(
                     t,
                     Event::PeriodicTick {
@@ -8497,10 +8504,15 @@ impl<'a> Sim<'a, '_> {
         }
         let sim_plan = self.sim_plan;
         let now = self.time;
+        // A wait from a clock since restarted or ended (its generation
+        // moved on) is dead: drop it, never wake it.
+        let buffs = &self.buffs;
+        self.paid_waiting
+            .retain(|&(bi, g)| buffs[bi].periodic_generation == g);
         let woken: Vec<usize> = self
             .paid_waiting
             .iter()
-            .copied()
+            .map(|&(bi, _)| bi)
             .filter(|&bi| {
                 let a = sim_plan.buffs[bi]
                     .periodic
@@ -8511,10 +8523,7 @@ impl<'a> Sim<'a, '_> {
             })
             .collect();
         for bi in woken {
-            self.paid_waiting.retain(|&b| b != bi);
-            if self.buffs[bi].instances.is_empty() {
-                continue;
-            }
+            self.paid_waiting.retain(|&(b, _)| b != bi);
             self.buffs[bi].periodic_generation += 1;
             let generation = self.buffs[bi].periodic_generation;
             self.schedule(
