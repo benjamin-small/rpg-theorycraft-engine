@@ -82,7 +82,9 @@ until then, per semver's "anything goes" pre-1.0 clause).
   claws at 3; the woken tick replaces the waiting one; a threshold under
   the cost changes nothing; 4.0001/s ends; a gain wakes neither a plain
   `paid` tick, nor on 0, nor a dead wait; a regen change at 4 claws at
-  5.25, not 6.5). Compile errors, naming the
+  5.25, not 6.5; a wait regen stops wakes when it resumes; a tick due
+  now keeps its place). A cost now comes off a pool as capped, as a gain
+  does (a cap lowered at that instant left the excess spendable). Compile errors, naming the
   buff: `paid_min` without `paid`, or on a cost of more than one
   resource. Mutation-checked. Configs that don't set it are unchanged.
 - `GatherDef::expiry_discards` (opt-in; default `false` =
