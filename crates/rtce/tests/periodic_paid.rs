@@ -50,7 +50,7 @@ fn run(simdef: &str, rotation: &str, seconds: f64, mode: sim::Mode) -> (Vec<f64>
         mode,
         0,
         |e: SimEvent<'_>| match e.kind {
-            SimEventKind::CastStarted { action, .. } if action == "claw" => claws.push(e.time),
+            SimEventKind::CastStarted { action: "claw", .. } => claws.push(e.time),
             SimEventKind::ResourceChanged {
                 resource: "energy",
                 change: sim::ResourceChange::Cost,
