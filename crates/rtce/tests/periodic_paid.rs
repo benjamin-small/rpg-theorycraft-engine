@@ -420,3 +420,45 @@ fn a_wait_dies_with_its_pet() {
     assert_eq!(claws, [0.5, 1.5, 3.4]);
     assert_eq!(left, [60.0, 30.0, 39.0]);
 }
+
+/// `surge` doubles regen (10/s → 20/s); `fill` (a `cast`-second cast)
+/// applies it.
+fn surging(paid_min: &str, cast: &str) -> String {
+    pet(true, 100.0, 10.0, paid_min)
+        .replace(r#""regen_per_sec": "10""#, r#""regen_per_sec": "10 + 10 * buff.surge""#)
+        .replace(
+            r#""summon": {"#,
+            &format!(
+                r#""fill": {{ "cast_time": "{cast}", "cooldown": 100.0, "effects": [ {{ "apply_buff": "surge" }} ] }},
+            "summon": {{"#
+            ),
+        )
+        .replace(r#""buffs": {"#, r#""buffs": { "surge": { "duration": 1000.0 },"#)
+}
+
+const SUMMON_FILL: &str = r#"{ "rules": [ { "action": "summon" }, { "action": "fill" } ] }"#;
+
+/// A wait re-checks when regen changes. 100 energy at 10/s; 0.5, 1.5,
+/// 2.5 pay; 3.5 has 10, due 6.5. `surge` at 4: 15 at 20/s, so 5.25 → 0.
+/// 6.25: 20, 7.25 → 0. Keeping the old wait would claw at 6.5.
+#[test]
+fn a_wait_rechecks_when_regen_changes() {
+    let (claws, left) = run(&surging("", "4"), SUMMON_FILL, 8.0, mc());
+    assert_eq!(claws, [0.5, 1.5, 2.5, 5.25, 7.25]);
+    assert_eq!(left, [60.0, 30.0, 0.0, 0.0, 0.0]);
+}
+
+/// So does a pooling wait. `paid_min` 70: 2.5 has 40, due 5.5. `surge`
+/// at 3: 45 at 20/s, so 4.25 → 30. 5.25: 50, 6.25 → 30. 7.25: 50,
+/// 8.25 → 30. Keeping the old wait would claw at 5.5.
+#[test]
+fn a_pooling_wait_rechecks_when_regen_changes() {
+    let (claws, left) = run(
+        &surging(r#", "paid_min": "70""#, "3"),
+        SUMMON_FILL,
+        9.0,
+        mc(),
+    );
+    assert_eq!(claws, [0.5, 1.5, 4.25, 6.25, 8.25]);
+    assert_eq!(left, [60.0, 30.0, 30.0, 30.0, 30.0]);
+}

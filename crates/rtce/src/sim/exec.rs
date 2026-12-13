@@ -2619,12 +2619,16 @@ impl<'a> Sim<'a, '_> {
                     ),
                 });
             }
-            let limits_changed = self.trace.is_some()
-                && (self.resource_max[ri] != max || self.resource_regen[ri] != regen);
+            let limits_changed = self.resource_max[ri] != max || self.resource_regen[ri] != regen;
             self.resource_max[ri] = max;
             self.resource_regen[ri] = regen;
             if limits_changed {
-                self.trace_resource(ri, ResourceChange::Limits, None);
+                if self.trace.is_some() {
+                    self.trace_resource(ri, ResourceChange::Limits, None);
+                }
+                // A paid tick waiting on this pool worked out its wait at
+                // the old rate: re-check it now.
+                self.wake_paid(ri, false)?;
             }
         }
 
@@ -5022,7 +5026,7 @@ impl<'a> Sim<'a, '_> {
             self.trace_resource(ri, ResourceChange::Gain, self.traced_cast_id());
             // A gain of nothing is no refill: it wakes nothing.
             if amt > 0.0 {
-                self.wake_paid_on_gain(ri)?;
+                self.wake_paid(ri, true)?;
             }
         }
         Ok(())
@@ -8439,11 +8443,7 @@ impl<'a> Sim<'a, '_> {
                 Ok(true)
             }
             Afford::At(t) => {
-                // Only a pooling tick wakes on a gain: a plain paid tick's
-                // wait stays on regen, as before `paid_min`.
-                if pd.paid_min.is_some() {
-                    self.paid_waiting.push((bi, generation));
-                }
+                self.paid_waiting.push((bi, generation));
                 self.schedule(
                     t,
                     Event::PeriodicTick {
@@ -8495,10 +8495,12 @@ impl<'a> Sim<'a, '_> {
         Ok(if t > now { Afford::At(t) } else { Afford::Now })
     }
 
-    /// A gain to resource `ri` re-checks every paid periodic tick waiting
-    /// on it ([`crate::simdef::PeriodicDef::paid`]): its waiting tick is
-    /// staled and a fresh check scheduled now.
-    fn wake_paid_on_gain(&mut self, ri: usize) -> Result<(), PlanError> {
+    /// Re-check, now, the paid periodic ticks waiting on resource `ri`
+    /// ([`crate::simdef::PeriodicDef::paid`]): each waiting tick is staled
+    /// and a fresh check scheduled. A gain (`gain_only`) wakes only
+    /// pooling ticks (`paid_min`); a change to the pool's regen or cap
+    /// wakes every one, since its wait was worked out at the old rate.
+    fn wake_paid(&mut self, ri: usize, gain_only: bool) -> Result<(), PlanError> {
         if self.paid_waiting.is_empty() {
             return Ok(());
         }
@@ -8514,12 +8516,15 @@ impl<'a> Sim<'a, '_> {
             .iter()
             .map(|&(bi, _)| bi)
             .filter(|&bi| {
-                let a = sim_plan.buffs[bi]
+                let pd = sim_plan.buffs[bi]
                     .periodic
                     .as_ref()
-                    .expect("a periodic buff")
-                    .action;
-                sim_plan.actions[a].cost.iter().any(|(r, _)| *r == ri)
+                    .expect("a periodic buff");
+                (!gain_only || pd.paid_min.is_some())
+                    && sim_plan.actions[pd.action]
+                        .cost
+                        .iter()
+                        .any(|(r, _)| *r == ri)
             })
             .collect();
         for bi in woken {
