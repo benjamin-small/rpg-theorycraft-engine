@@ -616,6 +616,9 @@ pub struct CompiledPeriodic {
     /// instance's last tick free-casts
     /// ([`crate::simdef::PeriodicDef::last_action`]); `None` is `action`.
     pub last_action: Option<usize>,
+    /// Whether each tick pays its action's cost, waiting when short
+    /// ([`crate::simdef::PeriodicDef::paid`]).
+    pub paid: bool,
 }
 
 /// One compiled [`crate::simdef::BankDef`]: the deposit objective
@@ -2997,7 +3000,26 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 if pd.last_tick_full && !pd.partial {
                     return Err(fail("`last_tick_full` needs `partial`".into()));
                 }
+                if pd.paid {
+                    if simdef.actions[&pd.action].cost.is_empty() {
+                        return Err(fail(format!(
+                            "`paid`, but action `{}` has no cost to pay",
+                            pd.action
+                        )));
+                    }
+                    if pd.partial {
+                        return Err(fail(
+                            "`paid` with `partial` (a partial tick has no cost share)".into(),
+                        ));
+                    }
+                    if pd.per_instance {
+                        return Err(fail(
+                            "`paid` with `per_instance` (instances would share one pool)".into(),
+                        ));
+                    }
+                }
                 Some(CompiledPeriodic {
+                    paid: pd.paid,
                     last_tick_full: pd.last_tick_full,
                     ticks: pd.ticks,
                     last_action,
