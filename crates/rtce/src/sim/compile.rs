@@ -1967,18 +1967,15 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
 
     // Channel chains: a rule chains with `chain: true` or with
     // `chain_if` alone; `chain_group` needs one of them. A chaining rule
-    // needs a non-last boundary (>= 2 segments) and may not also
-    // interrupt. Fail closed, naming the rule's position, action and the
-    // field that made it chain (`chain` when both are set).
+    // needs a non-last boundary (>= 2 segments); it may also interrupt
+    // (the chain check runs first at a boundary). Fail closed, naming the
+    // rule's position, action and the field that made it chain (`chain`
+    // when both are set).
     for (i, rule) in rotation.rules.iter().enumerate() {
         let field = if rule.chain { "chain" } else { "chain_if" };
         let chains = rule.chain || rule.chain_if.is_some();
         let why = if rule.chain_group.is_some() && !chains {
             Some("`chain_group` needs `chain: true` or `chain_if`".to_string())
-        } else if chains && (rule.interrupt.is_some() || rule.interrupt_if.is_some()) {
-            Some(format!(
-                "`{field}` and `interrupt` together are not supported"
-            ))
         } else if chains && simdef.actions[&rule.action].segments.len() < 2 {
             Some(format!(
                 "`{field}` needs an action with at least 2 segments (a non-last boundary \

@@ -22609,6 +22609,37 @@ mod tests {
         //   4; drip C 0.5, 7: 0.75 → CHAINED ... every 0.25 s a fresh
         //   first segment: 8 landings × 100 = 800, casts 8.
         // --------------------------------------------------------------
+        // --------------------------------------------------------------
+        // `chain` with `interrupt_if` — SimulationCraft's Drain Soul
+        // (`chain=1,interrupt_if=...`): at a boundary the chain scan runs
+        // first, and only when it does not chain may a rule ranked above
+        // cut the cast. `[jab when time >= 1, drip chain + interrupt_if
+        // "1"]`, weight 4.9 (jab: 0.25 s, 2 s cooldown, 50):
+        //   drip A 0: 0.25 (jab not yet), 1.25 (one left: the scan's
+        //     first eligible rule is jab, so no chain) → CANCELLED;
+        //     jab 1.25–1.5 (ready 3.25);
+        //   drip B 1.5: 1.75, 2.75 (one left; jab not ready) → CHAINED;
+        //   drip C 2.75, 3 + 1: 3.0, 4.0 (jab ready) → CANCELLED;
+        //     jab 4.0–4.25;
+        //   drip D 4.25: 4.5; 5.5 is past the horizon.
+        //   A 200 + 50 + B 200 + C 200 + 50 + D 100 = 800; drip casts
+        //   4, cancelled 2; jab casts 2.
+        // --------------------------------------------------------------
+        #[test]
+        fn a_chain_with_interrupt_if_chains_first_then_cuts() {
+            let def = chain_simdef();
+            let r = cancel_ev(
+                &def,
+                r#"[ { "action": "jab", "when": "time >= 1" },
+                     { "action": "drip", "chain": true, "interrupt_if": "1" } ]"#,
+                4.9,
+            );
+            assert_total(&r, 800.0, "chain + interrupt_if");
+            assert_eq!(r.actions["drip"].casts, 4);
+            assert_eq!(r.actions["drip"].cancelled, 2);
+            assert_eq!(r.actions["jab"].casts, 2);
+        }
+
         #[test]
         fn chain_if_reads_the_boundarys_segment_words() {
             let def = chain_simdef();
@@ -23029,22 +23060,6 @@ mod tests {
                 e.contains(
                     "rotation rule 0 (action `drip`): `chain_group` needs `chain: true` or `chain_if`"
                 ),
-                "{e}"
-            );
-            let e = chain_error(r#"[ { "action": "drip", "chain_if": "1", "interrupt": true } ]"#);
-            assert!(
-                e.contains("rotation rule 0 (action `drip`): `chain_if` and `interrupt` together are not supported"),
-                "{e}"
-            );
-            let e =
-                chain_error(r#"[ { "action": "drip", "chain_if": "1", "interrupt_if": "1" } ]"#);
-            assert!(
-                e.contains("rotation rule 0 (action `drip`): `chain_if` and `interrupt` together are not supported"),
-                "{e}"
-            );
-            let e = chain_error(r#"[ { "action": "drip", "chain": true, "interrupt": true } ]"#);
-            assert!(
-                e.contains("rotation rule 0 (action `drip`): `chain` and `interrupt` together are not supported"),
                 "{e}"
             );
             let e = chain_error(r#"[ { "action": "drip", "chain": true, "chain_if": "nope" } ]"#);

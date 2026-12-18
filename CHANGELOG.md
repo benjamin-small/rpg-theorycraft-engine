@@ -8,6 +8,11 @@ until then, per semver's "anything goes" pre-1.0 clause).
 ## [Unreleased]
 
 ### Changed
+- A chaining rule (`chain` / `chain_if`) may also `interrupt` /
+  `interrupt_if` (it was a compile error): at each boundary the chain
+  check runs first, and only when it does not chain does the cancel
+  check run. SimulationCraft's Drain Soul (`chain=1,interrupt_if=...`).
+  Pinned by `a_chain_with_interrupt_if_chains_first_then_cuts` (800).
 - `BankDef::period` is a `NumOrExpr` (Rust callers write `1.0.into()`);
   a literal deserializes, validates and runs exactly as before. An
   expression is legal only with `window: "dot"` (below); on a grid bank
