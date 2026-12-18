@@ -5128,6 +5128,10 @@ impl<'a> Sim<'a, '_> {
             self.scratch.slots[sim_plan.since_base + pi] = gap - over;
             self.scratch.slots[sim_plan.since_base + np + pi] = now - p.last_fire - p.over - over;
         }
+        // `bank.<buff>`: what each grid bank holds.
+        for (k, &bi) in sim_plan.bank_buffs.iter().enumerate() {
+            self.scratch.slots[sim_plan.bank_base + k] = self.buffs[bi].bank;
+        }
         // `spent.<resource>`.
         for (ri, r) in self.resources.iter().enumerate() {
             self.scratch.slots[sim_plan.spent_base + ri] = r.spent;

@@ -893,3 +893,55 @@ fn the_last_tick_casts_the_expire_action_after_paying_and_expiring() {
         "{seq:?}"
     );
 }
+
+/// `bolt` as in [`def`], plus `burst`: instant, off the GCD, depositing
+/// nothing (`share` 0), cast once when `when` holds.
+fn def_burst(when: &str) -> (String, String) {
+    (
+        r#"{ "actions": { "bolt": { "cast_time": "2.25", "damage": { "stats": {} } },
+                          "burst": { "cast_time": "0", "damage": { "stats": { "share": 0 } } } },
+             "buffs": { "ignite": { "duration": 3, "bank": { "objective": "dep", "period": 1 } } },
+             "damage_objective": "hit" }"#
+            .to_string(),
+        format!(
+            r#"{{ "rules": [ {{ "action": "burst", "when": "and(casts.burst < 1, {when})" }},
+                             {{ "action": "bolt" }} ] }}"#
+        ),
+    )
+}
+
+/// `bank.<buff>` reads what the bank holds now. From the table of
+/// [`rolling_bank_schedule_is_hand_worked`]: 20/3 from the 4.5 deposit
+/// to the 5.25 tick, the only time it lies in (6.6, 6.7); 25/3 from the
+/// 6.75 deposit, the first time it tops 8; 0 before the first deposit.
+/// Each window casts `burst` once (its hit 10, depositing 0).
+#[test]
+fn bank_symbol_reads_the_banked_amount() {
+    let b = build(0.5, 0.0);
+    for when in [
+        "and(bank.ignite > 6.6, bank.ignite < 6.7)",
+        "bank.ignite > 8",
+        "bank.ignite == 0",
+    ] {
+        let (s, r) = def_burst(when);
+        let rep = run(&s, &r, &b, 10.0, mc(1, 1));
+        assert_eq!(rep.actions["burst"].casts, 1, "{when}");
+        assert!(close(rep.actions["burst"].damage, 10.0), "{when}");
+    }
+    // Contrast: the bank never holds more than 55/6 in 10 s.
+    let (s, r) = def_burst("bank.ignite > 9.2");
+    let rep = run(&s, &r, &b, 10.0, mc(1, 1));
+    assert!(rep.actions.get("burst").is_none_or(|a| a.casts == 0));
+}
+
+/// `bank.<name>` resolves only for a grid bank: a buff with no bank, a
+/// `"dot"` window or no such buff is an unknown identifier.
+#[test]
+fn bank_symbol_needs_a_grid_bank() {
+    let (s, r) = def_burst("bank.nothing > 1");
+    let e = try_compile(&s, &r).unwrap_err();
+    assert!(e.contains("bank.nothing"), "{e}");
+    let dot = s.replace(r#""period": 1 }"#, r#""period": 1, "window": "dot" }"#);
+    let e = try_compile(&dot, &r.replace("bank.nothing", "bank.ignite")).unwrap_err();
+    assert!(e.contains("bank.ignite"), "{e}");
+}

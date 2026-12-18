@@ -1000,6 +1000,14 @@ pub struct SimPlan {
     pub var_base: usize,
     /// Each rotation variable's starting value, in slot order.
     pub var_initial: Vec<f64>,
+    /// The first `bank.<buff>` slot, after the `var.<name>` region: one
+    /// per grid bank buff ([`crate::simdef::BankWindow::Grid`]), in
+    /// [`SimPlan::bank_buffs`] order. A config without one keeps its
+    /// layout exactly.
+    pub bank_base: usize,
+    /// The grid bank buffs' indices, in buff order: `bank.<buff>` reads
+    /// what the k-th of them holds, banked and not yet paid out.
+    pub bank_buffs: Vec<usize>,
     /// The `segments_done` word's slot; `segments_remain` is the next
     /// one (`segments_done_slot + 1`). Both sit just before
     /// [`SimPlan::objective_base`].
@@ -1181,6 +1189,9 @@ struct SimSymbols<'a> {
     objective_base: usize,
     /// [`crate::simdef::Rotation::variables`]' names, in order.
     var_names: Vec<&'a str>,
+    /// The grid bank buffs' names and indices, in buff order: the
+    /// `bank.<buff>` region, after the `var.<name>` one.
+    bank_names: Vec<(&'a str, usize)>,
     resource_names: Vec<&'a str>,
     resource_base: usize,
     action_names: Vec<&'a str>,
@@ -1313,6 +1324,17 @@ impl<'a> SimSymbols<'a> {
             objective_base,
             objective_names: plan.objective_names(),
             var_names: rotation.variables.keys().map(String::as_str).collect(),
+            bank_names: simdef
+                .buffs
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, b))| {
+                    b.bank
+                        .as_ref()
+                        .is_some_and(|k| k.window == crate::simdef::BankWindow::Grid)
+                })
+                .map(|(i, (n, _))| (n.as_str(), i))
+                .collect(),
             resource_names,
             resource_base,
             action_names,
@@ -1333,6 +1355,12 @@ impl<'a> SimSymbols<'a> {
     /// per Plan objective in `Plan::objective_names()` order, so every
     /// pre-existing slot keeps its index.
     fn slot_width(&self) -> usize {
+        self.bank_base() + self.bank_names.len()
+    }
+
+    /// The `bank.<buff>` region, after the `var.<name>` one: a config
+    /// without a grid bank keeps its layout exactly.
+    fn bank_base(&self) -> usize {
         self.var_base() + self.var_names.len()
     }
 
@@ -1399,6 +1427,14 @@ impl Symbols for SimSymbols<'_> {
         }
         if let Some(i) = self.resource_names.iter().position(|r| *r == name) {
             return Some((self.resource_base + i) as u16);
+        }
+        // A name that starts `bank.` but names no grid bank falls through
+        // (to an unknown identifier, unless a stat has that name).
+        if let Some(i) = name
+            .strip_prefix("bank.")
+            .and_then(|rest| self.bank_names.iter().position(|(b, _)| *b == rest))
+        {
+            return Some((self.bank_base() + i) as u16);
         }
         if let Some(rest) = name.strip_prefix("var.") {
             return self
@@ -3718,6 +3754,8 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         slot_width: syms.slot_width(),
         var_base: syms.var_base(),
         var_initial: rotation.variables.values().copied().collect(),
+        bank_base: syms.bank_base(),
+        bank_buffs: syms.bank_names.iter().map(|(_, i)| *i).collect(),
         resources,
         actions,
         buffs,
