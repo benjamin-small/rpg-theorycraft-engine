@@ -5346,11 +5346,17 @@ pub struct Rule {
     ///   its action-level `gain` and `effects` run at its true last
     ///   landing. The cut cast's action-level `gain` and `effects` never
     ///   run (it did not complete).
-    /// - **Interactions:** the action needs at least 2 segments, and
-    ///   `chain` together with `interrupt` or `interrupt_if` is not
-    ///   supported (each a positioned compile error). With
-    ///   [`Rule::chain_if`] the last boundary still chains
-    ///   unconditionally and `chain_if` adds earlier chain points.
+    /// - **Interactions:** the action needs at least 2 segments (a
+    ///   positioned compile error). With [`Rule::chain_if`] the last
+    ///   boundary still chains unconditionally and `chain_if` adds
+    ///   earlier chain points. With [`Rule::interrupt`] /
+    ///   [`Rule::interrupt_if`] too (SimulationCraft's Drain Soul,
+    ///   `chain=1,interrupt_if=...`) the chain check runs first at each
+    ///   boundary; only when it does not chain (no chain point, or the
+    ///   scan's first eligible rule casts an action outside the chain
+    ///   set) does the cancel check run, as for any interrupting rule.
+    ///   Under [`SimDefaults::interrupt_before_landing`] the cut is
+    ///   decided before the landing, so it comes first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chain: bool,
     /// A conditional chain point — SimulationCraft's `early_chain_if`:
@@ -5374,9 +5380,9 @@ pub struct Rule {
     ///   scan (the chosen rule still passes its own gates, and must cast
     ///   an action of the chain set), carried segments, never at the
     ///   horizon, no RNG draw, `cancelled` unchanged,
-    ///   [`Rule::chain_group`] allowed. Alone it too needs an action of
-    ///   at least 2 segments and no `interrupt` / `interrupt_if` (each a
-    ///   positioned compile error).
+    ///   [`Rule::chain_group`] allowed, and an `interrupt` /
+    ///   `interrupt_if` checked after it. Alone it too needs an action of
+    ///   at least 2 segments (a positioned compile error).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_if: Option<String>,
     /// The chain set's name: a chaining cast of this rule scans every
