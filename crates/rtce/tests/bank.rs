@@ -945,3 +945,93 @@ fn bank_symbol_needs_a_grid_bank() {
     let e = try_compile(&dot, &r.replace("bank.nothing", "bank.ignite")).unwrap_err();
     assert!(e.contains("bank.ignite"), "{e}");
 }
+
+/// When `burst` starts, under `rotation` on [`def_burst`]'s simdef (one
+/// run of `seconds`), or `None` if it never does.
+fn burst_start(rotation: &str, seconds: f64) -> Option<f64> {
+    let (s, _) = def_burst("true");
+    let (plan, sp) = try_compile(&s, rotation).unwrap();
+    let mut at = None;
+    sim::run_with_events(
+        &plan,
+        &sp,
+        &build(0.5, 0.0),
+        &scenario(seconds),
+        mc(1, 1),
+        0,
+        |e| {
+            if let SimEventKind::CastStarted {
+                action: "burst", ..
+            } = e.kind
+            {
+                at.get_or_insert(e.time);
+            }
+        },
+    )
+    .unwrap();
+    at
+}
+
+/// A payout wakes a rotation that reads the bank. One `bolt` (lands at
+/// 2.25, deposits 5, window to 5.25) and nothing else to wake it: the
+/// bank holds 5 until the 3.25 tick pays 5/3 and leaves 10/3, the first
+/// time it lies in (0, 5), so `burst` starts at 3.25. Before the fix no
+/// event after 2.25 asked the rotation anything and `burst` never cast.
+/// Contrast: a rule reading no bank is untouched by the ticks (it waits
+/// for `time > 3` with nothing to wake it, so never casts).
+#[test]
+fn a_payout_wakes_a_rotation_reading_the_bank() {
+    let rot = |when: &str| {
+        format!(
+            r#"{{ "rules": [ {{ "action": "bolt", "when": "casts.bolt < 1" }},
+                             {{ "action": "burst", "when": "and(casts.burst < 1, {when})" }} ] }}"#
+        )
+    };
+    let at = burst_start(&rot("and(bank.ignite > 0, bank.ignite < 5)"), 10.0);
+    assert!(at.is_some_and(|t| close(t, 3.25)), "burst at {at:?}");
+    assert_eq!(burst_start(&rot("time > 3"), 10.0), None);
+}
+
+/// A grid bank's generated `bank.<buff>` name may not clash with a plan
+/// stat, plan condition or resource of that literal name: the error
+/// names both. Contrast: the same names with no clash compile.
+#[test]
+fn bank_symbol_name_clashes_fail_closed() {
+    let simdef = |extra: &str| {
+        format!(
+            r#"{{ "actions": {{ "bolt": {{ "cast_time": "2.25", "damage": {{ "stats": {{}} }} }} }},
+                 "buffs": {{ "ignite": {{ "duration": 3, "bank": {{ "objective": "dep", "period": 1 }} }} }}
+                 {extra},
+                 "damage_objective": "hit" }}"#
+        )
+    };
+    let e = try_compile(
+        &simdef(r#", "resources": { "bank.ignite": { "max": "10", "regen_per_sec": "0" } }"#),
+        ALWAYS,
+    )
+    .unwrap_err();
+    assert!(e.contains("bank.ignite") && e.contains("resource"), "{e}");
+    assert!(e.contains("ignite"), "{e}");
+    assert!(try_compile(
+        &simdef(r#", "resources": { "mana": { "max": "10", "regen_per_sec": "0" } }"#),
+        ALWAYS
+    )
+    .is_ok());
+
+    // A plan stat literally named `bank.ignite`.
+    let plan = plan::compile(
+        &serde_json::from_str::<GameDef>(
+            r#"{ "stats": ["share", "cc", "bank.ignite"],
+                 "events": { "crit": { "chance": "cc", "factor": "2" } },
+                 "pipeline": [ { "name": "hit", "expr": "10 * event_multiplier", "branched": true },
+                               { "name": "dep", "expr": "hit * share" } ],
+                 "objectives": ["hit", "dep"] }"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let sd: SimDef = serde_json::from_str(&simdef("")).unwrap();
+    let rot: Rotation = serde_json::from_str(ALWAYS).unwrap();
+    let e = sim::compile(&plan, &sd, &rot).unwrap_err().to_string();
+    assert!(e.contains("bank.ignite") && e.contains("stat"), "{e}");
+}

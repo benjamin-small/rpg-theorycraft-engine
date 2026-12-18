@@ -3470,8 +3470,9 @@ impl<'a> Sim<'a, '_> {
     /// ended the buff, its [`crate::simdef::BuffDef::expire_action`]
     /// (the tick's work before the end's, as a periodic buff's last tick
     /// comes before its end). Stale (a no-op) if the window it belonged
-    /// to has ended. Returns whether either action ran (the rotation then
-    /// decides, as after a periodic tick).
+    /// to has ended. Returns whether either action ran or the payout
+    /// changed a balance a rotation rule reads (`bank.<buff>`): the
+    /// rotation then decides, as after a periodic tick.
     fn bank_tick(&mut self, bi: usize, generation: u64) -> Result<bool, PlanError> {
         if self.buffs[bi].instances.is_empty() || self.buffs[bi].generation != generation {
             return Ok(false);
@@ -3486,7 +3487,10 @@ impl<'a> Sim<'a, '_> {
             return Ok(false);
         }
         self.nudge_on_tick(bi);
+        let before = self.buffs[bi].bank;
         let ended = self.bank_tick_settle(bi, generation)?;
+        // A rotation reading `bank.<buff>` sees the payout's new balance.
+        let moved = self.sim_plan.bank_read[bi] && self.buffs[bi].bank != before;
         let tick_action = self.sim_plan.buffs[bi]
             .bank
             .expect("only a bank buff schedules a BankTick")
@@ -3499,7 +3503,7 @@ impl<'a> Sim<'a, '_> {
             // An end like any other: its action, once the state is down.
             self.cast_expire_action(bi)?;
         }
-        Ok(tick_action.is_some() || expire)
+        Ok(tick_action.is_some() || expire || moved)
     }
 
     /// Buff `bi` is applied, or ends: a nudge if listed

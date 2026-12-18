@@ -3563,7 +3563,10 @@ impl PeriodicDef {
 /// and not yet paid out, `0` while the buff is down — WoW's Burnout,
 /// which deals a share of what Ignite has left. Only the default window
 /// has it; with [`BankWindow::Dot`] the name is unknown (a compile
-/// error).
+/// error). When a rotation rule reads it, each payout that changes the
+/// balance asks the rotation to decide (as a `tick_action` does). The
+/// name may not clash with a stat, condition or resource of that literal
+/// name (a compile error naming both).
 ///
 /// That is the default window, [`BankWindow::Grid`]. With
 /// [`BankDef::window`] `"dot"` the bank instead behaves as a hasted
