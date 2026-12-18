@@ -54,6 +54,10 @@
 //! - `var.<name>` — a [`crate::simdef::Rotation::variables`] entry's
 //!   current value: its starting value until a [`crate::simdef::Rule::set`]
 //!   rule writes it at a rotation decision.
+//! - `bank.<buff>` — what a [`crate::simdef::BuffDef::bank`] with the
+//!   default grid window holds now: banked, not yet paid out (`0` while
+//!   the buff is down). One slot per such bank, after the `var.<name>`
+//!   range, so a config without one keeps its layout.
 //! - `spent.<resource>` — what the most recently STARTED rotation cast
 //!   paid of `<resource>`, stamped at its cast start (`0` where its cost
 //!   names none of it, and before the first cast). Free casts pay nothing
@@ -411,7 +415,7 @@
 //!   segments_done, segments_remain, gcd_remaining, cast_remaining,
 //!   casting.<action>…, prev_gcd.<action>…, react.<buff>…,
 //!   since_roll.<proc>…, since_fire.<proc>…, spent.<resource>…,
-//!   overflow.<resource>…, objective.<name>…, var.<name>… ]
+//!   overflow.<resource>…, objective.<name>…, var.<name>…, bank.<buff>… ]
 //! ```
 //!
 //! The `react.<buff>…` range exists only when

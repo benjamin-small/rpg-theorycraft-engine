@@ -335,6 +335,17 @@ impl Symbols for ObjectiveProbe<'_, '_> {
         if name.starts_with("react.") {
             self.react.borrow_mut().push((name.to_string(), slot));
         }
+        // A rotation rule reading `bank.<buff>`: that bank's payouts wake
+        // the rotation.
+        if let Some(s) = slot.map(usize::from) {
+            let base = self.inner.bank_base();
+            if self.inner.react_legal.get()
+                && (base..base + self.inner.bank_names.len()).contains(&s)
+            {
+                let bi = self.inner.bank_names[s - base].1;
+                self.inner.bank_reads.borrow_mut().insert(bi);
+            }
+        }
         match slot {
             Some(s) if self.inner.is_objective_slot(s as usize) => self.read.set(true),
             None => {
@@ -1000,6 +1011,18 @@ pub struct SimPlan {
     pub var_base: usize,
     /// Each rotation variable's starting value, in slot order.
     pub var_initial: Vec<f64>,
+    /// The first `bank.<buff>` slot, after the `var.<name>` region: one
+    /// per grid bank buff ([`crate::simdef::BankWindow::Grid`]), in
+    /// [`SimPlan::bank_buffs`] order. A config without one keeps its
+    /// layout exactly.
+    pub bank_base: usize,
+    /// The grid bank buffs' indices, in buff order: `bank.<buff>` reads
+    /// what the k-th of them holds, banked and not yet paid out.
+    pub bank_buffs: Vec<usize>,
+    /// Per buff: whether a rotation rule reads its `bank.<buff>`, so a
+    /// payout that changes the balance asks the rotation to decide. All
+    /// false for a rotation reading no bank, whose timing is unchanged.
+    pub bank_read: Vec<bool>,
     /// The `segments_done` word's slot; `segments_remain` is the next
     /// one (`segments_done_slot + 1`). Both sit just before
     /// [`SimPlan::objective_base`].
@@ -1164,11 +1187,15 @@ struct SimSymbols<'a> {
     /// [`SimSymbols::reaction`], none otherwise), right before the
     /// objective region.
     react_base: usize,
-    /// Set by [`compile`] only while it compiles a rotation rule's `when`
-    /// or `interrupt_if`, the one place `react.<buff>` is legal.
+    /// Set by [`compile`] only while it compiles a rotation rule, the one
+    /// place `react.<buff>` is legal; a `bank.<buff>` read there goes in
+    /// [`SimSymbols::bank_reads`].
     react_legal: Cell<bool>,
     /// Every buff index a legal `react.<buff>` read resolved to.
     react_reads: RefCell<std::collections::BTreeSet<usize>>,
+    /// Every grid bank buff index a rotation rule's `bank.<buff>` read
+    /// resolved to.
+    bank_reads: RefCell<std::collections::BTreeSet<usize>>,
     proc_names: Vec<&'a str>,
     /// First slot of the `since_roll.<proc>` range (one per proc), then
     /// the `since_fire.<proc>` range, right before the objective region.
@@ -1181,6 +1208,9 @@ struct SimSymbols<'a> {
     objective_base: usize,
     /// [`crate::simdef::Rotation::variables`]' names, in order.
     var_names: Vec<&'a str>,
+    /// The grid bank buffs' names and indices, in buff order: the
+    /// `bank.<buff>` region, after the `var.<name>` one.
+    bank_names: Vec<(&'a str, usize)>,
     resource_names: Vec<&'a str>,
     resource_base: usize,
     action_names: Vec<&'a str>,
@@ -1306,6 +1336,7 @@ impl<'a> SimSymbols<'a> {
             react_base,
             react_legal: Cell::new(false),
             react_reads: RefCell::new(std::collections::BTreeSet::new()),
+            bank_reads: RefCell::new(std::collections::BTreeSet::new()),
             proc_names,
             since_base,
             spent_base,
@@ -1313,6 +1344,17 @@ impl<'a> SimSymbols<'a> {
             objective_base,
             objective_names: plan.objective_names(),
             var_names: rotation.variables.keys().map(String::as_str).collect(),
+            bank_names: simdef
+                .buffs
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, b))| {
+                    b.bank
+                        .as_ref()
+                        .is_some_and(|k| k.window == crate::simdef::BankWindow::Grid)
+                })
+                .map(|(i, (n, _))| (n.as_str(), i))
+                .collect(),
             resource_names,
             resource_base,
             action_names,
@@ -1333,6 +1375,12 @@ impl<'a> SimSymbols<'a> {
     /// per Plan objective in `Plan::objective_names()` order, so every
     /// pre-existing slot keeps its index.
     fn slot_width(&self) -> usize {
+        self.bank_base() + self.bank_names.len()
+    }
+
+    /// The `bank.<buff>` region, after the `var.<name>` one: a config
+    /// without a grid bank keeps its layout exactly.
+    fn bank_base(&self) -> usize {
         self.var_base() + self.var_names.len()
     }
 
@@ -1399,6 +1447,14 @@ impl Symbols for SimSymbols<'_> {
         }
         if let Some(i) = self.resource_names.iter().position(|r| *r == name) {
             return Some((self.resource_base + i) as u16);
+        }
+        // A name that starts `bank.` but names no grid bank falls through
+        // (to an unknown identifier, unless a stat has that name).
+        if let Some(i) = name
+            .strip_prefix("bank.")
+            .and_then(|rest| self.bank_names.iter().position(|(b, _)| *b == rest))
+        {
+            return Some((self.bank_base() + i) as u16);
         }
         if let Some(rest) = name.strip_prefix("var.") {
             return self
@@ -1663,6 +1719,33 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         if plan.stat_id(name).is_some() || plan.condition_id(name).is_some() {
             return Err(PlanError {
                 what: format!("sim name `{name}` collides with an existing stat/condition"),
+            });
+        }
+    }
+    // A grid bank's generated `bank.<buff>` name must not clash with a
+    // stat, condition or resource of that literal name: one would
+    // silently shadow the other in an expression.
+    for (buff, _) in simdef.buffs.iter().filter(|(_, b)| {
+        b.bank
+            .as_ref()
+            .is_some_and(|k| k.window == crate::simdef::BankWindow::Grid)
+    }) {
+        let name = format!("bank.{buff}");
+        let clash = if plan.stat_id(&name).is_some() {
+            Some("plan stat")
+        } else if plan.condition_id(&name).is_some() {
+            Some("plan condition")
+        } else if simdef.resources.contains_key(&name) {
+            Some("resource")
+        } else {
+            None
+        };
+        if let Some(kind) = clash {
+            return Err(PlanError {
+                what: format!(
+                    "buff `{buff}`'s bank reads as `{name}`, which clashes with the \
+                     {kind} `{name}` — rename one"
+                ),
             });
         }
     }
@@ -3715,6 +3798,11 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         slot_width: syms.slot_width(),
         var_base: syms.var_base(),
         var_initial: rotation.variables.values().copied().collect(),
+        bank_base: syms.bank_base(),
+        bank_buffs: syms.bank_names.iter().map(|(_, i)| *i).collect(),
+        bank_read: (0..simdef.buffs.len())
+            .map(|i| syms.bank_reads.borrow().contains(&i))
+            .collect(),
         resources,
         actions,
         buffs,

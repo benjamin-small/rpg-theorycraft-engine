@@ -3557,6 +3557,17 @@ impl PeriodicDef {
 /// A window whose `duration` is shorter than one `period` still pays at
 /// its first tick (`now + period`): the window is rounded UP to the grid.
 ///
+/// # Reading the bank
+///
+/// `bank.<buff>` (any sim expression) is what the bank holds now: banked
+/// and not yet paid out, `0` while the buff is down — WoW's Burnout,
+/// which deals a share of what Ignite has left. Only the default window
+/// has it; with [`BankWindow::Dot`] the name is unknown (a compile
+/// error). When a rotation rule reads it, each payout that changes the
+/// balance asks the rotation to decide (as a `tick_action` does). The
+/// name may not clash with a stat, condition or resource of that literal
+/// name (a compile error naming both).
+///
 /// That is the default window, [`BankWindow::Grid`]. With
 /// [`BankDef::window`] `"dot"` the bank instead behaves as a hasted
 /// SimulationCraft DoT whose reapplication rolls what is left into the
