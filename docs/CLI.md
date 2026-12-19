@@ -251,6 +251,14 @@ timestamps as the Worker emits them. In Monte Carlo it shows iteration zero
 and then displays the pooled result from all iterations. The result cards
 and structured shell output use the final report.
 
+On lessons 5–7, **Build rotation** opens a visual priority list. Choose
+actions from the current SimDef, enter optional conditions, and move rules
+earlier or later. **Run rotation** runs the edited configuration and shows
+cast counts in the result panel alongside the terminal event stream.
+Ctrl+Enter or ⌘+Enter also runs the rotation while editing. Switch to **JSON**
+to inspect or edit the same rotation directly. The `#rotation-builder` link
+opens the builder with lesson 5 loaded.
+
 All calculation happens in the browser. The nginx container serves static
 HTML, JavaScript, and two Wasm modules; it exposes no calculation API and
 stores no configuration.

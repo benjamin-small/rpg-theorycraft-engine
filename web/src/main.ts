@@ -11,6 +11,7 @@ import {
   type RtceResult,
   type SimulationResult,
 } from './rtce';
+import { showRotationBuilder } from './rotation-builder';
 import { streamSimulation, type SimulationEvent, type TimelineMode } from './timeline';
 import './style.css';
 
@@ -77,7 +78,10 @@ app.innerHTML = `
       <div class="run-row">
         <div class="run-row-head">
           <span>CLI demo</span>
-          <button id="run-button" class="run-button" type="button"><span>Run CLI demo</span><b>⌘↵</b></button>
+          <div class="run-actions">
+            <button id="build-rotation" class="rotation-shortcut" type="button" hidden>Build rotation</button>
+            <button id="run-button" class="run-button" type="button"><span>Run CLI demo</span><b>⌘↵</b></button>
+          </div>
         </div>
         <code id="lesson-command"></code>
       </div>
@@ -102,12 +106,17 @@ app.innerHTML = `
           <div id="lexicon-list" class="lexicon-list"></div>
         </div>
       </details>
-      <div class="editor-card">
+      <div id="lesson-editor" class="editor-card">
         <div class="editor-bar">
           <div id="editor-tabs" class="tabs" role="tablist"></div>
           <button id="reset-config" class="text-button" type="button">Reset lesson</button>
         </div>
+        <div id="rotation-views" class="rotation-views" role="group" aria-label="Rotation editor view" hidden>
+          <button id="rotation-builder-view" type="button" aria-pressed="true" aria-controls="rotation-builder">Builder</button>
+          <button id="rotation-json-view" type="button" aria-pressed="false" aria-controls="config-editor">JSON</button>
+        </div>
         <textarea id="config-editor" spellcheck="false" aria-label="JSON configuration editor"></textarea>
+        <section id="rotation-builder" class="rotation-builder" aria-label="Rotation builder" hidden></section>
         <p id="config-hint" class="config-hint"></p>
       </div>
       <section class="result-card" aria-live="polite">
@@ -133,6 +142,11 @@ const byId = <T extends HTMLElement>(id: string): T => {
 const nav = byId<HTMLElement>('lesson-nav');
 const tabs = byId<HTMLElement>('editor-tabs');
 const editor = byId<HTMLTextAreaElement>('config-editor');
+const configHint = byId('config-hint');
+const rotationPanel = byId('rotation-builder');
+const rotationViews = byId('rotation-views');
+const builderView = byId<HTMLButtonElement>('rotation-builder-view');
+const jsonView = byId<HTMLButtonElement>('rotation-json-view');
 const resultBadge = byId<HTMLElement>('result-badge');
 const resultSummary = byId<HTMLElement>('result-summary');
 const rawResult = byId<HTMLElement>('raw-result');
@@ -159,6 +173,7 @@ for (const lesson of lessons) {
 let currentLesson = lessons[0];
 let currentKey: ConfigKey = 'gamedef';
 let workingConfig: ConfigSet = prettyConfig(currentLesson.config);
+let rotationView: 'builder' | 'json' = 'builder';
 let terminal: BrowserTerminal | undefined;
 
 function availableKeys(config: ConfigSet): ConfigKey[] {
@@ -184,11 +199,45 @@ function syncShellVariables(): void {
   terminal.setVariables(variables);
 }
 
+function refreshEditorView(): void {
+  const onRotation = currentKey === 'rotation';
+  const showBuilder = onRotation && rotationView === 'builder';
+  rotationViews.hidden = !onRotation;
+  editor.hidden = showBuilder;
+  rotationPanel.hidden = !showBuilder;
+  configHint.hidden = showBuilder;
+  builderView.setAttribute('aria-pressed', String(showBuilder));
+  jsonView.setAttribute('aria-pressed', String(onRotation && !showBuilder));
+  if (showBuilder) {
+    showRotationBuilder(rotationPanel, editor.value, workingConfig.simdef ?? '', (json) => {
+      editor.value = json;
+      saveEditor();
+      syncShellVariables();
+      if (resultBadge.textContent !== 'Running') resultBadge.textContent = 'Edited';
+    }, () => submitTerminalCommand(currentLesson.command));
+  }
+}
+
+function setRotationView(view: 'builder' | 'json'): void {
+  if (rotationView === view) return;
+  saveEditor();
+  rotationView = view;
+  refreshEditorView();
+}
+
+function openRotationBuilder(): void {
+  rotationView = 'builder';
+  selectTab('rotation');
+  rotationViews.scrollIntoView({ block: 'start' });
+  builderView.focus({ preventScroll: true });
+}
+
 function selectTab(key: ConfigKey): void {
   saveEditor();
   currentKey = key;
   editor.value = workingConfig[key] ?? '';
-  byId('config-hint').textContent = configHints[key];
+  configHint.textContent = configHints[key];
+  refreshEditorView();
   [...tabs.querySelectorAll('button')].forEach((button) => {
     const selected = button.dataset.key === key;
     button.classList.toggle('active', selected);
@@ -219,6 +268,8 @@ function loadLesson(number: number): Lesson {
   currentLesson = lesson;
   workingConfig = prettyConfig(lesson.config);
   currentKey = 'gamedef';
+  rotationView = 'builder';
+  byId('build-rotation').hidden = workingConfig.rotation === undefined;
   byId('eyebrow').textContent = lesson.eyebrow;
   byId('lesson-title').textContent = lesson.title;
   byId('lesson-summary').textContent = lesson.summary;
@@ -309,11 +360,18 @@ function summarize(result: RtceResult): string {
     );
     return [...branchCards, ...objectiveCards].join('');
   }
+  const actionRows = Object.entries(result.report.actions)
+    .filter(([, action]) => action.casts > 0)
+    .map(([name, action]) => `<div><code>${escapeHtml(name)}</code><strong>${action.casts.toLocaleString('en-US')} ${action.casts === 1 ? 'cast' : 'casts'}</strong></div>`)
+    .join('');
+  const actions = actionRows
+    ? `<article class="rotation-outcomes"><span>Actions cast</span><div class="rotation-outcome-rows">${actionRows}</div></article>`
+    : '';
   const distribution = result.report.distribution;
   const distributionRows = distribution
     ? `<article class="distribution-card"><span>Monte Carlo distribution</span><small>${distribution.iterations.toLocaleString('en-US')} complete fights sampled</small><div class="distribution-rows"><div><span>minimum</span><strong>${distribution.min.toFixed(1)} DPS</strong></div><div><span>average</span><strong>${distribution.mean.toFixed(1)} DPS</strong></div><div><span>maximum</span><strong>${distribution.max.toFixed(1)} DPS</strong></div></div></article>`
     : '';
-  return `<article><span>DPS</span><strong>${result.report.total.dps.toFixed(3)}</strong></article><article><span>total damage</span><strong>${result.report.total.total_damage.toFixed(1)}</strong></article><article><span>duration</span><strong>${result.report.total.duration.toFixed(0)}s</strong></article>${distributionRows}`;
+  return `<article><span>DPS</span><strong>${result.report.total.dps.toFixed(3)}</strong></article><article><span>total damage</span><strong>${result.report.total.total_damage.toFixed(1)}</strong></article><article><span>duration</span><strong>${result.report.total.duration.toFixed(0)}s</strong></article>${actions}${distributionRows}`;
 }
 
 function showResult<T extends RtceResult>(result: T): T {
@@ -547,6 +605,7 @@ byId<HTMLInputElement>('lexicon-search').addEventListener('input', (event) => {
 });
 byId('keyword-source').addEventListener('click', () => {
   const { source, sourceNeedle } = currentLesson.keywordExample;
+  if (source === 'rotation') rotationView = 'json';
   selectTab(source);
   const start = editor.value.indexOf(sourceNeedle);
   if (start < 0) return;
@@ -734,12 +793,17 @@ function submitTerminalCommand(command: string): void {
 }
 
 byId('run-button').addEventListener('click', () => submitTerminalCommand(currentLesson.command));
+byId('build-rotation').addEventListener('click', openRotationBuilder);
+builderView.addEventListener('click', () => setRotationView('builder'));
+jsonView.addEventListener('click', () => setRotationView('json'));
 byId('reset-config').addEventListener('click', () => loadLesson(currentLesson.number));
-editor.addEventListener('keydown', (event) => {
+byId('lesson-editor').addEventListener('keydown', (event) => {
   if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
     event.preventDefault();
     submitTerminalCommand(currentLesson.command);
   }
+});
+editor.addEventListener('keydown', (event) => {
   if (event.key === 'Tab') {
     event.preventDefault();
     const start = editor.selectionStart;
@@ -751,4 +815,9 @@ editor.addEventListener('input', () => {
   syncShellVariables();
 });
 
-loadLesson(1);
+if (location.hash === '#rotation-builder') {
+  loadLesson(5);
+  openRotationBuilder();
+} else {
+  loadLesson(1);
+}
