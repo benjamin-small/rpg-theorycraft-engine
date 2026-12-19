@@ -5934,23 +5934,26 @@ impl<'a> Sim<'a, '_> {
         Ok(Some((cd_ready, afford?)))
     }
 
-    /// Whether `action`'s cost is payable at this instant, read with both
-    /// segment words 0 as [`Sim::begin_cast`] pays it.
+    /// Whether `action`'s cost is payable at this instant, read as
+    /// [`Sim::begin_cast`] pays it: no cast in flight (so `casting.<x>`,
+    /// `cast_remaining` and both segment words are 0). The outgoing cast
+    /// is put back, for a landing that goes on with it.
     fn payable_now(&mut self, action: usize) -> Result<bool, PlanError> {
         let now = self.time;
         let sim_plan = self.sim_plan;
+        let outgoing = (
+            self.in_flight.take(),
+            std::mem::take(&mut self.segments_done),
+            std::mem::take(&mut self.segments_total),
+        );
         self.refresh_time_varying_slots();
-        let words = sim_plan.segments_done_slot;
-        let live = [self.scratch.slots[words], self.scratch.slots[words + 1]];
-        self.scratch.slots[words] = 0.0;
-        self.scratch.slots[words + 1] = 0.0;
         let instant = "at a segment boundary";
         let cost = sim_plan.actions[action].cost.iter().map(|(_, v)| v);
         let afford = self
             .fill_for_action_values(action, cost, instant)
             .and_then(|()| self.afford(action, now, instant));
-        self.scratch.slots[words] = live[0];
-        self.scratch.slots[words + 1] = live[1];
+        (self.in_flight, self.segments_done, self.segments_total) = outgoing;
+        self.refresh_time_varying_slots();
         Ok(gates_pass_now(now, afford?, now))
     }
 
@@ -22751,6 +22754,32 @@ mod tests {
             assert_total(&r, 310.0, "cut before the chain");
             assert_eq!(r.actions["pour"].cancelled, 1);
             assert_eq!(r.actions["stop"].casts, 1);
+        }
+
+        // --------------------------------------------------------------
+        // The recast's price is the one it pays, with the outgoing
+        // channel gone. Pool 4, cost `2 - casting.pour`, `when` pool >= 2:
+        //   pour at 0 pays 2 (pool 2); before 2 the rule holds, the
+        //   landing spends 1 (pool 1), and the recast costs 2, not the 1
+        //   read while the old pour is in flight → no chain: 1, 2, 3 =
+        //   300, casts 1.
+        // --------------------------------------------------------------
+        #[test]
+        fn chain_before_landing_prices_the_recast_without_the_old_channel() {
+            let r = cancel_ev(
+                r#"{ "defaults": { "chain_before_landing": true },
+                     "resources": { "pool": { "max": "4", "regen_per_sec": "0" } },
+                     "actions": { "pour": { "gcd": 0, "cost": { "pool": "2 - casting.pour" }, "segments": [
+                        { "duration": 1, "damage": { "stats": { "dmg": 100 } } },
+                        { "duration": 1, "damage": { "stats": { "dmg": 100 } },
+                          "effects": [ { "spend": { "resource": "pool", "amount": 1 } } ] },
+                        { "duration": 1, "damage": { "stats": { "dmg": 100 } } } ] } },
+                     "damage_objective": "hit" }"#,
+                r#"[ { "action": "pour", "when": "pool >= 2", "chain": true } ]"#,
+                3.5,
+            );
+            assert_total(&r, 300.0, "unpayable once the old pour is gone");
+            assert_eq!(r.actions["pour"].casts, 1);
         }
 
         // --------------------------------------------------------------
