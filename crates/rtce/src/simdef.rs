@@ -5158,6 +5158,36 @@ pub struct ProcDef {
     /// At `sim::compile`: a value that is not finite and `> 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll_gap_max: Option<f64>,
+    /// Whether a qualifying cast is a roll of this proc at all: an
+    /// expression (same symbols and legality as [`ProcDef::chance`]),
+    /// truthy when nonzero like a rule's `when`. Written
+    /// `"rolls_if": "buff.totem"` for a real-procs-per-minute proc that
+    /// is only tried while the totem is up, whose bad-luck clock must
+    /// not run on the casts outside it. (A `chance` that is 0 there
+    /// still rolls: it closes the gap and adds to `since_fire`.)
+    ///
+    /// # Default
+    ///
+    /// ABSENT (`None`): every cast that gets past [`ProcDef::actions`],
+    /// [`ProcDef::unless`] and [`ProcDef::icd`] is a roll, as before.
+    ///
+    /// # Evaluation instant
+    ///
+    /// Once per cast, just before its `chance` and against the same live
+    /// state. When it is 0 nothing follows: no `chance`, no RNG draw, no
+    /// accumulation (expected mode), and the proc clocks
+    /// ([`ProcDef::roll_gap_max`]) do not close a gap. Both modes.
+    ///
+    /// # Interactions
+    ///
+    /// `since_roll.<this proc>` and `since_fire.<this proc>` run on
+    /// through refused casts as plain gaps, capped by `roll_gap_max`.
+    ///
+    /// # Fail-closed
+    ///
+    /// At `sim::compile`: the expression errors `chance` has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolls_if: Option<String>,
     /// Unknown keys collected at parse — see [`SimDef`]'s "Unknown keys"
     /// section: `_`-prefixed annotations survive round-trips; anything
     /// else fails closed at `sim::compile`, naming this proc.
@@ -5181,6 +5211,7 @@ impl ProcDef {
         "seen",
         "unless",
         "roll_gap_max",
+        "rolls_if",
     ];
 }
 

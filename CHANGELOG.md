@@ -148,6 +148,16 @@ until then, per semver's "anything goes" pre-1.0 clause).
   names, amounts not finite and > 0, a resource outside `resources` and a
   `ticks` buff that does not tick are compile errors. Pinned by
   `tests/idle_wait.rs` (2.1 against 5.1 without).
+- `ProcDef::rolls_if` (default absent): an expression for whether a
+  qualifying cast is a roll of the proc at all. When 0 there is no
+  chance, no draw and no accumulation, and the proc clocks do not close
+  a gap, which a `chance` of 0 does. A real-procs-per-minute proc tried
+  only in a window (SimulationCraft's Totemic Rebound, black box: no
+  roll while Surging Totem is down, and 3.5 s of bad luck for the 37 s
+  gap). Pinned by `tests/proc_clocks.rs` (gated to 5: `since_fire` reads
+  1.5 and 2.5 at 5 and 6, against 3.5 and 4.5 with a zero chance; both
+  modes; no draw). Results of configs that don't set it are unchanged.
+  `SimDef` struct literals gain the field.
 - `ProcDef::roll_gap_max` (default absent): the most one gap between a
   proc's rolls adds to its clocks, so `since_roll.<proc>` is at most
   that and `since_fire.<proc>` sums the capped gaps since the last

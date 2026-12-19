@@ -899,6 +899,9 @@ pub struct CompiledProc {
     /// [`crate::simdef::ProcDef::roll_gap_max`]: infinite when absent
     /// (the proc clocks read plain elapsed time).
     pub roll_gap_max: f64,
+    /// [`crate::simdef::ProcDef::rolls_if`], compiled; `None` when absent
+    /// (every qualifying cast rolls).
+    pub rolls_if: Option<SimProgram>,
 }
 
 /// One compiled [`crate::simdef::Rule`]: the action index it casts and its
@@ -3329,6 +3332,15 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
                 ObjectiveReads::Legal,
             )?),
         };
+        let rolls_if = match &p.rolls_if {
+            None => None,
+            Some(src) => Some(compile_sim(
+                src,
+                &syms,
+                || format!("proc `{name}` rolls_if"),
+                ObjectiveReads::Legal,
+            )?),
+        };
         // `icd` is a bare literal, not a `NumOrExpr`, so its fail-closed
         // check lands here rather than at an evaluation instant. Both
         // rejected values used to fail SILENTLY, in the worst direction:
@@ -3437,6 +3449,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
             chance,
             icd: p.icd,
             roll_gap_max: p.roll_gap_max.unwrap_or(f64::INFINITY),
+            rolls_if,
             effects,
             actions: p
                 .actions
@@ -4427,6 +4440,7 @@ mod tests {
                 rolls: None,
                 seen: None,
                 roll_gap_max: None,
+                rolls_if: None,
                 unless: Vec::new(),
                 trigger: Trigger::OnCrit,
                 chance: "lucky_hit_chance / 100 * 0.3".into(),
