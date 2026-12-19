@@ -7344,6 +7344,9 @@ impl<'a> Sim<'a, '_> {
                 // banked — matches `roll_procs_mc`'s "skip outright".
                 continue;
             }
+            if !self.proc_rolls_now(pi)? {
+                continue; // `rolls_if`: no roll, so no clock and no draw.
+            }
             // Per-proc, not once per batch: an EARLIER proc in this same
             // batch may have fired and applied a buff / free-cast, and a
             // `chance` expression must see that (the stat/condition prefix
@@ -7756,6 +7759,9 @@ impl<'a> Sim<'a, '_> {
             if self.procs[pi].icd_ready_at > now {
                 continue; // hard gate — no accumulation, no memory.
             }
+            if !self.proc_rolls_now(pi)? {
+                continue; // `rolls_if`: no roll, so no clock and no draw.
+            }
             // Per-proc — see `roll_procs_ev` for why. Once per CAST, not
             // per hit — also see `roll_procs_ev`.
             self.refresh_time_varying_slots();
@@ -7832,6 +7838,19 @@ impl<'a> Sim<'a, '_> {
         self.procs[pi].icd_ready_at = now + self.sim_plan.procs[pi].icd;
         let seen = self.proc_seen(pi)?;
         self.run_proc_effects(pi, seen)
+    }
+
+    /// Proc `pi`'s [`crate::simdef::ProcDef::rolls_if`] against the live
+    /// state: `true` when absent.
+    fn proc_rolls_now(&mut self, pi: usize) -> Result<bool, PlanError> {
+        let Some(gate) = &self.sim_plan.procs[pi].rolls_if else {
+            return Ok(true);
+        };
+        self.refresh_time_varying_slots();
+        if gate.reads_objectives {
+            self.fill_objective_slots(ObjectiveWorld::Plain, "at a proc's `rolls_if`")?;
+        }
+        Ok(gate.eval(&self.scratch.slots) != 0.0)
     }
 
     /// Proc `pi`'s [`crate::simdef::ProcDef::seen`] at this firing:
@@ -9436,6 +9455,7 @@ mod tests {
                 rolls: None,
                 seen: None,
                 roll_gap_max: None,
+                rolls_if: None,
                 unless: Vec::new(),
                 trigger: Trigger::OnCast,
                 chance: "1".into(),
@@ -10008,6 +10028,7 @@ mod tests {
                 rolls: None,
                 seen: None,
                 roll_gap_max: None,
+                rolls_if: None,
                 unless: Vec::new(),
                 trigger: Trigger::OnCast,
                 chance: pulse_chance.into(),
@@ -10421,6 +10442,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
@@ -10828,6 +10850,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
@@ -11467,6 +11490,7 @@ mod tests {
                 rolls: None,
                 seen: None,
                 roll_gap_max: None,
+                rolls_if: None,
                 unless: Vec::new(),
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
@@ -11536,6 +11560,7 @@ mod tests {
                 rolls: None,
                 seen: None,
                 roll_gap_max: None,
+                rolls_if: None,
                 unless: Vec::new(),
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
@@ -11608,6 +11633,7 @@ mod tests {
                 rolls: None,
                 seen: None,
                 roll_gap_max: None,
+                rolls_if: None,
                 unless: Vec::new(),
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
@@ -11720,6 +11746,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCrit,
                     chance: "1".into(),
@@ -11853,6 +11880,7 @@ mod tests {
                         rolls: None,
                         seen: None,
                         roll_gap_max: None,
+                        rolls_if: None,
                         unless: Vec::new(),
                         trigger: Trigger::OnCrit,
                         chance: "1".into(),
@@ -11976,6 +12004,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
@@ -12233,6 +12262,7 @@ mod tests {
                 rolls: None,
                 seen: None,
                 roll_gap_max: None,
+                rolls_if: None,
                 unless: Vec::new(),
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
@@ -12382,6 +12412,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
@@ -12399,6 +12430,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     // Reads sim state `a_cast` moves in this same batch.
@@ -12567,6 +12599,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnHit,
                     chance: "1".into(),
@@ -12584,6 +12617,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCrit,
                     chance: "1".into(),
@@ -13246,6 +13280,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
@@ -13383,6 +13418,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
@@ -14290,6 +14326,7 @@ mod tests {
                 rolls: None,
                 seen: None,
                 roll_gap_max: None,
+                rolls_if: None,
                 unless: Vec::new(),
                 trigger: Trigger::OnHit,
                 chance: "0.3".into(),
@@ -14468,6 +14505,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: chance.into(),
@@ -14561,6 +14599,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "time >= 10".into(),
@@ -15760,6 +15799,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "buff.window".into(),
@@ -15960,6 +16000,7 @@ mod tests {
                             rolls: None,
                             seen: None,
                             roll_gap_max: None,
+                            rolls_if: None,
                             unless: Vec::new(),
                             trigger: Trigger::OnCast,
                             chance: "1".into(),
@@ -16279,6 +16320,7 @@ mod tests {
                         rolls: None,
                         seen: None,
                         roll_gap_max: None,
+                        rolls_if: None,
                         unless: Vec::new(),
                         trigger: Trigger::OnCast,
                         chance: "1".into(),
@@ -16370,6 +16412,7 @@ mod tests {
                         rolls: None,
                         seen: None,
                         roll_gap_max: None,
+                        rolls_if: None,
                         unless: Vec::new(),
                         trigger: Trigger::OnHit,
                         chance: chance.into(),
@@ -16622,6 +16665,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "1".into(),
@@ -16700,6 +16744,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger,
                     chance: chance.into(),
@@ -17316,6 +17361,7 @@ mod tests {
                     rolls: None,
                     seen: None,
                     roll_gap_max: None,
+                    rolls_if: None,
                     unless: Vec::new(),
                     trigger: Trigger::OnCast,
                     chance: "time == 1".into(),
@@ -20507,6 +20553,7 @@ mod tests {
                         rolls: None,
                         seen: None,
                         roll_gap_max: None,
+                        rolls_if: None,
                         unless: Vec::new(),
                         trigger: Trigger::OnCast,
                         chance: "time == 2".into(),

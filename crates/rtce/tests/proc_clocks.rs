@@ -200,3 +200,65 @@ fn a_bad_roll_gap_max_fails_to_compile() {
         );
     }
 }
+
+/// `rolls_if`: a cast it refuses is no roll at all: no chance, no clock.
+/// With `roll_gap_max: 1.5` and `rolls_if: time >= 5`, the bolts at 1
+/// and 2 are not rolls: `since_fire.tick` reads 1.5 (one gap of 5,
+/// capped) at 5 and 2.5 at 6, so `>= 2.5` fires at 6 and `>= 3.5` never;
+/// a chance that is only 0 before 5 keeps the gaps 1, 1, 1.5 and fires
+/// `>= 3.5` at 5. Both modes.
+#[test]
+fn rolls_if_keeps_a_refused_cast_off_the_clocks() {
+    let gated = r#", "roll_gap_max": 1.5, "rolls_if": "time >= 5""#;
+    let cap = r#", "roll_gap_max": 1.5"#;
+    for mode in [mc(), sim::Mode::Expected] {
+        let at = |chance: &str, tick: &str| {
+            times(
+                &fires_with(chance, tick, "0", "bolt", mode).unwrap(),
+                "tick",
+            )
+        };
+        assert_eq!(at("since_fire.tick >= 2.5", gated), [6.0]);
+        assert_eq!(at("since_fire.tick >= 3.5", gated), Vec::<f64>::new());
+        let zero = "and(time >= 5, since_fire.tick >= 3.5)";
+        assert_eq!(at(zero, cap), [5.0]);
+        // Expected mode banks nothing on a refused cast.
+        let always = r#", "rolls_if": "time >= 5""#;
+        assert_eq!(at("1", always), [5.0, 6.0]);
+    }
+    let half = r#", "rolls_if": "time >= 5""#;
+    let f = fires_with("0.5", half, "0", "bolt", sim::Mode::Expected).unwrap();
+    assert_eq!(times(&f, "tick"), [6.0]);
+}
+
+/// A refused cast consumes no draw: with the gate shut, a chance of 0.5
+/// on `tick` leaves `zecho`'s draws as with no `tick` roll at all.
+#[test]
+fn rolls_if_draws_nothing_when_shut() {
+    let seeded = |tick: &str, on: &str, seed| {
+        let mode = sim::Mode::MonteCarlo {
+            iterations: 1,
+            seed,
+        };
+        times(&fires_with("0.5", tick, "0.5", on, mode).unwrap(), "zecho")
+    };
+    let shut = r#", "rolls_if": "0""#;
+    let mut moved = false;
+    for seed in 0..20 {
+        let one = seeded(shut, "bolt", seed);
+        moved |= one != seeded("", "bolt", seed);
+        assert_eq!(one, seeded(r#", "rolls_if": "time < 0""#, "bolt", seed));
+    }
+    assert!(moved, "an open gate draws");
+}
+
+/// `rolls_if` fails closed: an unknown word, naming the proc and field,
+/// and a proc applying an `ev_uptime: expected` buff.
+#[test]
+fn a_bad_rolls_if_fails_to_compile() {
+    let e = fires_with("1", r#", "rolls_if": "buff.nope""#, "0", "bolt", mc()).unwrap_err();
+    assert!(
+        e.contains("`tick` rolls_if") && e.contains("buff.nope"),
+        "{e}"
+    );
+}
