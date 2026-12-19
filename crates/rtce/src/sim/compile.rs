@@ -1047,6 +1047,8 @@ pub struct SimPlan {
     pub any_proc_unless: bool,
     /// [`crate::simdef::SimDefaults::interrupt_before_landing`].
     pub interrupt_before_landing: bool,
+    /// [`crate::simdef::SimDefaults::chain_before_landing`].
+    pub chain_before_landing: bool,
     /// [`crate::simdef::SimDefaults::channel_lag`] as `(mean, stddev)`,
     /// validated; `None` when absent.
     pub channel_lag: Option<(f64, f64)>,
@@ -3755,6 +3757,7 @@ pub fn compile(plan: &Plan, simdef: &SimDef, rotation: &Rotation) -> Result<SimP
         queue_window_payable_only: simdef.defaults.queue_window_payable_only,
         settle: simdef.defaults.settle,
         interrupt_before_landing: simdef.defaults.interrupt_before_landing,
+        chain_before_landing: simdef.defaults.chain_before_landing,
         channel_lag: simdef
             .defaults
             .channel_lag

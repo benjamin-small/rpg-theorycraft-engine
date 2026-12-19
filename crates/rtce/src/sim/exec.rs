@@ -5934,6 +5934,26 @@ impl<'a> Sim<'a, '_> {
         Ok(Some((cd_ready, afford?)))
     }
 
+    /// Whether `action`'s cost is payable at this instant, read with both
+    /// segment words 0 as [`Sim::begin_cast`] pays it.
+    fn payable_now(&mut self, action: usize) -> Result<bool, PlanError> {
+        let now = self.time;
+        let sim_plan = self.sim_plan;
+        self.refresh_time_varying_slots();
+        let words = sim_plan.segments_done_slot;
+        let live = [self.scratch.slots[words], self.scratch.slots[words + 1]];
+        self.scratch.slots[words] = 0.0;
+        self.scratch.slots[words + 1] = 0.0;
+        let instant = "at a segment boundary";
+        let cost = sim_plan.actions[action].cost.iter().map(|(_, v)| v);
+        let afford = self
+            .fill_for_action_values(action, cost, instant)
+            .and_then(|()| self.afford(action, now, instant));
+        self.scratch.slots[words] = live[0];
+        self.scratch.slots[words + 1] = live[1];
+        Ok(gates_pass_now(now, afford?, now))
+    }
+
     /// The definition index of landing `i` of `action`'s in-flight cast:
     /// `i` itself, or the LAST segment for a segment a chain carried in
     /// ([`crate::simdef::Rule::chain`]).
@@ -5946,6 +5966,10 @@ impl<'a> Sim<'a, '_> {
     /// in-flight cast, after that landing's whole transaction and before
     /// the player-cancel check. Returns `true` if the cast was cut and a
     /// chained cast began (the caller must then stop).
+    ///
+    /// Under [`crate::simdef::SimDefaults::chain_before_landing`]
+    /// [`Sim::chain_winner`] runs before the landing instead, and
+    /// [`Sim::begin_chain`] after it.
     ///
     /// - Only if the cast's starting rule chains (`chain` or
     ///   `chain_if`), and its `chain_if` holds here — except at the
@@ -5962,30 +5986,45 @@ impl<'a> Sim<'a, '_> {
     ///
     /// Draws no RNG: EV and Monte Carlo apply the same rule.
     fn try_chain(&mut self, action: usize) -> Result<bool, PlanError> {
-        let Some(ridx) = self.cast_rule else {
+        let carry = self.segments_total - self.segments_done;
+        let Some(winner) = self.chain_winner(action, carry)? else {
             return Ok(false);
+        };
+        self.begin_chain(winner)?;
+        Ok(true)
+    }
+
+    /// The decision half of [`Sim::try_chain`]: the rule and action the
+    /// chain casts, if it happens, read from the state as it stands now.
+    /// `carry` is the number of segments the chain would carry.
+    fn chain_winner(
+        &mut self,
+        action: usize,
+        carry: u32,
+    ) -> Result<Option<(usize, usize)>, PlanError> {
+        let Some(ridx) = self.cast_rule else {
+            return Ok(None);
         };
         let sim_plan = self.sim_plan;
         let rule = &sim_plan.rules[ridx];
         debug_assert_eq!(rule.action, action, "the in-flight cast is its rule's");
         let now = self.time;
         if !(rule.chain || rule.chain_if.is_some()) || now >= self.duration {
-            return Ok(false);
+            return Ok(None);
         }
-        let carry = self.segments_total - self.segments_done;
         self.refresh_time_varying_slots();
         // `chain: true` chains at the last boundary without `chain_if`;
         // every other boundary — and every boundary of a `chain_if`
         // alone — needs it truthy.
         if carry > 1 || !rule.chain {
             let Some(gate) = &rule.chain_if else {
-                return Ok(false);
+                return Ok(None);
             };
             if gate.reads_objectives {
                 self.fill_objective_slots(ObjectiveWorld::Plain, "at a segment boundary")?;
             }
             if gate.eval(&self.scratch.slots) == 0.0 {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let last = *rule
@@ -6012,42 +6051,50 @@ impl<'a> Sim<'a, '_> {
                 .iter()
                 .find(|&&c| sim_plan.rules[c].action == act)
             else {
-                return Ok(false);
+                return Ok(None);
             };
-            let (at, n) = self.chain_instant;
-            let n = if at == now { n + 1 } else { 1 };
-            if n > CHAIN_AT_ONE_INSTANT_LIMIT {
-                return Err(PlanError {
-                    what: format!(
-                        "chain livelock: action `{}` at t={now} — the chained cast \
-                         opens with an instant segment and its chain_if still holds \
-                         at the next boundary, so {CHAIN_AT_ONE_INSTANT_LIMIT} chains \
-                         began without time advancing; gate the chain on something \
-                         the cast changes, or open it with a timed segment",
-                        sim_plan.actions[act].name
-                    ),
-                });
-            }
-            self.chain_instant = (now, n);
-            if let Some(cast_id) = self.traced_cast_id() {
-                self.emit(SimEventKind::CastChained {
-                    cast_id,
-                    segments_landed: self.segments_done,
-                    segments_carried: carry,
-                    replacement: &sim_plan.actions[act].name,
-                });
-            }
-            self.mid_cast = false;
-            self.in_flight = None;
-            self.committed = None;
-            self.segments_done = 0;
-            self.segments_total = 0;
-            self.chain_carry = carry;
-            self.cast_rule = Some(owner);
-            self.begin_cast(act)?;
-            return Ok(true);
+            return Ok(Some((owner, act)));
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// The action half of [`Sim::try_chain`]: cut the in-flight
+    /// cast and begin the chosen rule's, carrying the unlanded segments.
+    fn begin_chain(&mut self, (owner, act): (usize, usize)) -> Result<(), PlanError> {
+        let sim_plan = self.sim_plan;
+        let now = self.time;
+        let carry = self.segments_total - self.segments_done;
+        let (at, n) = self.chain_instant;
+        let n = if at == now { n + 1 } else { 1 };
+        if n > CHAIN_AT_ONE_INSTANT_LIMIT {
+            return Err(PlanError {
+                what: format!(
+                    "chain livelock: action `{}` at t={now} — the chained cast \
+                     opens with an instant segment and its chain_if still holds \
+                     at the next boundary, so {CHAIN_AT_ONE_INSTANT_LIMIT} chains \
+                     began without time advancing; gate the chain on something \
+                     the cast changes, or open it with a timed segment",
+                    sim_plan.actions[act].name
+                ),
+            });
+        }
+        self.chain_instant = (now, n);
+        if let Some(cast_id) = self.traced_cast_id() {
+            self.emit(SimEventKind::CastChained {
+                cast_id,
+                segments_landed: self.segments_done,
+                segments_carried: carry,
+                replacement: &sim_plan.actions[act].name,
+            });
+        }
+        self.mid_cast = false;
+        self.in_flight = None;
+        self.committed = None;
+        self.segments_done = 0;
+        self.segments_total = 0;
+        self.chain_carry = carry;
+        self.cast_rule = Some(owner);
+        self.begin_cast(act)
     }
 
     /// The player-cancel check (slice 5, spec §5.3), run by
@@ -6460,11 +6507,18 @@ impl<'a> Sim<'a, '_> {
         // last landing resets `segments_total`, so read it first).
         let n = self.segments_total as usize;
         let before = self.sim_plan.interrupt_before_landing;
+        let chain_before = self.sim_plan.chain_before_landing;
         let mut segment = segment;
         loop {
             let next = segment + 1;
             let cut = if before && next < n {
                 self.cancel_winner(action)?
+            } else {
+                None
+            };
+            // The chain carries what this landing leaves unlanded.
+            let chain = if chain_before && cut.is_none() && next < n {
+                self.chain_winner(action, (n - next) as u32)?
             } else {
                 None
             };
@@ -6480,7 +6534,13 @@ impl<'a> Sim<'a, '_> {
                 self.cast_rule = None;
                 return Ok(());
             }
-            if self.try_chain(action)?
+            if let Some(winner) = chain {
+                if self.payable_now(winner.1)? {
+                    self.begin_chain(winner)?;
+                    return Ok(());
+                }
+            }
+            if (!chain_before && self.try_chain(action)?)
                 || (!before && self.try_cancel(action)?)
                 || self.start_segment(action, next)?
             {
@@ -22556,6 +22616,94 @@ mod tests {
             let r = cancel_ev(&def, r#"[ { "action": "drip" } ]"#, 5.0);
             assert_total(&r, 1100.0, "no chain");
             assert_eq!(r.actions["drip"].casts, 3);
+        }
+
+        // --------------------------------------------------------------
+        // `defaults.chain_before_landing`: the landing that fills the
+        // buff the rule reads does not stop its own chain. `fill` is
+        // three 1 s segments of 100, the second applying `full` (10 s);
+        // `when: "1 - buff.full"`, jab (0.25 s, 50) below, weight 4.25.
+        //   After (default): 1 (100), 2 (100, full → no chain), 3 (100);
+        //     one jab 3.25 (cooldown 2): 300 + 50 = 350, casts 1.
+        //   Before: at 2 the buff is still down → CHAINED after the
+        //     landing: fill B 3, 4 (full: neither chains) → 400; 5 is
+        //     past the horizon: 400, casts 2.
+        // --------------------------------------------------------------
+        #[test]
+        fn chain_before_landing_reads_the_pre_landing_state() {
+            let run = |defaults: &str| {
+                let def = format!(
+                    r#"{{ {defaults} "actions": {{
+                        "fill": {{ "gcd": 0, "segments": [
+                            {{ "duration": 1, "damage": {{ "stats": {{ "dmg": 100 }} }} }},
+                            {{ "duration": 1, "damage": {{ "stats": {{ "dmg": 100 }} }},
+                               "effects": [ {{ "apply_buff": "full" }} ] }},
+                            {{ "duration": 1, "damage": {{ "stats": {{ "dmg": 100 }} }} }} ] }},
+                        "jab": {JAB} }},
+                        "buffs": {{ "full": {{ "duration": 10 }} }},
+                        "damage_objective": "hit" }}"#
+                );
+                cancel_ev(
+                    &def,
+                    r#"[ { "action": "fill", "when": "1 - buff.full", "chain": true },
+                         { "action": "jab" } ]"#,
+                    4.25,
+                )
+            };
+            let r = run("");
+            assert_total(&r, 350.0, "after the landing");
+            assert_eq!(r.actions["fill"].casts, 1);
+            let r = run(r#""defaults": { "chain_before_landing": true },"#);
+            assert_total(&r, 400.0, "before the landing");
+            assert_eq!(r.actions["fill"].casts, 2);
+            assert_eq!(r.actions["fill"].cancelled, 0);
+        }
+
+        // --------------------------------------------------------------
+        // Under `chain_before_landing` a landing that spends what the
+        // recast costs stops the chain it decided. Pool 2, no regen;
+        // `pour` costs 1; its second segment spends 1 more through a
+        // `spend` effect. Weight 3.5: cast (1 left), 1 (100), 2 (100,
+        // pool 0: the chain chosen at pool 1 cannot be paid), 3 (100):
+        // 300, casts 1. Without the spend: CHAINED at 2, 3 (100) → 300
+        // too, casts 2.
+        // And a higher rule's interrupt decided at the same landing wins
+        // over the chain: `stop` (instant, 10, cooldown 100) becomes
+        // ready at 1.5, so the cut at 2 ends the cast: casts 1,
+        // cancelled 1, `stop` 1 — then the pour begins again (casts 2).
+        // --------------------------------------------------------------
+        #[test]
+        fn chain_before_landing_still_pays_and_yields_to_an_interrupt() {
+            let def = |spend: &str| {
+                format!(
+                    r#"{{ "defaults": {{ "chain_before_landing": true, "interrupt_before_landing": true }},
+                        "resources": {{ "pool": {{ "max": "2", "regen_per_sec": "0" }} }},
+                        "actions": {{
+                        "pour": {{ "gcd": 0, "cost": {{ "pool": 1 }}, "segments": [
+                            {{ "duration": 1, "damage": {{ "stats": {{ "dmg": 100 }} }} }},
+                            {{ "duration": 1, "damage": {{ "stats": {{ "dmg": 100 }} }}{spend} }},
+                            {{ "duration": 1, "damage": {{ "stats": {{ "dmg": 100 }} }} }} ] }},
+                        "stop": {{ "cast_time": "0", "gcd": 0, "cooldown": 100, "damage": {{ "stats": {{ "dmg": 10 }} }} }} }},
+                        "damage_objective": "hit" }}"#
+                )
+            };
+            let pour = r#"[ { "action": "pour", "chain": true } ]"#;
+            let spend = r#", "effects": [ { "spend": { "resource": "pool", "amount": 1 } } ]"#;
+            let r = cancel_ev(&def(spend), pour, 3.5);
+            assert_total(&r, 300.0, "unpayable");
+            assert_eq!(r.actions["pour"].casts, 1);
+            let r = cancel_ev(&def(""), pour, 3.5);
+            assert_total(&r, 300.0, "payable");
+            assert_eq!(r.actions["pour"].casts, 2);
+            let r = cancel_ev(
+                &def(""),
+                r#"[ { "action": "stop", "when": "time >= 1.5" },
+                     { "action": "pour", "chain": true, "interrupt": true } ]"#,
+                3.5,
+            );
+            assert_total(&r, 310.0, "cut before the chain");
+            assert_eq!(r.actions["pour"].cancelled, 1);
+            assert_eq!(r.actions["stop"].casts, 1);
         }
 
         // --------------------------------------------------------------
