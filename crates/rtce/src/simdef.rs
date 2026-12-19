@@ -367,6 +367,39 @@ pub struct SimDefaults {
     ///   rule that decided the cut.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupt_before_landing: bool,
+    /// Decide a channel's chain ([`Rule::chain`], [`Rule::chain_if`])
+    /// BEFORE each non-last segment lands rather than after it: the
+    /// `chain_if` and the rotation scan read the state that segment
+    /// lands INTO, not the state it leaves (a stack the landing itself
+    /// gains cannot stop the chain). A chain so decided lets the segment
+    /// land in full (damage, gain, effects, procs), then cuts the cast
+    /// and begins the chosen one at that instant, carrying the segments
+    /// still unlanded. SimulationCraft's `chain=1` recasts inside the
+    /// tick event, before that tick's impact.
+    ///
+    /// # Default
+    ///
+    /// `false`: the chain is decided after the landing's whole
+    /// transaction.
+    ///
+    /// # Evaluation instant
+    ///
+    /// A plain bool, read at compile time. At run time the decision is
+    /// made at the landing instant, before that landing's transaction;
+    /// `segments_done` reads one lower, and `segments_remain` one
+    /// higher, than under the default.
+    ///
+    /// # Interactions
+    ///
+    /// - **[`SimDefaults::interrupt_before_landing`]** is independent:
+    ///   when both are set and both hold at one landing, the cancel
+    ///   wins, as it does when only it runs before.
+    /// - A landing whose own effects interrupt the cast leaves nothing
+    ///   to chain.
+    /// - The recast pays its cost after the landing: if the landing left
+    ///   the chosen action unpayable, the chain does not happen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chain_before_landing: bool,
     /// A pause after every CHANNEL — a segmented cast
     /// ([`ActionDef::segments`]) that lands its last segment — before the
     /// rotation may start anything: the time a player takes to notice the
@@ -466,6 +499,7 @@ impl SimDefaults {
         "reaction",
         "settle",
         "interrupt_before_landing",
+        "chain_before_landing",
         "channel_lag",
         "idle_wait",
     ];

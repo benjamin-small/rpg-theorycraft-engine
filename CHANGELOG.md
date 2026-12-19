@@ -7,6 +7,17 @@ until then, per semver's "anything goes" pre-1.0 clause).
 
 ## [Unreleased]
 
+### Added
+- `SimDefaults::chain_before_landing` (default `false` = the chain is
+  decided after the landing, as before): a channel's `chain` /
+  `chain_if` is decided before each non-last landing, on the state that
+  segment lands into; the segment then lands and the recast begins.
+  SimulationCraft's `chain=1` recasts inside the tick event, before the
+  tick's impact. Pinned by
+  `chain_before_landing_reads_the_pre_landing_state` (350 after / 400
+  before) and
+  `chain_before_landing_still_pays_and_yields_to_an_interrupt`.
+
 ### Changed
 - A chaining rule (`chain` / `chain_if`) may also `interrupt` /
   `interrupt_if` (it was a compile error): at each boundary the chain
